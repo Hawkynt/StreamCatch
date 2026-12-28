@@ -232,6 +232,8 @@ priority titles or fallback) if, case-insensitively:
     `-c:s srt` or `-c:s webvtt` / `copy` for MKV).
   - Track metadata: for each audio track `k` and subtitle track `m`, sets
     `-metadata:s:a:<k> language=<iso639>` and `-metadata:s:a:<k> title=<label>` (likewise `s:s:<m>`).
+    When no separate audio tracks are selected and `videoAudioLanguage` is provided (3-letter ISO
+    639-2 code), sets `-metadata:s:a:0 language=<iso639>` on the muxed video's audio stream.
   - MP4 faststart: adds `-movflags +faststart` for `.mp4` outputs.
   - Atomic output: muxes to `<dest>.part.<ext>` inside the output directory and atomically renames to
     `<dest>.<ext>` (appending ` (2)`, ` (3)` if a file already exists unless `overwrite: true`).
@@ -301,7 +303,7 @@ HTTP endpoints:
 | --- | --- |
 | `GET /status` | `{ ok, version, platform, ffmpeg, ffprobe, ytdlp, outputDir, settings, activeJobs }` |
 | `POST /probe` | `{ url, headers?, useExtractor? }` → `{ ok, streamType, drm, drmReason?, title?, durationSeconds?, variants, audioTracks, subtitleTracks }` |
-| `GET /jobs` | `{ jobs: [...] }` — all jobs newest first with live progress (`bytesDownloaded`, `totalBytes`, `segmentsDone`, `segmentsTotal`, `speedBps`, `etaSeconds`, `state`, `outputPath`, `error?`). |
+| `GET /jobs` | `{ jobs: [...] }` — all jobs newest first with live progress (`bytesDownloaded`, `totalBytes`, `segmentsDone`, `segmentsTotal`, `segmentStates`: `[{ start, span, done, state }]` bounded to ≤ 64 slices for visual progress bars, `speedBps`, `etaSeconds`, `state`, `outputPath`, `error?`). |
 | `POST /jobs` | Enqueue a download job (§6). Rejects `drm: true` streams with HTTP `400 { error: "DRM-protected streams cannot be downloaded" }`. Answers `201 { job }`. |
 | `POST /jobs/<id>/stop` | Stop an active live recording cleanly and mux all captured segments into the final `.mkv`/`.mp4`. |
 | `POST /jobs/<id>/cancel` | Cancel a queued or running job and discard partial data. |
@@ -328,10 +330,12 @@ HTTP endpoints:
   - Companion connection indicator (green connected, amber offline with one-line start command).
 - **Track picker & download manager (`src/ui/manager.html`):**
   - Full-width view with three tabs: **Streams** (track selector: radio for video variant, checkboxes
-    for multiple audio tracks, checkboxes for multiple subtitle tracks, editable filename with auto-detected
-    tab title, container `MKV` / `MP4`, connection count), **Downloads** (live queue with progress bars,
-    speed, segments, hosts, pause/cancel/remove), and **Domain Filters** (global defaults + per-domain
-    rule editor).
+    for multiple audio tracks with a flag + 3-letter ISO 639-2 language dropdown whenever a track has
+    no language metadata or to override it, checkboxes for multiple subtitle tracks, editable filename
+    with auto-detected tab title, container `MKV` / `MP4`, connection count), **Downloads** (live
+    queue with multi-segment progress bars showing where each segment/chunk starts and how far it has
+    progressed, speed, segments, hosts, **Stop & Save** / **Cancel**), and **Domain Filters** (global
+    defaults + per-domain rule editor).
   - Outside the extension (plain HTTP / `file://`), all UI pages render deterministic demo data for
     `tools/screenshots.sh`.
 

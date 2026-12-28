@@ -664,6 +664,7 @@ class MultiHostDownloader:
         headers: Optional[Dict[str, str]] = None,
         byte_range: Optional[Tuple[int, int]] = None,
         cancel_event: Optional[threading.Event] = None,
+        on_chunk: Optional[Callable[[int], None]] = None,
     ) -> Tuple[bytes, Dict[str, str]]:
         hdrs = {"User-Agent": "Mozilla/5.0 (StreamCatch Companion)"}
         if headers:
@@ -682,8 +683,20 @@ class MultiHostDownloader:
                 req = urllib.request.Request(url, headers=hdrs, method="GET")
                 try:
                     with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                        data = resp.read()
                         resp_hdrs = {k.lower(): v for k, v in resp.headers.items()}
+                        if on_chunk is None:
+                            data = resp.read()
+                        else:
+                            buf = bytearray()
+                            while True:
+                                if cancel_event and cancel_event.is_set():
+                                    raise CancelledError("download cancelled")
+                                piece = resp.read(65536)
+                                if not piece:
+                                    break
+                                buf.extend(piece)
+                                on_chunk(len(piece))
+                            data = bytes(buf)
                         return data, resp_hdrs
                 except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError) as exc:
                     if isinstance(exc, urllib.error.HTTPError) and 400 <= exc.code < 500 and exc.code != 429:
@@ -713,16 +726,28 @@ class MultiHostDownloader:
         connections: Optional[int] = None,
         cancel_event: Optional[threading.Event] = None,
         on_progress: Optional[Callable[[int, int, int, int], None]] = None,
+        on_segments: Optional[Callable[[List[Dict[str, Any]]], None]] = None,
     ) -> Path:
         conns = max(1, min(32, connections or self.max_connections_per_job))
         total_bytes, accepts_ranges = self._probe_head(url, headers)
         dest.parent.mkdir(parents=True, exist_ok=True)
 
         if not accepts_ranges or total_bytes < self.min_split_bytes or conns == 1:
-            data, _ = self.fetch_bytes(url, headers=headers, cancel_event=cancel_event)
+            got = 0
+            def single_chunk(n: int) -> None:
+                nonlocal got
+                got += n
+                if on_progress:
+                    on_progress(got, total_bytes, 0, 1)
+                if on_segments and total_bytes > 0:
+                    on_segments([{"start": 0.0, "span": 1.0, "done": min(1.0, got / total_bytes), "state": "active"}])
+
+            data, _ = self.fetch_bytes(url, headers=headers, cancel_event=cancel_event, on_chunk=single_chunk if (on_progress or on_segments) else None)
             dest.write_bytes(data)
             if on_progress:
                 on_progress(len(data), max(total_bytes, len(data)), 1, 1)
+            if on_segments:
+                on_segments([{"start": 0.0, "span": 1.0, "done": 1.0, "state": "done"}])
             return dest
 
         chunk_size = (total_bytes + conns - 1) // conns
@@ -735,22 +760,67 @@ class MultiHostDownloader:
             ranges.append((idx, start, end))
 
         chunk_paths: Dict[int, Path] = {}
-        done_bytes = 0
+        chunk_received = [0] * len(ranges)
+        chunk_totals = [end - start + 1 for _, start, end in ranges]
+        chunk_states = ["pending"] * len(ranges)
         done_chunks = 0
         prog_lock = threading.Lock()
 
+        def emit_segments_locked() -> None:
+            if not on_segments:
+                return
+            snapshot = []
+            for i, (_, st, en) in enumerate(ranges):
+                c_tot = max(1, en - st + 1)
+                snapshot.append({
+                    "start": round(st / total_bytes, 6),
+                    "span": round(c_tot / total_bytes, 6),
+                    "done": round(min(1.0, chunk_received[i] / c_tot), 4),
+                    "state": chunk_states[i],
+                })
+            on_segments(snapshot)
+
+        with prog_lock:
+            emit_segments_locked()
+
         def worker(item: Tuple[int, int, int]) -> None:
-            nonlocal done_bytes, done_chunks
+            nonlocal done_chunks
             idx, start, end = item
-            data, _ = self.fetch_bytes(url, headers=headers, byte_range=(start, end), cancel_event=cancel_event)
+            with prog_lock:
+                chunk_states[idx] = "active"
+                emit_segments_locked()
+
+            def on_piece(n: int) -> None:
+                with prog_lock:
+                    chunk_received[idx] = min(chunk_totals[idx], chunk_received[idx] + n)
+                    if on_progress:
+                        on_progress(sum(chunk_received), total_bytes, done_chunks, len(ranges))
+                    emit_segments_locked()
+
+            try:
+                data, _ = self.fetch_bytes(
+                    url,
+                    headers=headers,
+                    byte_range=(start, end),
+                    cancel_event=cancel_event,
+                    on_chunk=on_piece,
+                )
+            except Exception:
+                with prog_lock:
+                    chunk_states[idx] = "error"
+                    emit_segments_locked()
+                raise
+
             part = dest.parent / f"{dest.name}.chunk_{idx:04d}.part"
             part.write_bytes(data)
             with prog_lock:
                 chunk_paths[idx] = part
-                done_bytes += len(data)
+                chunk_received[idx] = chunk_totals[idx]
+                chunk_states[idx] = "done"
                 done_chunks += 1
                 if on_progress:
-                    on_progress(done_bytes, total_bytes, done_chunks, len(ranges))
+                    on_progress(sum(chunk_received), total_bytes, done_chunks, len(ranges))
+                emit_segments_locked()
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(ranges)) as pool:
             futs = [pool.submit(worker, r) for r in ranges]
@@ -773,6 +843,7 @@ class MultiHostDownloader:
         connections: Optional[int] = None,
         cancel_event: Optional[threading.Event] = None,
         on_progress: Optional[Callable[[int, int, int, int], None]] = None,
+        on_segments: Optional[Callable[[List[Dict[str, Any]]], None]] = None,
     ) -> Path:
         conns = max(1, min(32, connections or self.max_connections_per_job))
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -798,10 +869,38 @@ class MultiHostDownloader:
         done_bytes = len(init_bytes)
         done_segs = 0
         total_segs = len(segments)
+        seg_states = ["pending"] * total_segs
         prog_lock = threading.Lock()
+
+        def emit_seg_bins_locked() -> None:
+            if not on_segments or total_segs == 0:
+                return
+            bins = min(64, total_segs)
+            out = []
+            for b in range(bins):
+                lo = (b * total_segs) // bins
+                hi = max(lo + 1, ((b + 1) * total_segs) // bins)
+                sl = seg_states[lo:hi]
+                d_cnt = sum(1 for st in sl if st == "done")
+                has_err = any(st == "error" for st in sl)
+                has_act = any(st == "active" for st in sl)
+                state = "error" if has_err else ("done" if d_cnt == len(sl) else ("active" if has_act or d_cnt > 0 else "pending"))
+                out.append({
+                    "start": round(b / bins, 6),
+                    "span": round(1.0 / bins, 6),
+                    "done": round(d_cnt / len(sl), 4),
+                    "state": state,
+                })
+            on_segments(out)
+
+        with prog_lock:
+            emit_seg_bins_locked()
 
         def fetch_one(idx: int, seg: Dict[str, Any]) -> None:
             nonlocal done_bytes, done_segs
+            with prog_lock:
+                seg_states[idx] = "active"
+                emit_seg_bins_locked()
             byte_range: Optional[Tuple[int, int]] = None
             if seg.get("byteRange"):
                 br = seg["byteRange"]
@@ -809,20 +908,28 @@ class MultiHostDownloader:
                     length_s, off_s = br.split("@", 1)
                     off = int(off_s)
                     byte_range = (off, off + int(length_s) - 1)
-            raw, _ = self.fetch_bytes(seg["url"], headers=headers, byte_range=byte_range, cancel_event=cancel_event)
-            key_info = seg.get("key")
-            if key_info and key_info.get("method") == "AES-128" and key_info.get("uri"):
-                key_bytes = get_key(key_info["uri"])
-                iv_bytes = parse_hls_iv(key_info.get("iv"), seg.get("sequence", idx))
-                raw = aes128_cbc_decrypt(raw, key_bytes, iv_bytes)
+            try:
+                raw, _ = self.fetch_bytes(seg["url"], headers=headers, byte_range=byte_range, cancel_event=cancel_event)
+                key_info = seg.get("key")
+                if key_info and key_info.get("method") == "AES-128" and key_info.get("uri"):
+                    key_bytes = get_key(key_info["uri"])
+                    iv_bytes = parse_hls_iv(key_info.get("iv"), seg.get("sequence", idx))
+                    raw = aes128_cbc_decrypt(raw, key_bytes, iv_bytes)
+            except Exception:
+                with prog_lock:
+                    seg_states[idx] = "error"
+                    emit_seg_bins_locked()
+                raise
             part = dest.parent / f"{dest.name}.seg_{idx:06d}.part"
             part.write_bytes(raw)
             with prog_lock:
                 part_paths[idx] = part
+                seg_states[idx] = "done"
                 done_bytes += len(raw)
                 done_segs += 1
                 if on_progress:
                     on_progress(done_bytes, 0, done_segs, total_segs)
+                emit_seg_bins_locked()
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(conns, max(1, total_segs))) as pool:
             futs = [pool.submit(fetch_one, idx, seg) for idx, seg in enumerate(segments)]
@@ -864,6 +971,7 @@ def build_mux_command(
     audio_files: Optional[List[Tuple[Path, Dict[str, Any]]]] = None,
     subtitle_files: Optional[List[Tuple[Path, Dict[str, Any]]]] = None,
     keep_video_audio: bool = False,
+    video_audio_language: Optional[str] = None,
 ) -> List[str]:
     audio_files = audio_files or []
     subtitle_files = subtitle_files or []
@@ -877,6 +985,8 @@ def build_mux_command(
         maps.extend(["-map", f"{idx}:v:0?"])
         if keep_video_audio or not audio_files:
             maps.extend(["-map", f"{idx}:a?"])
+            if video_audio_language and not audio_files:
+                meta.extend(["-metadata:s:a:0", f"language={video_audio_language}"])
         idx += 1
 
     audio_out_idx = 0
@@ -1037,6 +1147,7 @@ class CompanionApp:
             "totalBytes": 0,
             "segmentsDone": 0,
             "segmentsTotal": 0,
+            "segmentStates": [],
             "speedBps": 0,
             "etaSeconds": None,
             "outputPath": None,
@@ -1110,6 +1221,7 @@ class CompanionApp:
         progress_cb: Callable[[int, int, int, int], None],
         on_recording: Callable[[], None],
         max_duration: Optional[float] = None,
+        on_segments: Optional[Callable[[List[Dict[str, Any]]], None]] = None,
     ) -> Path:
         on_recording()
         ext = ".mp4" if initial_parsed.get("initUrl") else ".ts"
@@ -1188,6 +1300,7 @@ class CompanionApp:
         progress_cb: Callable[[int, int, int, int], None],
         on_recording: Callable[[], None],
         max_duration: Optional[float] = None,
+        on_segments: Optional[Callable[[List[Dict[str, Any]]], None]] = None,
     ) -> Path:
         on_recording()
         dest = dest_stem.with_suffix(".mp4")
@@ -1252,6 +1365,7 @@ class CompanionApp:
         progress_cb: Callable[[int, int, int, int], None],
         on_recording: Callable[[], None],
         max_duration: Optional[float] = None,
+        on_segments: Optional[Callable[[List[Dict[str, Any]]], None]] = None,
     ) -> Path:
         t_headers = {**default_headers, **(track.get("headers") or {})}
         t_type = (track.get("type") or "progressive").lower()
@@ -1301,6 +1415,7 @@ class CompanionApp:
                 connections=connections,
                 cancel_event=cancel_ev,
                 on_progress=progress_cb,
+                on_segments=on_segments,
             )
 
         if (t_type == "dash" or url.lower().split("?", 1)[0].endswith(".mpd")) and not track.get("segments"):
@@ -1327,6 +1442,7 @@ class CompanionApp:
                     connections=connections,
                     cancel_event=cancel_ev,
                     on_progress=progress_cb,
+                    on_segments=on_segments,
                 )
             ext = Path(urllib.parse.urlsplit(chosen["url"]).path).suffix or ".mp4"
             return self.downloader.download_progressive(
@@ -1336,6 +1452,7 @@ class CompanionApp:
                 connections=connections,
                 cancel_event=cancel_ev,
                 on_progress=progress_cb,
+                on_segments=on_segments,
             )
 
         if track.get("segments"):
@@ -1348,6 +1465,7 @@ class CompanionApp:
                 connections=connections,
                 cancel_event=cancel_ev,
                 on_progress=progress_cb,
+                on_segments=on_segments,
             )
 
         ext = Path(urllib.parse.urlsplit(url).path).suffix or (".vtt" if track.get("format") == "vtt" else ".bin")
@@ -1359,6 +1477,7 @@ class CompanionApp:
             connections=connections,
             cancel_event=cancel_ev,
             on_progress=progress_cb,
+            on_segments=on_segments,
         )
 
     def _run_job(self, job_id: str, payload: Dict[str, Any], cancel_ev: threading.Event, stop_ev: threading.Event) -> None:
@@ -1414,10 +1533,24 @@ class CompanionApp:
                 tasks.append((f"sub_{i}", s, staging / f"sub_{i}"))
 
             results: Dict[str, Path] = {}
+            primary_key = "video" if video_spec else (tasks[0][0] if tasks else None)
+            def on_primary_segments(states: List[Dict[str, Any]]) -> None:
+                self._update_job(job_id, segmentStates=states)
+
             with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, max(1, len(tasks)))) as track_pool:
                 fut_map = {
                     track_pool.submit(
-                        self._download_track, spec, stem, default_headers, connections, cancel_ev, stop_ev, make_cb(key), mark_recording, max_duration
+                        self._download_track,
+                        spec,
+                        stem,
+                        default_headers,
+                        connections,
+                        cancel_ev,
+                        stop_ev,
+                        make_cb(key),
+                        mark_recording,
+                        max_duration,
+                        on_primary_segments if key == primary_key else None,
                     ): key
                     for key, spec, stem in tasks
                 }
@@ -1447,6 +1580,7 @@ class CompanionApp:
                 audio_files=audio_files,
                 subtitle_files=sub_files,
                 keep_video_audio=bool(payload.get("keepVideoAudio")),
+                video_audio_language=payload.get("videoAudioLanguage"),
             )
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             with self._lock:

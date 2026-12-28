@@ -1,4 +1,7 @@
 // Full track picker and concurrent download queue manager (live + demo mode).
+import { LANGUAGES, normalizeIso639, formatLanguageOption } from '../domain/languages.js';
+import { normalizeSegmentBars } from '../domain/progress.js';
+
 const api = (globalThis.browser?.runtime?.id ? globalThis.browser : null)
   || (globalThis.chrome?.runtime?.id ? globalThis.chrome : null);
 
@@ -17,7 +20,7 @@ const DEMO_DATA = {
     audioTracks: [
       { id: 'a_en', language: 'eng', name: 'English (5.1 Surround)', channels: '6', codec: 'mp4a.40.2', default: true, url: 'https://cdn2.example.org/alpine/audio-en.m3u8' },
       { id: 'a_de', language: 'deu', name: 'Deutsch (Stereo)', channels: '2', codec: 'mp4a.40.2', default: false, url: 'https://cdn2.example.org/alpine/audio-de.m3u8' },
-      { id: 'a_fr', language: 'fra', name: 'Français (Stereo)', channels: '2', codec: 'mp4a.40.2', default: false, url: 'https://cdn2.example.org/alpine/audio-fr.m3u8' },
+      { id: 'a_und', language: '', name: 'Track 3 (no language tag)', channels: '2', codec: 'mp4a.40.2', default: false, url: 'https://cdn2.example.org/alpine/audio-3.m3u8' },
     ],
     subtitleTracks: [
       { id: 's_en', language: 'eng', name: 'English CC', format: 'vtt', default: true, url: 'https://cdn3.example.org/alpine/subs-en.vtt' },
@@ -35,6 +38,16 @@ const DEMO_DATA = {
       totalBytes: 480_000_000,
       segmentsDone: 142,
       segmentsTotal: 220,
+      segmentStates: [
+        { start: 0.0, span: 0.125, done: 1.0, state: 'done' },
+        { start: 0.125, span: 0.125, done: 1.0, state: 'done' },
+        { start: 0.25, span: 0.125, done: 0.85, state: 'active' },
+        { start: 0.375, span: 0.125, done: 0.62, state: 'active' },
+        { start: 0.5, span: 0.125, done: 1.0, state: 'done' },
+        { start: 0.625, span: 0.125, done: 0.48, state: 'active' },
+        { start: 0.75, span: 0.125, done: 0.30, state: 'active' },
+        { start: 0.875, span: 0.125, done: 0.0, state: 'pending' },
+      ],
       speedBps: 18_400_000,
       etaSeconds: 9,
     },
@@ -68,6 +81,42 @@ function fmtSize(b) {
   return `${Math.round(b / 1024)} KiB`;
 }
 
+function buildLanguageSelect(initialLang, dataAttr, idx) {
+  const normalized = normalizeIso639(initialLang);
+  const sel = document.createElement('select');
+  sel.className = `lang-select${normalized ? '' : ' missing'}`;
+  sel.dataset[dataAttr] = String(idx);
+  sel.title = 'Assign 3-letter ISO 639-2 language tag for MKV/MP4 metadata';
+
+  const blank = document.createElement('option');
+  blank.value = '';
+  blank.textContent = formatLanguageOption(null);
+  sel.appendChild(blank);
+
+  let matched = false;
+  for (const lang of LANGUAGES) {
+    const opt = document.createElement('option');
+    opt.value = lang.code;
+    opt.textContent = formatLanguageOption(lang);
+    if (lang.code === normalized) {
+      opt.selected = true;
+      matched = true;
+    }
+    sel.appendChild(opt);
+  }
+  if (normalized && !matched) {
+    const custom = document.createElement('option');
+    custom.value = normalized;
+    custom.textContent = `🌐 ${normalized.toUpperCase()}`;
+    custom.selected = true;
+    sel.appendChild(custom);
+  }
+  sel.addEventListener('change', () => {
+    sel.classList.toggle('missing', !sel.value);
+  });
+  return sel;
+}
+
 function renderTracks(stream) {
   activeStream = stream;
   const vBox = document.getElementById('video-tracks');
@@ -99,38 +148,46 @@ function renderTracks(stream) {
   });
 
   (stream?.audioTracks || []).forEach((a, i) => {
-    const lbl = document.createElement('label');
-    lbl.className = 'track-opt';
+    const row = document.createElement('div');
+    row.className = 'track-opt';
     const inp = document.createElement('input');
     inp.type = 'checkbox';
     inp.dataset.audioIdx = String(i);
     inp.checked = Boolean(a.default || i < 2);
     const text = document.createElement('span');
-    text.textContent = a.name || a.language || `Audio ${i + 1}`;
-    const meta = document.createElement('span');
-    meta.className = 'meta';
-    meta.textContent = [a.language, a.channels ? `${a.channels}ch` : '', a.codec].filter(Boolean).join(' · ');
-    lbl.append(inp, text, meta);
-    aBox.appendChild(lbl);
+    text.textContent = a.name || `Audio ${i + 1}`;
+    const info = document.createElement('span');
+    info.className = 'muted';
+    info.textContent = [a.channels ? `${a.channels}ch` : '', a.codec].filter(Boolean).join(' · ');
+    const langSel = buildLanguageSelect(a.language, 'audioLangIdx', i);
+    row.append(inp, text, info, langSel);
+    aBox.appendChild(row);
   });
   if (!stream?.audioTracks?.length) {
-    aBox.innerHTML = '<div class="muted">Muxed audio in video stream (or none detected)</div>';
+    const row = document.createElement('div');
+    row.className = 'track-opt';
+    const text = document.createElement('span');
+    text.textContent = 'Muxed video audio';
+    const langSel = buildLanguageSelect('', 'muxedAudioLang', 0);
+    row.append(text, langSel);
+    aBox.appendChild(row);
   }
 
   (stream?.subtitleTracks || []).forEach((s, i) => {
-    const lbl = document.createElement('label');
-    lbl.className = 'track-opt';
+    const row = document.createElement('div');
+    row.className = 'track-opt';
     const inp = document.createElement('input');
     inp.type = 'checkbox';
     inp.dataset.subIdx = String(i);
     inp.checked = Boolean(s.default || i === 0);
     const text = document.createElement('span');
-    text.textContent = s.name || s.language || `Subtitle ${i + 1}`;
-    const meta = document.createElement('span');
-    meta.className = 'meta';
-    meta.textContent = [s.language, (s.format || 'vtt').toUpperCase()].filter(Boolean).join(' · ');
-    lbl.append(inp, text, meta);
-    sBox.appendChild(lbl);
+    text.textContent = s.name || `Subtitle ${i + 1}`;
+    const info = document.createElement('span');
+    info.className = 'muted';
+    info.textContent = (s.format || 'vtt').toUpperCase();
+    const langSel = buildLanguageSelect(s.language, 'subLangIdx', i);
+    row.append(inp, text, info, langSel);
+    sBox.appendChild(row);
   });
   if (!stream?.subtitleTracks?.length) {
     sBox.innerHTML = '<div class="muted">No subtitle tracks detected</div>';
@@ -188,10 +245,20 @@ function renderJobs(jobs) {
     row.appendChild(top);
 
     const bar = document.createElement('div');
-    bar.className = 'progress-bar';
-    const fill = document.createElement('span');
-    fill.style.width = `${j.state === 'recording' ? 100 : pct}%`;
-    bar.appendChild(fill);
+    bar.className = 'progress-bar segmented';
+    const segBars = normalizeSegmentBars(j.segmentStates, pct, j.state);
+    for (const sb of segBars) {
+      const slot = document.createElement('div');
+      slot.className = 'seg-slot';
+      slot.style.left = `${sb.leftPct}%`;
+      slot.style.width = `${sb.widthPct}%`;
+      slot.title = `Segment ${sb.index + 1}: ${Math.round(sb.fillPct)}% (${sb.state})`;
+      const fill = document.createElement('span');
+      fill.className = `seg-fill ${sb.state}`;
+      fill.style.width = `${sb.fillPct}%`;
+      slot.appendChild(fill);
+      bar.appendChild(slot);
+    }
     row.appendChild(bar);
 
     const info = document.createElement('div');
@@ -244,8 +311,23 @@ document.getElementById('start-btn').addEventListener('click', async () => {
   const vIdx = parseInt(document.querySelector('input[name="video"]:checked')?.value || '0', 10);
   const variants = activeStream.variants?.length ? activeStream.variants : [{ url: activeStream.url, type: activeStream.streamType }];
   const video = variants[vIdx] ? { ...variants[vIdx], type: variants[vIdx].type || activeStream.streamType } : null;
-  const audio = [...document.querySelectorAll('input[data-audio-idx]:checked')].map((el) => activeStream.audioTracks[parseInt(el.dataset.audioIdx, 10)]);
-  const subtitles = [...document.querySelectorAll('input[data-sub-idx]:checked')].map((el) => activeStream.subtitleTracks[parseInt(el.dataset.subIdx, 10)]);
+  const audio = [...document.querySelectorAll('input[data-audio-idx]:checked')].map((el) => {
+    const idx = parseInt(el.dataset.audioIdx, 10);
+    const track = { ...activeStream.audioTracks[idx] };
+    const sel = document.querySelector(`select[data-audio-lang-idx="${idx}"]`);
+    if (sel?.value) track.language = sel.value;
+    else if (track.language) track.language = normalizeIso639(track.language) || track.language;
+    return track;
+  });
+  const subtitles = [...document.querySelectorAll('input[data-sub-idx]:checked')].map((el) => {
+    const idx = parseInt(el.dataset.subIdx, 10);
+    const track = { ...activeStream.subtitleTracks[idx] };
+    const sel = document.querySelector(`select[data-sub-lang-idx="${idx}"]`);
+    if (sel?.value) track.language = sel.value;
+    else if (track.language) track.language = normalizeIso639(track.language) || track.language;
+    return track;
+  });
+  const muxedAudioLang = document.querySelector('select[data-muxed-audio-lang]')?.value || '';
 
   const job = {
     container: document.getElementById('container').value,
@@ -255,6 +337,7 @@ document.getElementById('start-btn').addEventListener('click', async () => {
     video,
     audio,
     subtitles,
+    ...(muxedAudioLang ? { videoAudioLanguage: muxedAudioLang } : {}),
   };
   const res = await api.runtime.sendMessage({ type: 'startDownload', job });
   document.getElementById('status').textContent = res?.ok ? `Queued ${job.filename}.${job.container}` : `Error: ${res?.error}`;
