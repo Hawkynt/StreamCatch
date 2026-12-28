@@ -4,7 +4,7 @@ import { sniffManifestText } from '../domain/manifests.js';
 import { DEFAULT_GLOBAL_FILTER, resolveEffectiveFilter, evaluateFilter, shouldAutoDownload } from '../domain/filters.js';
 import { deriveFilename } from '../domain/naming.js';
 import { DEFAULT_PREFERENCES, pickPreferredVariant, pickPreferredTracks } from '../domain/preferences.js';
-import { computeBadgeState, isDocumentNavigation } from '../domain/badge.js';
+import { computeBadgeState, isDocumentNavigation, claimedUrlSetFromJobs, excludeClaimedStreams } from '../domain/badge.js';
 import { COMPANION_HEADER, DEFAULT_PORT, validateDownloadJob } from '../domain/protocol.js';
 
 const api = globalThis.browser ?? globalThis.chrome;
@@ -31,6 +31,8 @@ const tabUrls = new Map(); // tabId -> last known URL
 const pendingHeaders = new Map(); // requestId -> relevantHeaders
 const autoQueuedUrls = new Set(); // normalized stream URLs already auto-queued
 const autoInFlight = new Set(); // normalized stream URLs currently being probed for auto-download
+const claimedStreams = new Map(); // normalized stream URL -> { jobId, tabId }
+let lastKnownJobs = [];
 const autoEvents = new Map(); // tabId -> { kind: 'queued'|'skipped'|'error', text, at }
 let autostartPromise = null;
 let hydratePromise = null;
@@ -87,6 +89,11 @@ async function ensureHydrated() {
         }
         if (Array.isArray(all?.autoQueuedUrls)) {
           for (const u of all.autoQueuedUrls) autoQueuedUrls.add(u);
+        }
+        if (Array.isArray(all?.claimedStreams)) {
+          for (const [u, info] of all.claimedStreams) {
+            if (u && !claimedStreams.has(u)) claimedStreams.set(u, info || {});
+          }
         }
       } catch {
         // ignore
@@ -211,7 +218,74 @@ function recordCandidate(tabId, entry) {
 async function persistAutoQueued() {
   if (!api.storage?.session) return;
   try {
-    await api.storage.session.set({ autoQueuedUrls: [...autoQueuedUrls].slice(-500) });
+    await api.storage.session.set({
+      autoQueuedUrls: [...autoQueuedUrls].slice(-500),
+      claimedStreams: [...claimedStreams.entries()].slice(-500),
+    });
+  } catch {
+    // ignore
+  }
+}
+
+async function claimStreamUrls(urls, jobId, tabId) {
+  let changed = false;
+  for (const raw of urls) {
+    if (!raw) continue;
+    const norm = normalizeStreamUrl(raw);
+    claimedStreams.set(norm, { jobId: jobId || null, tabId: tabId ?? null });
+    changed = true;
+  }
+  if (changed) {
+    await persistAutoQueued();
+    await refreshAllTabBadges();
+  }
+}
+
+async function releaseClaimedByJobId(jobId) {
+  if (!jobId) return;
+  let changed = false;
+  for (const [url, info] of [...claimedStreams.entries()]) {
+    if (info?.jobId === jobId) {
+      claimedStreams.delete(url);
+      // Keep in autoQueuedUrls so cancelling an auto-download doesn't immediately re-auto-queue it
+      autoQueuedUrls.add(url);
+      changed = true;
+    }
+  }
+  for (const j of lastKnownJobs) {
+    if (j?.id === jobId) j.state = 'cancelled';
+  }
+  if (changed) {
+    await persistAutoQueued();
+    await refreshAllTabBadges();
+  }
+}
+
+function syncClaimedFromJobs(jobs) {
+  lastKnownJobs = Array.isArray(jobs) ? jobs : [];
+  let changed = false;
+  const stateById = new Map();
+  for (const j of lastKnownJobs) {
+    if (j?.id) stateById.set(j.id, j.state);
+  }
+  for (const [url, info] of [...claimedStreams.entries()]) {
+    const st = info?.jobId ? stateById.get(info.jobId) : null;
+    if (st === 'cancelled' || st === 'failed') {
+      claimedStreams.delete(url);
+      autoQueuedUrls.add(url);
+      changed = true;
+    }
+  }
+  if (changed) {
+    void persistAutoQueued();
+    void refreshAllTabBadges();
+  }
+}
+
+async function refreshAllTabBadges() {
+  try {
+    const allTabs = await api.tabs.query({});
+    await Promise.all(allTabs.map((t) => updateTabBadge(t.id)));
   } catch {
     // ignore
   }
@@ -313,6 +387,7 @@ async function maybeAutoDownload(tabId, normUrl) {
     });
 
     const job = {
+      sourceUrl: candidate.url,
       container,
       filename,
       connections: settings.connections || 8,
@@ -334,8 +409,8 @@ async function maybeAutoDownload(tabId, normUrl) {
     }
 
     autoQueuedUrls.add(normUrl);
-    await persistAutoQueued();
-    await companionFetch('/jobs', { method: 'POST', body: JSON.stringify(job) });
+    const created = await companionFetch('/jobs', { method: 'POST', body: JSON.stringify(job) });
+    await claimStreamUrls([candidate.url, best?.url], created?.job?.id, tabId);
     bucket.set(normUrl, mergeCandidate(candidate, { autoQueued: true }));
     setAutoEvent(tabId, 'queued', `Auto-queued ${filename}.${container}`);
     void persistTab(tabId);
@@ -391,7 +466,9 @@ async function evaluateTabStreams(tabId, tabUrl) {
   }
   accepted.sort((a, b) => b.lastSeen - a.lastSeen);
   filtered.sort((a, b) => b.lastSeen - a.lastSeen);
-  return { accepted, filtered, effective, host, hasManifest, masterChildUrls };
+  const claimedSet = claimedUrlSetFromJobs(lastKnownJobs, claimedStreams);
+  const visibleAccepted = excludeClaimedStreams(accepted, claimedSet);
+  return { accepted: visibleAccepted, filtered, effective, host, hasManifest, masterChildUrls };
 }
 
 async function updateTabBadge(tabId) {
@@ -673,7 +750,13 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const tab = await resolveTargetTab(msg.tabId);
         const settings = await getSettings();
         let companion = { ok: false };
-        try { companion = await companionFetch('/status'); } catch (e) { companion = { ok: false, error: e.message }; }
+        try {
+          companion = await companionFetch('/status');
+          if (companion?.ok) {
+            const jRes = await companionFetch('/jobs', {}, false);
+            if (jRes?.jobs) syncClaimedFromJobs(jRes.jobs);
+          }
+        } catch (e) { companion = { ok: false, error: e.message }; }
 
         if (!tab) return { ok: true, tab: null, accepted: [], filtered: [], companion, settings };
 
@@ -766,6 +849,7 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           filename: `${safeName}.${ext}`,
           saveAs: false,
         });
+        await claimStreamUrls([msg.url], `browser_${downloadId}`, msg.tabId);
         return { ok: true, downloadId };
       }
 
@@ -776,6 +860,7 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           method: 'POST',
           body: JSON.stringify(msg.job),
         });
+        await claimStreamUrls([msg.job.sourceUrl, msg.job.video?.url], res?.job?.id, msg.tabId);
         return { ok: true, ...res };
       }
 
@@ -832,14 +917,20 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         return { ok: true, key, autoDownload: existing.autoDownload };
       }
 
-      case 'getJobs':
-        return { ok: true, ...(await companionFetch('/jobs')) };
+      case 'getJobs': {
+        const res = await companionFetch('/jobs');
+        if (res?.jobs) syncClaimedFromJobs(res.jobs);
+        return { ok: true, ...res };
+      }
 
       case 'stopJob':
         return await companionFetch(`/jobs/${encodeURIComponent(msg.jobId)}/stop`, { method: 'POST', body: '{}' });
 
-      case 'cancelJob':
-        return await companionFetch(`/jobs/${encodeURIComponent(msg.jobId)}/cancel`, { method: 'POST', body: '{}' });
+      case 'cancelJob': {
+        const res = await companionFetch(`/jobs/${encodeURIComponent(msg.jobId)}/cancel`, { method: 'POST', body: '{}' });
+        await releaseClaimedByJobId(msg.jobId);
+        return res;
+      }
 
       case 'deleteJob':
         return await companionFetch(`/jobs/${encodeURIComponent(msg.jobId)}`, { method: 'DELETE' });

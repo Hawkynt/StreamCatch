@@ -262,6 +262,8 @@ function renderPopupDownloads(jobs) {
       cancelBtn.onclick = async () => {
         if (!api) return;
         await api.runtime.sendMessage({ type: 'cancelJob', jobId: j.id });
+        const fresh = await api.runtime.sendMessage({ type: 'getTabState', tabId: currentState?.tab?.id });
+        if (fresh?.ok) render(fresh);
         pollPopupJobs();
       };
       top.appendChild(cancelBtn);
@@ -444,12 +446,17 @@ function render(state) {
           setStatus('Starting direct browser download…');
           const res = await api.runtime.sendMessage({
             type: 'directDownload',
+            tabId: currentState?.tab?.id,
             url: s.url,
             filename: currentState?.suggestedFilename || 'stream',
             extension: s.extension || 'mp4',
             drm: s.drm,
           });
           setStatus(res?.ok ? 'Saved via browser downloads.' : `Error: ${res?.error || 'failed'}`);
+          if (res?.ok) {
+            const fresh = await api.runtime.sendMessage({ type: 'getTabState', tabId: currentState?.tab?.id });
+            if (fresh?.ok) render(fresh);
+          }
         };
         actions.append(saveBtn);
       } else {
@@ -507,6 +514,7 @@ async function quickDownload(stream, container) {
     selectAllMatching: prefs.selectAllPreferredSubtitles !== false,
   });
   const job = {
+    sourceUrl: target.url,
     container,
     filename: currentState?.suggestedFilename || 'stream',
     connections: currentState?.settings?.connections || 8,
@@ -515,8 +523,13 @@ async function quickDownload(stream, container) {
     audio: pickedAudio,
     subtitles: pickedSubs,
   };
-  const res = await api.runtime.sendMessage({ type: 'startDownload', job });
+  const res = await api.runtime.sendMessage({ type: 'startDownload', tabId: currentState?.tab?.id, job });
   setStatus(res?.ok ? `Queued ${job.filename}.${container}` : `Error: ${res?.error || 'failed'}`);
+  if (res?.ok) {
+    const fresh = await api.runtime.sendMessage({ type: 'getTabState', tabId: currentState?.tab?.id });
+    if (fresh?.ok) render(fresh);
+    pollPopupJobs();
+  }
 }
 
 document.getElementById('show-filtered').addEventListener('change', () => currentState && render(currentState));

@@ -1193,8 +1193,17 @@ class CompanionApp:
     def enqueue_job(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         job_id = uuid.uuid4().hex[:12]
         now = time.time()
+        video = payload.get("video") if isinstance(payload.get("video"), dict) else {}
+        audio = payload.get("audio") if isinstance(payload.get("audio"), list) else []
+        source_url = (
+            payload.get("sourceUrl")
+            or video.get("url")
+            or (audio[0].get("url") if audio and isinstance(audio[0], dict) else "")
+            or ""
+        )
         job = {
             "id": job_id,
+            "sourceUrl": source_url,
             "filename": payload["filename"],
             "container": payload.get("container", "mkv"),
             "state": "queued",

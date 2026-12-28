@@ -1064,6 +1064,7 @@ class CompanionTests(unittest.TestCase):
             self.assertEqual(j1_final["speedBps"], 0)
             self.assertEqual(j2_final["state"], "cancelled", "cancelled queued job resurrected into downloading")
             self.assertEqual(j2_final["bytesDownloaded"], 0)
+            self.assertEqual(j1_final["sourceUrl"], f"{slow_url}/slow.m3u8")
         finally:
             srv.shutdown()
             srv.server_close()

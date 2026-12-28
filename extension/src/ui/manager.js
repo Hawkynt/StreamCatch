@@ -451,6 +451,7 @@ document.getElementById('batch-download')?.addEventListener('click', async () =>
     const pickedAudio = pickPreferredTracks(s.audioTracks || [], prefs.preferredAudioLanguages, { selectAllMatching: true });
     const pickedSubs = pickPreferredTracks(s.subtitleTracks || [], prefs.preferredSubtitleLanguages, { selectAllMatching: true });
     const job = {
+      sourceUrl: s.url,
       container,
       filename: t.suggestedFilename || 'stream',
       connections: parseInt(document.getElementById('connections').value, 10) || 8,
@@ -459,7 +460,7 @@ document.getElementById('batch-download')?.addEventListener('click', async () =>
       audio: pickedAudio,
       subtitles: pickedSubs,
     };
-    const r = await api.runtime.sendMessage({ type: 'startDownload', job });
+    const r = await api.runtime.sendMessage({ type: 'startDownload', tabId: t.tabId, job });
     if (r?.ok) queued += 1;
   }
   statusEl.textContent = `Queued ${queued} download(s) from selected tabs.`;
@@ -551,6 +552,7 @@ document.getElementById('start-btn').addEventListener('click', async () => {
   const muxedAudioLang = document.querySelector('select[data-muxed-audio-lang]')?.value || '';
 
   const job = {
+    sourceUrl: activeStream.url,
     container: document.getElementById('container').value,
     filename: document.getElementById('filename').value.trim() || 'stream',
     connections: parseInt(document.getElementById('connections').value, 10) || 8,
