@@ -291,9 +291,13 @@ async function initLive() {
   const streamUrl = qs.get('stream');
 
   const state = await api.runtime.sendMessage({ type: 'getTabState', tabId });
-  if (state?.settings?.preferences) {
-    userPreferences = { ...DEFAULT_PREFERENCES, ...state.settings.preferences };
-  }
+  const domRule = state?.effective || {};
+  userPreferences = {
+    ...DEFAULT_PREFERENCES,
+    ...(state?.settings?.preferences || {}),
+    ...(Array.isArray(domRule.preferredResolutions) && domRule.preferredResolutions.length ? { preferredResolutions: domRule.preferredResolutions } : {}),
+    ...(Array.isArray(domRule.preferredAudioLanguages) && domRule.preferredAudioLanguages.length ? { preferredAudioLanguages: domRule.preferredAudioLanguages } : {}),
+  };
   document.getElementById('filename').value = state?.suggestedFilename || 'stream';
   document.getElementById('container').value = state?.settings?.defaultContainer || 'mkv';
   document.getElementById('connections').value = state?.settings?.connections || 8;

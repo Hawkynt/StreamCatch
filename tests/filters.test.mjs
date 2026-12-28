@@ -204,3 +204,48 @@ test('deriveSimilarDomainRule derives editable domain filter rules from a select
   assert.equal(audioOnly.requireVideo, false);
   assert.equal(audioOnly.requireAudio, true);
 });
+
+test('resolveEffectiveFilter matches www. and bare host equivalently while preferring exact match', () => {
+  const cfg = {
+    global: DEFAULT_GLOBAL_FILTER,
+    domains: {
+      'example.org': { allowedTypes: ['hls'], requireAudio: true },
+    },
+  };
+  const onWww = resolveEffectiveFilter('www.example.org', cfg);
+  assert.deepEqual(onWww.allowedTypes, ['hls']);
+  assert.equal(onWww.requireAudio, true);
+  assert.equal(onWww.matchedPattern, 'example.org');
+
+  const cfgWww = {
+    global: DEFAULT_GLOBAL_FILTER,
+    domains: {
+      'www.example.org': { allowedTypes: ['dash'] },
+    },
+  };
+  const onBare = resolveEffectiveFilter('example.org', cfgWww);
+  assert.deepEqual(onBare.allowedTypes, ['dash']);
+  assert.equal(onBare.matchedPattern, 'www.example.org');
+});
+
+test('evaluateFilter enforces allowedUrlPatterns and hides child media playlists covered by a master playlist', () => {
+  const allowRule = {
+    ...DEFAULT_GLOBAL_FILTER,
+    allowedUrlPatterns: ['/master\\.m3u8', 'cdn-main\\.example'],
+  };
+  assert.equal(
+    evaluateFilter({ url: 'https://cdn-main.example/video/index.m3u8', streamType: 'hls' }, allowRule, {}).accepted,
+    true,
+  );
+  const rejected = evaluateFilter({ url: 'https://other-cdn.example/teaser.m3u8', streamType: 'hls' }, allowRule, {});
+  assert.equal(rejected.accepted, false);
+  assert.match(rejected.reason, /allowed pattern/i);
+
+  const childRes = evaluateFilter(
+    { url: 'https://cdn.example/v/1080p.m3u8', streamType: 'hls' },
+    DEFAULT_GLOBAL_FILTER,
+    { masterChildUrls: new Set(['https://cdn.example/v/1080p.m3u8']) },
+  );
+  assert.equal(childRes.accepted, false);
+  assert.match(childRes.reason, /master playlist/i);
+});

@@ -204,11 +204,28 @@ async function evaluateTabStreams(tabId, tabUrl) {
   const host = tabHost(tabUrl);
   const effective = resolveEffectiveFilter(host, cfg);
   const hasManifest = all.some((c) => c.streamType === 'hls' || c.streamType === 'dash');
+  const masterChildUrls = new Set();
+  for (const c of all) {
+    if ((c.streamType === 'hls' || c.streamType === 'dash') && Array.isArray(c.variants) && c.variants.length > 0) {
+      for (const v of c.variants) {
+        if (v?.url && normalizeStreamUrl(v.url) !== normalizeStreamUrl(c.url)) {
+          masterChildUrls.add(v.url);
+          masterChildUrls.add(normalizeStreamUrl(v.url));
+        }
+      }
+      for (const a of c.audioTracks || []) {
+        if (a?.url && normalizeStreamUrl(a.url) !== normalizeStreamUrl(c.url)) {
+          masterChildUrls.add(a.url);
+          masterChildUrls.add(normalizeStreamUrl(a.url));
+        }
+      }
+    }
+  }
 
   const accepted = [];
   const filtered = [];
   for (const item of all) {
-    const verdict = evaluateFilter(item, effective, { hasManifest });
+    const verdict = evaluateFilter(item, effective, { hasManifest, masterChildUrls });
     if (verdict.accepted) accepted.push(item);
     else filtered.push({ ...item, filterReason: verdict.reason });
   }

@@ -37,7 +37,10 @@ function wildcardSpecificity(hostname, pattern) {
   const host = normalizeHostPattern(hostname);
   const pat = normalizeHostPattern(pattern);
   if (!host || !pat) return -1;
-  if (pat === host) return 10000 + pat.length;
+  if (pat === host) return 20000 + pat.length;
+  const bareHost = host.replace(/^www\./, '');
+  const barePat = pat.replace(/^www\./, '');
+  if (bareHost && bareHost === barePat) return 10000 + pat.length;
   if (pat.startsWith('*.')) {
     const suffix = pat.slice(1); // ".example.com"
     if (host.endsWith(suffix) && host.length > suffix.length) {
@@ -96,6 +99,10 @@ export function evaluateFilter(candidate, rule, context = {}) {
     return { accepted: false, reason: 'raw segment hidden because manifest is present' };
   }
 
+  if (candidate.url && context.masterChildUrls instanceof Set && context.masterChildUrls.has(candidate.url)) {
+    return { accepted: false, reason: 'covered by detected master playlist' };
+  }
+
   if (Array.isArray(r.allowedTypes) && !r.allowedTypes.includes(streamType)) {
     return { accepted: false, reason: `blocked stream type: ${streamType || 'unknown'}` };
   }
@@ -103,6 +110,13 @@ export function evaluateFilter(candidate, rule, context = {}) {
   const ext = candidate.extension || extractUrlExtension(candidate.url || '');
   if (!candidate.confirmedByHeader && ext && Array.isArray(r.blockedExtensions) && r.blockedExtensions.includes(ext.toLowerCase())) {
     return { accepted: false, reason: `blocked extension: .${ext}` };
+  }
+
+  if (candidate.url && Array.isArray(r.allowedUrlPatterns) && r.allowedUrlPatterns.length > 0) {
+    const ok = r.allowedUrlPatterns.some((pat) => pat && matchesPattern(candidate.url, pat));
+    if (!ok) {
+      return { accepted: false, reason: 'did not match any allowed pattern' };
+    }
   }
 
   if (candidate.url && Array.isArray(r.blockedUrlPatterns)) {

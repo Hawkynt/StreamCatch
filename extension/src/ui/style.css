@@ -1,19 +1,37 @@
 :root {
   color-scheme: light dark;
+  --bg: #ffffff;
+  --fg: #0f172a;
+  --input-bg: #ffffff;
+  --menu-bg: #ffffff;
   --accent: #0EA5E9;
   --accent-strong: #0284C7;
   --ok: #16A34A;
   --warn: #D97706;
   --danger: #DC2626;
   --muted: #64748B;
-  --line: rgba(148, 163, 184, 0.28);
-  --hover: rgba(148, 163, 184, 0.14);
+  --line: rgba(148, 163, 184, 0.32);
+  --hover: rgba(148, 163, 184, 0.16);
   --card: rgba(148, 163, 184, 0.08);
 }
 
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0f172a;
+    --fg: #f1f5f9;
+    --input-bg: #1e293b;
+    --menu-bg: #1e293b;
+    --muted: #94a3b8;
+    --line: rgba(148, 163, 184, 0.28);
+    --hover: rgba(148, 163, 184, 0.16);
+    --card: rgba(30, 41, 59, 0.65);
+  }
+}
+
 * { box-sizing: border-box; }
-body { margin: 0; font: 13px/1.45 system-ui, -apple-system, sans-serif; }
-button, input, select { font: inherit; color: inherit; }
+body { margin: 0; font: 13px/1.45 system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--fg); }
+button, input, select, textarea { font: inherit; color: var(--fg); }
+select, select option, select optgroup { background-color: var(--input-bg); color: var(--fg); }
 
 .head {
   display: flex;
@@ -85,7 +103,7 @@ button, input, select { font: inherit; color: inherit; }
 .stream-card .title { flex: 1; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .stream-card .actions { display: flex; gap: 5px; flex-wrap: wrap; }
 .foot { display: flex; align-items: center; gap: 8px; padding: 8px 14px; border-top: 1px solid var(--line); font-size: 11px; color: var(--muted); }
-.foot input { width: 62px; padding: 1px 4px; border: 1px solid var(--line); border-radius: 4px; background: transparent; }
+.foot input { width: 62px; padding: 1px 4px; border: 1px solid var(--line); border-radius: 4px; background: var(--input-bg); color: var(--fg); }
 
 /* Full Manager & Filters pages */
 .page { max-width: 960px; margin: 0 auto; padding: 16px 20px; display: flex; flex-direction: column; gap: 14px; }
@@ -104,7 +122,8 @@ button, input, select { font: inherit; color: inherit; }
   padding: 6px 8px;
   border-radius: 6px;
   border: 1px solid var(--line);
-  background: transparent;
+  background: var(--input-bg);
+  color: var(--fg);
 }
 .progress-bar {
   position: relative;
@@ -135,13 +154,15 @@ button, input, select { font: inherit; color: inherit; }
   padding: 2px 6px;
   border-radius: 5px;
   border: 1px solid var(--line);
-  background: transparent;
+  background: var(--input-bg);
+  color: var(--fg);
   font-size: 11px;
   max-width: 175px;
 }
 .lang-select.missing {
   border-color: var(--accent);
-  background: rgba(14, 165, 233, 0.12);
+  background: var(--input-bg);
+  box-shadow: inset 0 0 0 1px rgba(14, 165, 233, 0.35);
 }
 .job-row { padding: 9px 11px; border: 1px solid var(--line); border-radius: 8px; display: flex; flex-direction: column; gap: 5px; }
 .job-row .top { display: flex; align-items: center; gap: 8px; }
@@ -159,9 +180,9 @@ table.rules th { color: var(--muted); font-weight: 600; }
   padding: 4px;
   border-radius: 8px;
   border: 1px solid var(--line);
-  background: Canvas;
-  color: CanvasText;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25);
+  background: var(--menu-bg);
+  color: var(--fg);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
   display: flex;
   flex-direction: column;
   gap: 2px;

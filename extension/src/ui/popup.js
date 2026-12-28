@@ -321,7 +321,13 @@ async function quickDownload(stream, container) {
     }
   }
   setStatus(`Starting ${container.toUpperCase()} download…`);
-  const prefs = { ...DEFAULT_PREFERENCES, ...(currentState?.settings?.preferences || {}) };
+  const domRule = currentState?.effective || {};
+  const prefs = {
+    ...DEFAULT_PREFERENCES,
+    ...(currentState?.settings?.preferences || {}),
+    ...(Array.isArray(domRule.preferredResolutions) && domRule.preferredResolutions.length ? { preferredResolutions: domRule.preferredResolutions } : {}),
+    ...(Array.isArray(domRule.preferredAudioLanguages) && domRule.preferredAudioLanguages.length ? { preferredAudioLanguages: domRule.preferredAudioLanguages } : {}),
+  };
   const best = pickPreferredVariant(target.variants || [], prefs);
   const pickedAudio = pickPreferredTracks(target.audioTracks || [], prefs.preferredAudioLanguages, {
     selectAllMatching: prefs.selectAllPreferredAudio !== false,

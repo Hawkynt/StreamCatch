@@ -1,5 +1,5 @@
 // Per-domain filter rule editor (live + demo mode).
-import { DEFAULT_GLOBAL_FILTER } from '../domain/filters.js';
+import { DEFAULT_GLOBAL_FILTER, resolveEffectiveFilter } from '../domain/filters.js';
 
 const api = (globalThis.browser?.runtime?.id ? globalThis.browser : null)
   || (globalThis.chrome?.runtime?.id ? globalThis.chrome : null);
@@ -29,6 +29,10 @@ function loadDomainRuleIntoForm(pattern, rule = {}, bannerMsg = '') {
   document.getElementById('d-min-dur').value = rule.minDurationSeconds !== undefined ? String(rule.minDurationSeconds) : '';
   document.getElementById('d-req-video').checked = Boolean(rule.requireVideo);
   document.getElementById('d-req-audio').checked = Boolean(rule.requireAudio);
+  document.getElementById('d-allow-patterns').value = (rule.allowedUrlPatterns || []).join('\n');
+  document.getElementById('d-block-patterns').value = (rule.blockedUrlPatterns || []).join('\n');
+  document.getElementById('d-pref-res').value = (rule.preferredResolutions || []).join(', ');
+  document.getElementById('d-pref-audio').value = (rule.preferredAudioLanguages || []).join(', ');
   const allowed = new Set(Array.isArray(rule.allowedTypes) ? rule.allowedTypes : []);
   for (const cb of document.querySelectorAll('#d-types input[type="checkbox"]')) {
     cb.checked = allowed.has(cb.value);
@@ -56,12 +60,14 @@ function applyQueryPrefill() {
     }
   }
   if (domain) {
-    const existing = config.domains?.[domain] || { enabled: true };
+    const resolved = resolveEffectiveFilter(domain, config);
+    const matchedKey = resolved.matchedPattern;
+    const existing = matchedKey ? config.domains[matchedKey] : { enabled: true };
     loadDomainRuleIntoForm(
-      domain,
+      matchedKey || domain,
       existing,
-      config.domains?.[domain]
-        ? `Editing existing filter rule for ${domain}.`
+      matchedKey
+        ? `Editing existing filter rule for ${matchedKey} (matches ${domain}).`
         : `Creating a new per-domain filter rule for ${domain}.`,
     );
   }
@@ -182,6 +188,14 @@ document.getElementById('add-domain').addEventListener('click', async () => {
   if (dur !== '') rule.minDurationSeconds = Math.max(0, parseInt(dur, 10) || 0);
   const pickedTypes = [...document.querySelectorAll('#d-types input[type="checkbox"]:checked')].map((el) => el.value);
   if (pickedTypes.length > 0) rule.allowedTypes = pickedTypes;
+  const allowPats = document.getElementById('d-allow-patterns').value.split('\n').map((s) => s.trim()).filter(Boolean);
+  if (allowPats.length > 0) rule.allowedUrlPatterns = allowPats;
+  const blockPats = document.getElementById('d-block-patterns').value.split('\n').map((s) => s.trim()).filter(Boolean);
+  if (blockPats.length > 0) rule.blockedUrlPatterns = blockPats;
+  const dRes = document.getElementById('d-pref-res').value.split(',').map((s) => s.trim()).filter(Boolean);
+  if (dRes.length > 0) rule.preferredResolutions = dRes;
+  const dAud = document.getElementById('d-pref-audio').value.split(',').map((s) => s.trim()).filter(Boolean);
+  if (dAud.length > 0) rule.preferredAudioLanguages = dAud;
   config.domains[pattern] = rule;
   document.getElementById('draft-banner').textContent = '';
   await persist(`Saved rule for ${pattern}.`);

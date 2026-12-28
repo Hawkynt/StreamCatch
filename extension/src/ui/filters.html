@@ -107,6 +107,26 @@
           <label><input type="checkbox" value="extractor"> Extractor</label>
         </div>
       </div>
+      <div class="grid-2">
+        <div class="field">
+          <label for="d-allow-patterns">Allowed URL patterns (optional, one regex per line)</label>
+          <textarea id="d-allow-patterns" rows="2" placeholder="Leave empty to allow any non-blocked URL"></textarea>
+        </div>
+        <div class="field">
+          <label for="d-block-patterns">Blocked URL patterns (optional, overrides global when set)</label>
+          <textarea id="d-block-patterns" rows="2" placeholder="Leave empty to inherit global blocked patterns"></textarea>
+        </div>
+      </div>
+      <div class="grid-2">
+        <div class="field">
+          <label for="d-pref-res">Domain preferred resolutions (optional, e.g. 1080p, 720p)</label>
+          <input id="d-pref-res" type="text" placeholder="inherit global">
+        </div>
+        <div class="field">
+          <label for="d-pref-audio">Domain preferred audio ISO codes (optional, e.g. deu, eng)</label>
+          <input id="d-pref-audio" type="text" placeholder="inherit global">
+        </div>
+      </div>
       <div style="display:flex; gap:14px; align-items:center; flex-wrap:wrap;">
         <label><input type="checkbox" id="d-enabled" checked> Detection enabled</label>
         <label><input type="checkbox" id="d-req-video"> Require video</label>
