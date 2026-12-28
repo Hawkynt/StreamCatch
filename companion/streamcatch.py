@@ -644,6 +644,26 @@ class MultiHostDownloader:
         self.timeout = float(timeout)
         self._lock = threading.Lock()
         self._host_sems: Dict[str, threading.Semaphore] = {}
+        self._active_resps: Dict[int, set] = {}
+
+    def abort_event(self, cancel_event: Optional[threading.Event]) -> None:
+        if cancel_event is None:
+            return
+        cancel_event.set()
+        key = id(cancel_event)
+        with self._lock:
+            resps = list(self._active_resps.get(key, ()))
+        for resp in resps:
+            try:
+                sock = getattr(getattr(resp, "fp", None), "raw", None)
+                if sock and hasattr(sock, "_sock") and sock._sock:
+                    sock._sock.close()
+            except Exception:
+                pass
+            try:
+                resp.close()
+            except Exception:
+                pass
 
     def _host_key(self, url: str) -> str:
         p = urllib.parse.urlsplit(url)
@@ -673,6 +693,7 @@ class MultiHostDownloader:
             hdrs["Range"] = f"bytes={byte_range[0]}-{byte_range[1]}"
 
         sem = self._host_semaphore(url)
+        ev_key = id(cancel_event) if cancel_event is not None else None
         last_err: Optional[Exception] = None
         for attempt in range(self.max_retries):
             if cancel_event and cancel_event.is_set():
@@ -681,28 +702,53 @@ class MultiHostDownloader:
                 if cancel_event and cancel_event.is_set():
                     raise CancelledError("download cancelled")
                 req = urllib.request.Request(url, headers=hdrs, method="GET")
+                resp = None
                 try:
-                    with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                        resp_hdrs = {k.lower(): v for k, v in resp.headers.items()}
-                        if on_chunk is None:
-                            data = resp.read()
-                        else:
-                            buf = bytearray()
-                            while True:
-                                if cancel_event and cancel_event.is_set():
-                                    raise CancelledError("download cancelled")
-                                piece = resp.read(65536)
-                                if not piece:
-                                    break
-                                buf.extend(piece)
-                                on_chunk(len(piece))
-                            data = bytes(buf)
-                        return data, resp_hdrs
-                except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError) as exc:
+                    resp = urllib.request.urlopen(req, timeout=self.timeout)
+                    if ev_key is not None:
+                        with self._lock:
+                            self._active_resps.setdefault(ev_key, set()).add(resp)
+                    resp_hdrs = {k.lower(): v for k, v in resp.headers.items()}
+                    buf = bytearray()
+                    while True:
+                        if cancel_event and cancel_event.is_set():
+                            raise CancelledError("download cancelled")
+                        piece = resp.read(32768)
+                        if not piece:
+                            break
+                        buf.extend(piece)
+                        if on_chunk is not None:
+                            on_chunk(len(piece))
+                    if cancel_event and cancel_event.is_set():
+                        raise CancelledError("download cancelled")
+                    return bytes(buf), resp_hdrs
+                except CancelledError:
+                    raise
+                except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+                    if cancel_event and cancel_event.is_set():
+                        raise CancelledError("download cancelled")
                     if isinstance(exc, urllib.error.HTTPError) and 400 <= exc.code < 500 and exc.code != 429:
                         raise
                     last_err = exc
-            time.sleep(min(4.0, 0.3 * (2 ** attempt)))
+                finally:
+                    if resp is not None:
+                        if ev_key is not None:
+                            with self._lock:
+                                bucket = self._active_resps.get(ev_key)
+                                if bucket is not None:
+                                    bucket.discard(resp)
+                                    if not bucket:
+                                        self._active_resps.pop(ev_key, None)
+                        try:
+                            resp.close()
+                        except Exception:
+                            pass
+            delay = min(4.0, 0.3 * (2 ** attempt))
+            if cancel_event is not None:
+                if cancel_event.wait(delay):
+                    raise CancelledError("download cancelled")
+            else:
+                time.sleep(delay)
         raise RuntimeError(f"failed fetching {url}: {last_err}")
 
     def _probe_head(self, url: str, headers: Optional[Dict[str, str]]) -> Tuple[int, bool]:
@@ -1184,6 +1230,8 @@ class CompanionApp:
             return True
 
     def cancel_job(self, job_id: str) -> bool:
+        ev = None
+        proc = None
         with self._lock:
             if job_id not in self._jobs:
                 return False
@@ -1194,11 +1242,18 @@ class CompanionApp:
             if sev:
                 sev.set()
             proc = self._procs.get(job_id)
-            if proc and proc.poll() is None:
-                proc.terminate()
             self._jobs[job_id]["state"] = "cancelled"
+            self._jobs[job_id]["speedBps"] = 0
+            self._jobs[job_id]["etaSeconds"] = None
             self._jobs[job_id]["updatedAt"] = time.time()
-            return True
+        if ev is not None:
+            self.downloader.abort_event(ev)
+        if proc and proc.poll() is None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        return True
 
     def delete_job(self, job_id: str) -> bool:
         with self._lock:
@@ -1216,6 +1271,8 @@ class CompanionApp:
         with self._lock:
             j = self._jobs.get(job_id)
             if j is not None:
+                if j.get("state") == "cancelled":
+                    return
                 j.update(fields)
                 j["updatedAt"] = time.time()
 
@@ -1506,6 +1563,8 @@ class CompanionApp:
 
         def make_cb(key: str) -> Callable[[int, int, int, int], None]:
             def cb(done_b: int, tot_b: int, done_s: int, tot_s: int) -> None:
+                if cancel_ev.is_set():
+                    return
                 with prog_lock:
                     track_progress[key] = (done_b, tot_b, done_s, tot_s)
                     sum_b = sum(v[0] for v in track_progress.values())
@@ -1527,6 +1586,8 @@ class CompanionApp:
             return cb
 
         try:
+            if cancel_ev.is_set():
+                raise CancelledError("download cancelled")
             self._update_job(job_id, state="downloading")
             video_spec = payload.get("video")
             audio_specs = payload.get("audio") or []
@@ -1544,6 +1605,8 @@ class CompanionApp:
             results: Dict[str, Path] = {}
             primary_key = "video" if video_spec else (tasks[0][0] if tasks else None)
             def on_primary_segments(states: List[Dict[str, Any]]) -> None:
+                if cancel_ev.is_set():
+                    return
                 self._update_job(job_id, segmentStates=states)
 
             with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, max(1, len(tasks)))) as track_pool:

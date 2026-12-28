@@ -971,6 +971,105 @@ class CompanionTests(unittest.TestCase):
             mock_srv.shutdown()
             mock_srv.server_close()
 
+    def test_cancel_aborts_inflight_and_queued_downloads_immediately(self):
+        import streamcatch
+
+        # Slow-trickling HLS server: each segment takes ~3 seconds if not aborted mid-read
+        playlist = (
+            "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:3\n"
+            + "".join(f"#EXTINF:1.0,\n/slow{i}.ts\n" for i in range(12))
+            + "#EXT-X-ENDLIST\n"
+        ).encode("utf-8")
+
+        class SlowHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_GET(self):
+                if self.path == "/slow.m3u8":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+                    self.send_header("Content-Length", str(len(playlist)))
+                    self.end_headers()
+                    self.wfile.write(playlist)
+                    return
+                if self.path.startswith("/slow"):
+                    total = 60 * 4096
+                    self.send_response(200)
+                    self.send_header("Content-Type", "video/mp2t")
+                    self.send_header("Content-Length", str(total))
+                    self.end_headers()
+                    try:
+                        for _ in range(60):
+                            self.wfile.write(b"X" * 4096)
+                            self.wfile.flush()
+                            time.sleep(0.05)
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        pass
+                    return
+                self.send_error(404)
+
+        slow_srv = ThreadedHTTPServer(("127.0.0.1", 0), SlowHandler)
+        threading.Thread(target=slow_srv.serve_forever, daemon=True).start()
+        slow_url = f"http://127.0.0.1:{slow_srv.server_address[1]}"
+
+        app = streamcatch.CompanionApp(output_dir=self.out_dir, max_concurrent_jobs=1)
+        srv = streamcatch.create_http_server("127.0.0.1", 0, app)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        try:
+            _, r1 = api_request(base, "POST", "/jobs", body={
+                "container": "mkv", "filename": "SlowActive", "connections": 4,
+                "video": {"url": f"{slow_url}/slow.m3u8", "type": "hls"},
+            })
+            _, r2 = api_request(base, "POST", "/jobs", body={
+                "container": "mkv", "filename": "SlowQueued", "connections": 4,
+                "video": {"url": f"{slow_url}/slow.m3u8", "type": "hls"},
+            })
+            id1, id2 = r1["job"]["id"], r2["job"]["id"]
+
+            # Wait briefly for job 1 to enter downloading
+            deadline = time.time() + 5
+            while time.time() < deadline:
+                _, listing = api_request(base, "GET", "/jobs")
+                j1 = next(j for j in listing["jobs"] if j["id"] == id1)
+                if j1["state"] == "downloading":
+                    break
+                time.sleep(0.05)
+            time.sleep(0.15)
+
+            # Cancel queued job 2 first, then active job 1
+            api_request(base, "POST", f"/jobs/{id2}/cancel", body={})
+            t_cancel = time.time()
+            api_request(base, "POST", f"/jobs/{id1}/cancel", body={})
+
+            # Job 1's worker MUST actually exit and remove its staging dir within 1.0s (not wait 3s for resp.read())
+            staging1 = self.out_dir / ".streamcatch-tmp" / id1
+            exited_fast = False
+            deadline = time.time() + 1.0
+            while time.time() < deadline:
+                if not staging1.exists():
+                    exited_fast = True
+                    break
+                time.sleep(0.05)
+            self.assertTrue(exited_fast, "active download worker kept running inside blocking resp.read() after cancel")
+            self.assertLess(time.time() - t_cancel, 1.0)
+
+            # Give executor a moment to pick up queued job 2 — it MUST stay cancelled, never resurrect into downloading!
+            time.sleep(0.25)
+            _, snap = api_request(base, "GET", "/jobs")
+            j1_final = next(j for j in snap["jobs"] if j["id"] == id1)
+            j2_final = next(j for j in snap["jobs"] if j["id"] == id2)
+            self.assertEqual(j1_final["state"], "cancelled")
+            self.assertEqual(j1_final["speedBps"], 0)
+            self.assertEqual(j2_final["state"], "cancelled", "cancelled queued job resurrected into downloading")
+            self.assertEqual(j2_final["bytesDownloaded"], 0)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            slow_srv.shutdown()
+            slow_srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
