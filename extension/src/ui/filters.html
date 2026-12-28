@@ -96,15 +96,21 @@
           </div>
         </div>
       </div>
-      <div class="field">
-        <label>Allowed stream types (leave all unchecked to inherit global)</label>
-        <div class="type-pills" id="d-types">
-          <label><input type="checkbox" value="hls"> HLS</label>
-          <label><input type="checkbox" value="dash"> DASH</label>
-          <label><input type="checkbox" value="progressive"> Progressive</label>
-          <label><input type="checkbox" value="audio"> Audio</label>
-          <label><input type="checkbox" value="subtitle"> Subtitle</label>
-          <label><input type="checkbox" value="extractor"> Extractor</label>
+      <div class="grid-2">
+        <div class="field">
+          <label for="d-min-height">Min video resolution height (px, e.g. 240, 720, 1080)</label>
+          <input id="d-min-height" type="number" min="0" placeholder="0 (any)">
+        </div>
+        <div class="field">
+          <label>Allowed stream types (leave all unchecked to inherit global)</label>
+          <div class="type-pills" id="d-types">
+            <label><input type="checkbox" value="hls"> HLS</label>
+            <label><input type="checkbox" value="dash"> DASH</label>
+            <label><input type="checkbox" value="progressive"> Progressive</label>
+            <label><input type="checkbox" value="audio"> Audio</label>
+            <label><input type="checkbox" value="subtitle"> Subtitle</label>
+            <label><input type="checkbox" value="extractor"> Extractor</label>
+          </div>
         </div>
       </div>
       <div class="grid-2">
@@ -131,6 +137,7 @@
         <label><input type="checkbox" id="d-enabled" checked> Detection enabled</label>
         <label><input type="checkbox" id="d-req-video"> Require video</label>
         <label><input type="checkbox" id="d-req-audio"> Require ≥ 1 audio stream</label>
+        <label><input type="checkbox" id="d-auto-download"> Auto-download matching streams</label>
         <button class="btn" id="add-domain" style="margin-left:auto;">Save domain rule</button>
       </div>
       <div class="status-msg" id="status"></div>

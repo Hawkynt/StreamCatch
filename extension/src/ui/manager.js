@@ -69,6 +69,21 @@ const DEMO_DATA = {
 
 let activeStream = null;
 let userPreferences = DEFAULT_PREFERENCES;
+let allOpenTabs = [];
+let lastJobs = [];
+
+function switchPane(paneId) {
+  for (const btn of document.querySelectorAll('.tabs button')) {
+    const active = btn.dataset.pane === paneId;
+    btn.classList.toggle('active', active);
+    const pane = document.getElementById(btn.dataset.pane);
+    if (pane) pane.classList.toggle('hidden', !active);
+  }
+}
+
+for (const btn of document.querySelectorAll('.tabs button')) {
+  btn.addEventListener('click', () => switchPane(btn.dataset.pane));
+}
 
 function fmtRate(bps) {
   if (!bps) return '0 B/s';
@@ -204,8 +219,8 @@ function renderTracks(stream) {
   }
 }
 
-function renderJobs(jobs) {
-  const box = document.getElementById('jobs');
+function renderJobsInto(box, jobs) {
+  if (!box) return;
   box.innerHTML = '';
   if (!jobs?.length) {
     box.innerHTML = '<div class="muted">No downloads yet.</div>';
@@ -285,10 +300,59 @@ function renderJobs(jobs) {
   }
 }
 
+function renderJobs(jobs) {
+  lastJobs = jobs || [];
+  const cnt = document.getElementById('jobs-count');
+  if (cnt) cnt.textContent = String(lastJobs.length);
+  renderJobsInto(document.getElementById('jobs'), lastJobs);
+  renderJobsInto(document.getElementById('jobs-full'), lastJobs);
+}
+
+function renderAllTabs(tabs) {
+  allOpenTabs = tabs || [];
+  const cnt = document.getElementById('all-tabs-count');
+  if (cnt) cnt.textContent = String(allOpenTabs.length);
+  const box = document.getElementById('all-tabs-list');
+  if (!box) return;
+  box.innerHTML = '';
+  if (allOpenTabs.length === 0) {
+    box.innerHTML = '<div class="muted">No other open tabs have detected streams yet. Open video tabs and click Refresh.</div>';
+    return;
+  }
+  allOpenTabs.forEach((t, idx) => {
+    const downloadable = (t.accepted || []).filter((s) => !s.drm);
+    const primary = downloadable[0];
+    const row = document.createElement('div');
+    row.className = 'tab-row';
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.dataset.tabBatchIdx = String(idx);
+    cb.checked = Boolean(primary && !primary.autoQueued);
+    cb.disabled = !primary;
+    const grow = document.createElement('div');
+    grow.className = 'grow';
+    const title = document.createElement('div');
+    title.className = 't-title';
+    title.textContent = t.suggestedFilename || t.title;
+    const sub = document.createElement('div');
+    sub.className = 't-sub';
+    sub.textContent = `${t.host} · ${downloadable.length} stream(s)${primary ? ` · ${(primary.streamType || '').toUpperCase()}` : ' · DRM only'}`;
+    grow.append(title, sub);
+    const badge = document.createElement('span');
+    badge.className = `badge ${primary?.autoQueued ? 'mp4' : (!primary ? 'drm' : '')}`;
+    badge.textContent = primary?.autoQueued ? 'AUTO-QUEUED' : (primary ? (primary.streamType || 'READY').toUpperCase() : 'DRM');
+    row.append(cb, grow, badge);
+    box.appendChild(row);
+  });
+}
+
 async function initLive() {
   const qs = new URLSearchParams(location.search);
   const tabId = qs.get('tabId') ? parseInt(qs.get('tabId'), 10) : undefined;
   const streamUrl = qs.get('stream');
+  const view = qs.get('view');
+  if (view === 'downloads') switchPane('pane-downloads');
+  else if (view === 'tabs') switchPane('pane-all-tabs');
 
   const state = await api.runtime.sendMessage({ type: 'getTabState', tabId });
   const domRule = state?.effective || {};
@@ -315,9 +379,75 @@ async function initLive() {
   }
   renderTracks(chosen || {});
 
+  const [jobsRes, tabsRes] = await Promise.all([
+    api.runtime.sendMessage({ type: 'getJobs' }),
+    api.runtime.sendMessage({ type: 'getAllTabsStreams' }),
+  ]);
+  if (jobsRes?.ok) renderJobs(jobsRes.jobs);
+  if (tabsRes?.ok) renderAllTabs(tabsRes.tabs);
+}
+
+document.getElementById('batch-select-all')?.addEventListener('click', () => {
+  const cbs = [...document.querySelectorAll('input[data-tab-batch-idx]:not(:disabled)')];
+  const anyUnchecked = cbs.some((c) => !c.checked);
+  for (const c of cbs) c.checked = anyUnchecked;
+});
+
+document.getElementById('batch-download')?.addEventListener('click', async () => {
+  if (!api) return;
+  const statusEl = document.getElementById('batch-status');
+  const container = document.getElementById('batch-container').value || 'mkv';
+  const checked = [...document.querySelectorAll('input[data-tab-batch-idx]:checked')];
+  if (checked.length === 0) {
+    statusEl.textContent = 'Select at least one tab to download.';
+    return;
+  }
+  let queued = 0;
+  for (const cb of checked) {
+    const t = allOpenTabs[parseInt(cb.dataset.tabBatchIdx, 10)];
+    let s = (t?.accepted || []).find((x) => !x.drm);
+    if (!s) continue;
+    if ((!s.variants?.length) && (s.streamType === 'hls' || s.streamType === 'dash')) {
+      const probed = await api.runtime.sendMessage({ type: 'probeStream', tabId: t.tabId, url: s.url, headers: s.headers || {} });
+      if (probed?.ok) s = { ...s, ...probed };
+    }
+    if (s.drm) continue;
+    const domRule = t.effective || {};
+    const prefs = {
+      ...userPreferences,
+      ...(Array.isArray(domRule.preferredResolutions) && domRule.preferredResolutions.length ? { preferredResolutions: domRule.preferredResolutions } : {}),
+      ...(Array.isArray(domRule.preferredAudioLanguages) && domRule.preferredAudioLanguages.length ? { preferredAudioLanguages: domRule.preferredAudioLanguages } : {}),
+    };
+    const best = pickPreferredVariant(s.variants || [], prefs);
+    const pickedAudio = pickPreferredTracks(s.audioTracks || [], prefs.preferredAudioLanguages, { selectAllMatching: true });
+    const pickedSubs = pickPreferredTracks(s.subtitleTracks || [], prefs.preferredSubtitleLanguages, { selectAllMatching: true });
+    const job = {
+      container,
+      filename: t.suggestedFilename || 'stream',
+      connections: parseInt(document.getElementById('connections').value, 10) || 8,
+      headers: s.headers || {},
+      video: { url: best?.url || s.url, type: best?.type || s.streamType || 'progressive', initUrl: best?.initUrl, segments: best?.segments, drm: s.drm },
+      audio: pickedAudio,
+      subtitles: pickedSubs,
+    };
+    const r = await api.runtime.sendMessage({ type: 'startDownload', job });
+    if (r?.ok) queued += 1;
+  }
+  statusEl.textContent = `Queued ${queued} download(s) from selected tabs.`;
   const jobsRes = await api.runtime.sendMessage({ type: 'getJobs' });
   if (jobsRes?.ok) renderJobs(jobsRes.jobs);
-}
+});
+
+document.getElementById('clear-finished')?.addEventListener('click', async () => {
+  if (!api) return;
+  for (const j of lastJobs) {
+    if (j.state === 'done' || j.state === 'failed' || j.state === 'cancelled') {
+      await api.runtime.sendMessage({ type: 'deleteJob', jobId: j.id });
+    }
+  }
+  const r = await api.runtime.sendMessage({ type: 'getJobs' });
+  if (r?.ok) renderJobs(r.jobs);
+});
 
 document.getElementById('start-btn').addEventListener('click', async () => {
   if (!api || !activeStream) return;
@@ -376,4 +506,8 @@ if (api) {
   document.getElementById('filename').value = DEMO_DATA.suggestedFilename;
   renderTracks(DEMO_DATA.stream);
   renderJobs(DEMO_DATA.jobs);
+  renderAllTabs([
+    { tabId: 1, host: 'video.example.org', suggestedFilename: 'Alpine Winter Documentary', accepted: [{ streamType: 'hls', drm: false }] },
+    { tabId: 2, host: 'video.example.org', suggestedFilename: 'Episode 02 - Summit', accepted: [{ streamType: 'hls', drm: false, autoQueued: true }] },
+  ]);
 }

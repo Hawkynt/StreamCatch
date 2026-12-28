@@ -20,6 +20,8 @@ export const DEFAULT_GLOBAL_FILTER = Object.freeze({
   hideSegmentsWhenManifestPresent: true,
   requireVideo: false,
   requireAudio: false,
+  minHeight: 0,
+  autoDownload: false,
   hideDrm: false,
 });
 
@@ -163,7 +165,36 @@ export function evaluateFilter(candidate, rule, context = {}) {
     }
   }
 
+  if (r.minHeight > 0) {
+    const heights = [];
+    if (Number(candidate.height) > 0) heights.push(Number(candidate.height));
+    if (Array.isArray(candidate.variants)) {
+      for (const v of candidate.variants) {
+        if (Number(v?.height) > 0) heights.push(Number(v.height));
+      }
+    }
+    if (heights.length > 0) {
+      const maxH = Math.max(...heights);
+      if (maxH < r.minHeight) {
+        return { accepted: false, reason: `below minimum resolution (${maxH}p < ${r.minHeight}p)` };
+      }
+    }
+  }
+
   return { accepted: true, reason: null };
+}
+
+export function shouldAutoDownload(candidate, rule, context = {}, seenUrls = new Set()) {
+  if (!rule?.autoDownload) return { auto: false, reason: 'auto-download disabled' };
+  if (!candidate?.url) return { auto: false, reason: 'missing url' };
+  if (candidate.drm) return { auto: false, reason: 'DRM-protected streams cannot be downloaded' };
+  if (candidate.isLive) return { auto: false, reason: 'live streams require explicit recording' };
+  if (seenUrls instanceof Set && seenUrls.has(candidate.url)) {
+    return { auto: false, reason: 'already queued' };
+  }
+  const verdict = evaluateFilter(candidate, rule, context);
+  if (!verdict.accepted) return { auto: false, reason: verdict.reason };
+  return { auto: true, reason: null };
 }
 
 export function deriveSimilarDomainRule(candidate = {}) {

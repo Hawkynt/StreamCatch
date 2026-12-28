@@ -1,8 +1,9 @@
 // StreamCatch Manifest V3 background service worker / event page (spec §3, §8, §9).
 import { classifyStream, extractRelevantHeaders, parseContentRangeTotal, normalizeStreamUrl, mergeCandidate } from '../domain/streams.js';
 import { sniffManifestText } from '../domain/manifests.js';
-import { DEFAULT_GLOBAL_FILTER, resolveEffectiveFilter, evaluateFilter } from '../domain/filters.js';
+import { DEFAULT_GLOBAL_FILTER, resolveEffectiveFilter, evaluateFilter, shouldAutoDownload } from '../domain/filters.js';
 import { deriveFilename } from '../domain/naming.js';
+import { DEFAULT_PREFERENCES, pickPreferredVariant, pickPreferredTracks } from '../domain/preferences.js';
 import { computeBadgeState, isDocumentNavigation } from '../domain/badge.js';
 import { COMPANION_HEADER, DEFAULT_PORT, validateDownloadJob } from '../domain/protocol.js';
 
@@ -28,6 +29,8 @@ const DEFAULT_SETTINGS = {
 const tabStreams = new Map(); // tabId -> Map<normalizedUrl, candidate>
 const tabUrls = new Map(); // tabId -> last known URL
 const pendingHeaders = new Map(); // requestId -> relevantHeaders
+const autoQueuedUrls = new Set(); // normalized stream URLs already auto-queued
+const autoInFlight = new Set(); // normalized stream URLs currently being probed for auto-download
 let autostartPromise = null;
 let hydratePromise = null;
 
@@ -76,6 +79,9 @@ async function ensureHydrated() {
           if (v.url && !tabUrls.has(tabId)) {
             tabUrls.set(tabId, v.url);
           }
+        }
+        if (Array.isArray(all?.autoQueuedUrls)) {
+          for (const u of all.autoQueuedUrls) autoQueuedUrls.add(u);
         }
       } catch {
         // ignore
@@ -194,6 +200,134 @@ function recordCandidate(tabId, entry) {
   }
   void persistTab(tabId);
   void updateTabBadge(tabId);
+  void maybeAutoDownload(tabId, key);
+}
+
+async function persistAutoQueued() {
+  if (!api.storage?.session) return;
+  try {
+    await api.storage.session.set({ autoQueuedUrls: [...autoQueuedUrls].slice(-500) });
+  } catch {
+    // ignore
+  }
+}
+
+async function maybeAutoDownload(tabId, normUrl) {
+  if (autoQueuedUrls.has(normUrl) || autoInFlight.has(normUrl)) return;
+  await ensureHydrated();
+  let tab;
+  try { tab = await api.tabs.get(tabId); } catch { return; }
+  if (!tab?.url || !/^https?:\/\//i.test(tab.url)) return;
+
+  const cfg = await getFilterConfig();
+  const host = tabHost(tab.url);
+  const effective = resolveEffectiveFilter(host, cfg);
+  if (!effective.autoDownload) return;
+
+  const bucket = tabStreams.get(tabId);
+  let candidate = bucket?.get(normUrl);
+  if (!candidate || candidate.drm || candidate.isLive) return;
+
+  // Pre-filter before spending a companion probe call
+  const evalPre = await evaluateTabStreams(tabId, tab.url);
+  const preVerdict = shouldAutoDownload(candidate, effective, {
+    hasManifest: evalPre.hasManifest,
+    masterChildUrls: evalPre.masterChildUrls,
+  }, autoQueuedUrls);
+  if (!preVerdict.auto) return;
+
+  autoInFlight.add(normUrl);
+  try {
+    // Probe HLS/DASH manifests so minHeight, requireAudio, drm, isLive and tracks are verified first
+    if ((candidate.streamType === 'hls' || candidate.streamType === 'dash') && (!candidate.variants || candidate.variants.length === 0)) {
+      const probed = await companionFetch('/probe', {
+        method: 'POST',
+        body: JSON.stringify({ url: candidate.url, headers: candidate.headers || {}, useExtractor: false }),
+      });
+      if (probed?.ok) {
+        candidate = mergeCandidate(candidate, {
+          streamType: probed.streamType || candidate.streamType,
+          drm: Boolean(probed.drm),
+          drmReason: probed.drmReason || null,
+          isLive: Boolean(probed.isLive),
+          durationSeconds: probed.durationSeconds || candidate.durationSeconds,
+          variants: probed.variants || [],
+          audioTracks: probed.audioTracks || [],
+          subtitleTracks: probed.subtitleTracks || [],
+        });
+        bucket.set(normUrl, candidate);
+        void persistTab(tabId);
+      }
+    }
+
+    const evalPost = await evaluateTabStreams(tabId, tab.url);
+    const postVerdict = shouldAutoDownload(candidate, effective, {
+      hasManifest: evalPost.hasManifest,
+      masterChildUrls: evalPost.masterChildUrls,
+    }, autoQueuedUrls);
+    if (!postVerdict.auto) return;
+
+    const settings = await getSettings();
+    const prefs = {
+      ...DEFAULT_PREFERENCES,
+      ...(settings.preferences || {}),
+      ...(Array.isArray(effective.preferredResolutions) && effective.preferredResolutions.length ? { preferredResolutions: effective.preferredResolutions } : {}),
+      ...(Array.isArray(effective.preferredAudioLanguages) && effective.preferredAudioLanguages.length ? { preferredAudioLanguages: effective.preferredAudioLanguages } : {}),
+    };
+    const best = pickPreferredVariant(candidate.variants || [], prefs);
+    const pickedAudio = pickPreferredTracks(candidate.audioTracks || [], prefs.preferredAudioLanguages, {
+      selectAllMatching: prefs.selectAllPreferredAudio !== false,
+    });
+    const pickedSubs = pickPreferredTracks(candidate.subtitleTracks || [], prefs.preferredSubtitleLanguages, {
+      selectAllMatching: prefs.selectAllPreferredSubtitles !== false,
+    });
+    const pageMeta = await probePageDom(tabId);
+    const container = settings.defaultContainer || 'mkv';
+    const filename = deriveFilename({
+      pageMeta,
+      tabTitle: tab.title || '',
+      pageUrl: tab.url || '',
+      url: candidate.url,
+      resolution: best?.height ? `${best.height}p` : '',
+      vcodec: best?.codecs || '',
+      acodec: pickedAudio[0]?.codec || best?.codecs || '',
+      channels: pickedAudio[0]?.channels || '',
+      lang: pickedAudio[0]?.language || '',
+      container,
+      cleanTitle: settings.cleanTitle !== false,
+      domain: host,
+      template: settings.filenameTemplate,
+    });
+
+    const job = {
+      container,
+      filename,
+      connections: settings.connections || 8,
+      headers: candidate.headers || {},
+      video: {
+        url: best?.url || candidate.url,
+        type: best?.type || candidate.streamType || 'progressive',
+        initUrl: best?.initUrl,
+        segments: best?.segments,
+        drm: candidate.drm,
+      },
+      audio: pickedAudio,
+      subtitles: pickedSubs,
+    };
+    const check = validateDownloadJob(job);
+    if (!check.valid) return;
+
+    autoQueuedUrls.add(normUrl);
+    await persistAutoQueued();
+    await companionFetch('/jobs', { method: 'POST', body: JSON.stringify(job) });
+    bucket.set(normUrl, mergeCandidate(candidate, { autoQueued: true }));
+    void persistTab(tabId);
+    void updateTabBadge(tabId);
+  } catch {
+    // companion offline or transient probe error — allow manual download
+  } finally {
+    autoInFlight.delete(normUrl);
+  }
 }
 
 async function evaluateTabStreams(tabId, tabUrl) {
@@ -231,7 +365,7 @@ async function evaluateTabStreams(tabId, tabUrl) {
   }
   accepted.sort((a, b) => b.lastSeen - a.lastSeen);
   filtered.sort((a, b) => b.lastSeen - a.lastSeen);
-  return { accepted, filtered, effective, host };
+  return { accepted, filtered, effective, host, hasManifest, masterChildUrls };
 }
 
 async function updateTabBadge(tabId) {
@@ -616,6 +750,56 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           body: JSON.stringify(msg.job),
         });
         return { ok: true, ...res };
+      }
+
+      case 'getAllTabsStreams': {
+        await ensureHydrated();
+        const settings = await getSettings();
+        const tabs = await api.tabs.query({});
+        const items = [];
+        for (const t of tabs) {
+          if (!t?.url || !/^https?:\/\//i.test(t.url)) continue;
+          const ev = await evaluateTabStreams(t.id, t.url);
+          const downloadable = ev.accepted.filter((c) => !c.drm);
+          if (downloadable.length === 0 && ev.accepted.length === 0) continue;
+          const primary = downloadable[0] || ev.accepted[0];
+          const primaryVar = primary?.variants?.[0];
+          const suggestedFilename = deriveFilename({
+            tabTitle: t.title || '',
+            pageUrl: t.url || '',
+            url: primary?.url || t.url || '',
+            resolution: primaryVar?.height ? `${primaryVar.height}p` : '',
+            vcodec: primaryVar?.codecs || '',
+            container: settings.defaultContainer || 'mkv',
+            cleanTitle: settings.cleanTitle !== false,
+            domain: ev.host,
+            template: settings.filenameTemplate,
+          });
+          items.push({
+            tabId: t.id,
+            title: t.title || ev.host,
+            url: t.url,
+            host: ev.host,
+            suggestedFilename,
+            autoDownload: Boolean(ev.effective?.autoDownload),
+            effective: ev.effective,
+            accepted: ev.accepted,
+          });
+        }
+        return { ok: true, tabs: items, settings };
+      }
+
+      case 'toggleDomainAutoDownload': {
+        const host = String(msg.domain || '').trim().toLowerCase();
+        if (!host) return { ok: false, error: 'missing domain' };
+        const cfg = await getFilterConfig();
+        const resolved = resolveEffectiveFilter(host, cfg);
+        const key = resolved.matchedPattern || host.replace(/^www\./, '');
+        const existing = cfg.domains[key] ? { ...cfg.domains[key] } : { enabled: true };
+        existing.autoDownload = Boolean(msg.enabled);
+        cfg.domains[key] = existing;
+        await api.storage.local.set({ filterConfig: cfg });
+        return { ok: true, key, autoDownload: existing.autoDownload };
       }
 
       case 'getJobs':

@@ -158,6 +158,8 @@ map of per-domain rules (`domains`), keyed by lowercase hostname or wildcard (`e
 | `hideSegmentsWhenManifestPresent` | `boolean` | `true` | Hide raw `segment` entries when the tab has at least one `hls` or `dash` manifest. |
 | `requireVideo` | `boolean` | `false` | When `true`, reject audio-only and subtitle-only candidates. |
 | `requireAudio` | `boolean` | `false` | When `true`, reject streams known to have no audio track (neither muxed audio nor separate audio renditions). |
+| `minHeight` | `number` | `0` | Minimum video height in pixels (e.g. `240`, `720`, `1080`). Candidates with known maximum variant height below `minHeight` are rejected. |
+| `autoDownload` | `boolean` | `false` | Opt-in per-domain rule: when `true` and a newly detected stream passes this domain's filter, is non-DRM, non-live, and not already queued, StreamCatch automatically probes it and queues a download using the domain's ordered preferences and filename template. |
 | `hideDrm` | `boolean` | `false` | When `false` (default), DRM streams stay visible with a `DRM (unsupported)` badge so the owner knows why a stream cannot be saved; when `true`, they are hidden. |
 
 ### 4.2 Domain matching and inheritance
@@ -353,13 +355,12 @@ HTTP endpoints:
   - Toggle **Show filtered (N)** to inspect suppressed items and why each was filtered.
   - Companion connection indicator (green connected, amber offline with one-line start command).
 - **Track picker & download manager (`src/ui/manager.html`):**
-  - Full-width view with three tabs: **Streams** (track selector: radio for video variant, checkboxes
-    for multiple audio tracks with a flag + 3-letter ISO 639-2 language dropdown whenever a track has
-    no language metadata or to override it, checkboxes for multiple subtitle tracks, editable filename
-    with auto-detected tab title, container `MKV` / `MP4`, connection count), **Downloads** (live
-    queue with multi-segment progress bars showing where each segment/chunk starts and how far it has
-    progressed, speed, segments, hosts, **Stop & Save** / **Cancel**), and **Domain Filters** (global
-    defaults + per-domain rule editor).
+  - Full-width view with three tabs: **Track Picker** (radio for video variant, checkboxes for
+    multiple audio tracks with flag + 3-letter ISO 639-2 language dropdowns, checkboxes for multiple
+    subtitle tracks, editable filename, container `MKV` / `MP4`, connection count), **All Open Tabs**
+    (overview of all open browser tabs with detected streams and one-click batch queueing for
+    selected tabs), and **Downloads** (live queue with multi-segment progress bars, **Stop & Save**,
+    **Cancel**, and **Clear finished**). Per-domain rules live in `filters.html`.
   - Outside the extension (plain HTTP / `file://`), all UI pages render deterministic demo data for
     `tools/screenshots.sh`.
 

@@ -5,6 +5,7 @@ import {
   resolveEffectiveFilter,
   evaluateFilter,
   deriveSimilarDomainRule,
+  shouldAutoDownload,
 } from '../extension/src/domain/filters.js';
 
 test('resolveEffectiveFilter prioritizes exact host over specific wildcard over parent wildcard over global', () => {
@@ -248,4 +249,57 @@ test('evaluateFilter enforces allowedUrlPatterns and hides child media playlists
   );
   assert.equal(childRes.accepted, false);
   assert.match(childRes.reason, /master playlist/i);
+});
+
+test('evaluateFilter enforces minHeight resolution threshold', () => {
+  const rule = { ...DEFAULT_GLOBAL_FILTER, minHeight: 240 };
+  assert.equal(
+    evaluateFilter({ url: 'https://cdn.example/a.m3u8', streamType: 'hls', variants: [{ height: 144 }] }, rule, {}).accepted,
+    false,
+  );
+  assert.equal(
+    evaluateFilter({ url: 'https://cdn.example/b.m3u8', streamType: 'hls', variants: [{ height: 240 }, { height: 720 }] }, rule, {}).accepted,
+    true,
+  );
+  // Unknown height (unprobed stream) is not falsely dropped before probing
+  assert.equal(
+    evaluateFilter({ url: 'https://cdn.example/c.m3u8', streamType: 'hls', variants: [] }, rule, {}).accepted,
+    true,
+  );
+});
+
+test('shouldAutoDownload requires opt-in rule, passing filter, non-DRM, non-live and deduplication', () => {
+  const autoRule = {
+    ...DEFAULT_GLOBAL_FILTER,
+    allowedTypes: ['hls'],
+    minHeight: 240,
+    requireVideo: true,
+    requireAudio: true,
+    autoDownload: true,
+  };
+  const goodStream = {
+    url: 'https://cdn.example/ep1/master.m3u8',
+    streamType: 'hls',
+    drm: false,
+    isLive: false,
+    variants: [{ width: 1280, height: 720, codecs: 'avc1,mp4a' }],
+    audioTracks: [{ language: 'deu', url: 'https://cdn.example/ep1/de.m3u8' }],
+  };
+  const seen = new Set();
+
+  assert.equal(shouldAutoDownload(goodStream, autoRule, {}, seen).auto, true);
+  // Already queued URL is skipped
+  seen.add(goodStream.url);
+  assert.equal(shouldAutoDownload(goodStream, autoRule, {}, seen).auto, false);
+  // Off by default when autoDownload is false
+  assert.equal(shouldAutoDownload(goodStream, { ...autoRule, autoDownload: false }, {}, new Set()).auto, false);
+  // Refuses DRM streams
+  assert.equal(shouldAutoDownload({ ...goodStream, drm: true }, autoRule, {}, new Set()).auto, false);
+  // Skips infinite live streams
+  assert.equal(shouldAutoDownload({ ...goodStream, isLive: true }, autoRule, {}, new Set()).auto, false);
+  // Rejects streams below minHeight
+  assert.equal(
+    shouldAutoDownload({ ...goodStream, variants: [{ width: 256, height: 144, codecs: 'avc1,mp4a' }] }, autoRule, {}, new Set()).auto,
+    false,
+  );
 });

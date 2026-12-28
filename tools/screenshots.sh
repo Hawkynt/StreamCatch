@@ -19,6 +19,6 @@ shoot() { # name width height
     --screenshot "$root/screenshots/$1.png" "http://127.0.0.1:8798/src/ui/$1.html"
 }
 mkdir -p "$root/screenshots"
-shoot popup 380 430
-shoot manager 960 520
-shoot filters 960 800
+shoot popup 380 465
+shoot manager 960 565
+shoot filters 960 880

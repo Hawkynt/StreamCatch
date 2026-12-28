@@ -208,3 +208,34 @@ table.rules th { color: var(--muted); font-weight: 600; }
   font-size: 12px;
 }
 .draft-banner:empty { display: none; }
+
+.btn.auto-on {
+  background: rgba(22, 163, 74, 0.2);
+  color: var(--ok);
+  border: 1px solid rgba(22, 163, 74, 0.45);
+}
+.mini-queue {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 14px;
+  border-top: 1px solid var(--line);
+  background: var(--card);
+  font-size: 11px;
+}
+.mini-queue:empty { display: none; }
+.tab-list { display: flex; flex-direction: column; gap: 8px; }
+.tab-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--card);
+}
+.tab-row:hover { border-color: var(--accent); }
+.tab-row .grow { flex: 1; min-width: 0; }
+.tab-row .t-title { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tab-row .t-sub { color: var(--muted); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.hidden { display: none !important; }

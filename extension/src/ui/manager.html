@@ -14,7 +14,13 @@
     <span class="muted" id="companion-label">Companion</span>
   </div>
   <div class="page">
-    <div class="grid-2">
+    <div class="tabs" role="tablist">
+      <button class="active" id="tab-picker" data-pane="pane-picker">Track Picker</button>
+      <button id="tab-all-tabs" data-pane="pane-all-tabs">All Open Tabs (<span id="all-tabs-count">0</span>)</button>
+      <button id="tab-downloads" data-pane="pane-downloads">Downloads (<span id="jobs-count">0</span>)</button>
+    </div>
+
+    <div id="pane-picker" class="grid-2">
       <div class="panel">
         <h2>Video Variant</h2>
         <div class="track-list" id="video-tracks"></div>
@@ -50,6 +56,28 @@
         <h2 style="margin-top:8px;">Active &amp; Recent Downloads</h2>
         <div id="jobs" style="display:flex; flex-direction:column; gap:8px;"></div>
       </div>
+    </div>
+
+    <div id="pane-all-tabs" class="panel hidden">
+      <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+        <h2 style="margin-right:auto;">Detected Streams Across All Open Tabs</h2>
+        <select id="batch-container" style="padding:4px 8px; border-radius:6px; border:1px solid var(--line);">
+          <option value="mkv">MKV</option>
+          <option value="mp4">MP4</option>
+        </select>
+        <button class="btn sm secondary" id="batch-select-all">Select all</button>
+        <button class="btn sm" id="batch-download">Download selected tabs</button>
+      </div>
+      <div class="status-msg" id="batch-status"></div>
+      <div class="tab-list" id="all-tabs-list"></div>
+    </div>
+
+    <div id="pane-downloads" class="panel hidden">
+      <div style="display:flex; align-items:center; gap:8px;">
+        <h2 style="margin-right:auto;">Download Queue</h2>
+        <button class="btn sm secondary" id="clear-finished">Clear finished</button>
+      </div>
+      <div id="jobs-full" style="display:flex; flex-direction:column; gap:8px;"></div>
     </div>
   </div>
   <script type="module" src="manager.js"></script>

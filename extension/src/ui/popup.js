@@ -9,8 +9,12 @@ const DEMO_STATE = {
   tab: { id: 1, url: 'https://video.example.org/watch/alpine-winter', title: 'Alpine Winter Documentary - ExampleTV' },
   host: 'video.example.org',
   suggestedFilename: 'Alpine Winter Documentary',
-  effective: { matchedPattern: '*.example.org', minSizeBytes: 524288, minDurationSeconds: 15 },
-  companion: { ok: true, version: '0.1.0', ffmpeg: true, ytdlp: true, activeJobs: 1 },
+  effective: { matchedPattern: '*.example.org', minSizeBytes: 524288, minDurationSeconds: 15, minHeight: 240, autoDownload: true },
+  companion: { ok: true, version: '0.1.0', ffmpeg: true, ytdlp: true, activeJobs: 2 },
+  demoJobs: [
+    { id: 'j1', filename: 'Alpine Winter Documentary', state: 'downloading', speedBps: 18_400_000 },
+    { id: 'j2', filename: 'Episode 02', state: 'queued', speedBps: 0 },
+  ],
   settings: { port: 8770, defaultContainer: 'mkv', connections: 8 },
   accepted: [
     {
@@ -159,6 +163,25 @@ function setStatus(msg) {
   document.getElementById('status').textContent = msg || '';
 }
 
+function renderMiniQueue(jobs) {
+  const el = document.getElementById('mini-queue');
+  if (!el) return;
+  const list = Array.isArray(jobs) ? jobs : [];
+  const active = list.filter((j) => ['queued', 'probing', 'downloading', 'recording', 'muxing'].includes(j.state));
+  if (active.length === 0) {
+    el.innerHTML = '';
+    return;
+  }
+  const bps = active.reduce((acc, j) => acc + (j.speedBps || 0), 0);
+  const rate = bps >= 1048576 ? `${(bps / 1048576).toFixed(1)} MiB/s` : (bps > 0 ? `${Math.round(bps / 1024)} KiB/s` : 'starting…');
+  el.innerHTML = `<span class="badge">QUEUE</span><span>${active.length} active · ${rate}</span><span class="spacer"></span>`;
+  const btn = document.createElement('button');
+  btn.className = 'btn sm secondary';
+  btn.textContent = 'Open queue →';
+  btn.onclick = () => api?.runtime.sendMessage({ type: 'openManager', tabId: currentState?.tab?.id, view: 'downloads' });
+  el.appendChild(btn);
+}
+
 function render(state) {
   currentState = state;
   document.getElementById('filename-preview').textContent = `Save as: ${state.suggestedFilename || 'stream'}`;
@@ -170,6 +193,14 @@ function render(state) {
       ? `Active rule: ${state.effective.matchedPattern} — click to edit`
       : 'Create or edit a filter rule for this domain';
   }
+  const autoBtn = document.getElementById('auto-domain');
+  if (autoBtn) {
+    const isAuto = Boolean(state.effective?.autoDownload);
+    autoBtn.textContent = isAuto ? 'Auto: ON' : 'Auto: Off';
+    autoBtn.className = `btn sm ${isAuto ? 'auto-on' : 'secondary'}`;
+    autoBtn.disabled = !state.host;
+  }
+  if (state.demoJobs) renderMiniQueue(state.demoJobs);
 
   const dot = document.getElementById('dot');
   const label = document.getElementById('companion-label');
@@ -216,6 +247,12 @@ function render(state) {
       liveBadge.className = 'badge live';
       liveBadge.textContent = 'LIVE';
       top.appendChild(liveBadge);
+    }
+    if (s.autoQueued) {
+      const autoB = document.createElement('span');
+      autoB.className = 'badge mp4';
+      autoB.textContent = 'AUTO';
+      top.appendChild(autoB);
     }
 
     const best = s.variants?.[0];
@@ -368,6 +405,20 @@ document.getElementById('filter-domain').addEventListener('click', () => {
     domain: currentState?.host || '',
   });
 });
+document.getElementById('auto-domain').addEventListener('click', async () => {
+  if (!api || !currentState?.host) return;
+  const next = !currentState.effective?.autoDownload;
+  const res = await api.runtime.sendMessage({
+    type: 'toggleDomainAutoDownload',
+    domain: currentState.host,
+    enabled: next,
+  });
+  if (res?.ok) {
+    setStatus(next ? `Auto-download enabled for ${res.key}` : `Auto-download disabled for ${res.key}`);
+    const fresh = await api.runtime.sendMessage({ type: 'getTabState', tabId: currentState.tab?.id });
+    if (fresh?.ok) render(fresh);
+  }
+});
 document.getElementById('probe-page').addEventListener('click', async () => {
   if (!api || !currentState?.tab?.url) return;
   setStatus('Probing page via companion…');
@@ -395,7 +446,12 @@ document.getElementById('port').addEventListener('change', async (e) => {
 
 if (api) {
   api.runtime.sendMessage({ type: 'getTabState' }).then((res) => {
-    if (res?.ok) render(res);
+    if (res?.ok) {
+      render(res);
+      if (res.companion?.ok) {
+        api.runtime.sendMessage({ type: 'getJobs' }).then((jr) => jr?.ok && renderMiniQueue(jr.jobs)).catch(() => {});
+      }
+    }
   });
 } else {
   render(DEMO_STATE);

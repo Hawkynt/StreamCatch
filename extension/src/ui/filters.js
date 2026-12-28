@@ -7,7 +7,7 @@ const api = (globalThis.browser?.runtime?.id ? globalThis.browser : null)
 const DEMO_CONFIG = {
   global: { ...DEFAULT_GLOBAL_FILTER },
   domains: {
-    '*.example.org': { enabled: true, minSizeBytes: 524288, minDurationSeconds: 15, allowedTypes: ['hls', 'dash', 'subtitle'] },
+    '*.example.org': { enabled: true, minSizeBytes: 524288, minDurationSeconds: 15, minHeight: 240, requireVideo: true, requireAudio: true, autoDownload: true, allowedTypes: ['hls'] },
     'news.clip-site.example': { enabled: true, minSizeBytes: 2097152, minDurationSeconds: 60 },
     'ads.tracker.example': { enabled: false },
   },
@@ -27,8 +27,10 @@ function loadDomainRuleIntoForm(pattern, rule = {}, bannerMsg = '') {
   document.getElementById('d-enabled').checked = rule.enabled !== false;
   document.getElementById('d-min-size').value = rule.minSizeBytes !== undefined ? String(Math.round(rule.minSizeBytes / 1024)) : '';
   document.getElementById('d-min-dur').value = rule.minDurationSeconds !== undefined ? String(rule.minDurationSeconds) : '';
+  document.getElementById('d-min-height').value = rule.minHeight ? String(rule.minHeight) : '';
   document.getElementById('d-req-video').checked = Boolean(rule.requireVideo);
   document.getElementById('d-req-audio').checked = Boolean(rule.requireAudio);
+  document.getElementById('d-auto-download').checked = Boolean(rule.autoDownload);
   document.getElementById('d-allow-patterns').value = (rule.allowedUrlPatterns || []).join('\n');
   document.getElementById('d-block-patterns').value = (rule.blockedUrlPatterns || []).join('\n');
   document.getElementById('d-pref-res').value = (rule.preferredResolutions || []).join(', ');
@@ -96,11 +98,12 @@ function render() {
     const muted = rule.enabled === false;
     const reqs = [];
     if (Array.isArray(rule.allowedTypes)) reqs.push(rule.allowedTypes.join(', '));
+    if (rule.minHeight > 0) reqs.push(`≥${rule.minHeight}p`);
     if (rule.requireVideo) reqs.push('video');
     if (rule.requireAudio) reqs.push('≥1 audio');
     tr.innerHTML = `
       <td><strong>${pattern}</strong></td>
-      <td><span class="badge ${muted ? 'drm' : 'mp4'}">${muted ? 'Muted' : 'Active'}</span></td>
+      <td><span class="badge ${muted ? 'drm' : 'mp4'}">${muted ? 'Muted' : 'Active'}</span>${rule.autoDownload ? ' <span class="badge">AUTO</span>' : ''}</td>
       <td>${rule.minSizeBytes !== undefined ? `${Math.round(rule.minSizeBytes / 1024)} KiB` : 'inherit'}</td>
       <td>${rule.minDurationSeconds !== undefined ? `${rule.minDurationSeconds} s` : 'inherit'}</td>
       <td>${reqs.length ? reqs.join(' · ') : 'inherit'}</td>
@@ -181,11 +184,14 @@ document.getElementById('add-domain').addEventListener('click', async () => {
     enabled: document.getElementById('d-enabled').checked,
     requireVideo: document.getElementById('d-req-video').checked,
     requireAudio: document.getElementById('d-req-audio').checked,
+    autoDownload: document.getElementById('d-auto-download').checked,
   };
   const sz = document.getElementById('d-min-size').value.trim();
   const dur = document.getElementById('d-min-dur').value.trim();
+  const minH = document.getElementById('d-min-height').value.trim();
   if (sz !== '') rule.minSizeBytes = Math.max(0, parseInt(sz, 10) || 0) * 1024;
   if (dur !== '') rule.minDurationSeconds = Math.max(0, parseInt(dur, 10) || 0);
+  if (minH !== '') rule.minHeight = Math.max(0, parseInt(minH, 10) || 0);
   const pickedTypes = [...document.querySelectorAll('#d-types input[type="checkbox"]:checked')].map((el) => el.value);
   if (pickedTypes.length > 0) rule.allowedTypes = pickedTypes;
   const allowPats = document.getElementById('d-allow-patterns').value.split('\n').map((s) => s.trim()).filter(Boolean);
