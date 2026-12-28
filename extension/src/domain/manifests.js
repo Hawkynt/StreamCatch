@@ -67,6 +67,9 @@ export function parseHlsManifest(text, baseUrl) {
   let encrypted = 'none';
   let drm = false;
   let drmReason = null;
+  let hasEndlist = false;
+  let playlistType = '';
+  let targetDuration = 4;
 
   for (const line of lines) {
     if (line.startsWith('#EXT-X-STREAM-INF:')) {
@@ -116,6 +119,19 @@ export function parseHlsManifest(text, baseUrl) {
     if (line.startsWith('#EXT-X-MEDIA-SEQUENCE:')) {
       const n = parseInt(line.slice('#EXT-X-MEDIA-SEQUENCE:'.length), 10);
       if (Number.isFinite(n)) mediaSequence = n;
+      continue;
+    }
+    if (line.startsWith('#EXT-X-TARGETDURATION:')) {
+      const n = parseFloat(line.slice('#EXT-X-TARGETDURATION:'.length));
+      if (Number.isFinite(n) && n > 0) targetDuration = n;
+      continue;
+    }
+    if (line.startsWith('#EXT-X-PLAYLIST-TYPE:')) {
+      playlistType = line.slice('#EXT-X-PLAYLIST-TYPE:'.length).trim().toUpperCase();
+      continue;
+    }
+    if (line === '#EXT-X-ENDLIST') {
+      hasEndlist = true;
       continue;
     }
     if (line.startsWith('#EXT-X-MAP:')) {
@@ -172,9 +188,13 @@ export function parseHlsManifest(text, baseUrl) {
 
   variants.sort((a, b) => (b.height - a.height) || (b.bandwidth - a.bandwidth));
 
+  const isLive = kind === 'media' && !hasEndlist && playlistType !== 'VOD';
+
   return {
     streamType: 'hls',
     kind,
+    isLive,
+    targetDuration,
     drm,
     drmReason,
     encrypted,
@@ -283,6 +303,8 @@ export function parseDashManifest(xmlText, baseUrl) {
   const xml = String(xmlText || '');
   const mpdEl = findElements(xml, 'MPD')[0];
   const durationSeconds = parseIso8601Duration(mpdEl?.attrs?.mediaPresentationDuration || '');
+  const isLive = (mpdEl?.attrs?.type || 'static').toLowerCase() === 'dynamic';
+  const refreshSeconds = parseIso8601Duration(mpdEl?.attrs?.minimumUpdatePeriod || '') || (isLive ? 2 : 0);
   const mpdBase = directBaseUrl(mpdEl?.inner || xml, ['Period']);
   const rootBase = mpdBase ? resolveUrl(mpdBase, baseUrl) : baseUrl;
 
@@ -411,6 +433,8 @@ export function parseDashManifest(xmlText, baseUrl) {
 
   return {
     streamType: 'dash',
+    isLive,
+    refreshSeconds,
     drm,
     drmReason,
     durationSeconds,

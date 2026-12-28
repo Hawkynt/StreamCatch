@@ -222,6 +222,9 @@ def parse_hls_manifest(text: str, base_url: str) -> Dict[str, Any]:
     encrypted = "none"
     drm = False
     drm_reason: Optional[str] = None
+    has_endlist = False
+    playlist_type = ""
+    target_duration = 4.0
 
     for line in lines:
         if line.startswith("#EXT-X-STREAM-INF:"):
@@ -271,6 +274,20 @@ def parse_hls_manifest(text: str, base_url: str) -> Dict[str, Any]:
                 media_seq = int(line.split(":", 1)[1].strip())
             except ValueError:
                 pass
+            continue
+        if line.startswith("#EXT-X-TARGETDURATION:"):
+            try:
+                val = float(line.split(":", 1)[1].strip())
+                if val > 0:
+                    target_duration = val
+            except ValueError:
+                pass
+            continue
+        if line.startswith("#EXT-X-PLAYLIST-TYPE:"):
+            playlist_type = line.split(":", 1)[1].strip().upper()
+            continue
+        if line == "#EXT-X-ENDLIST":
+            has_endlist = True
             continue
         if line.startswith("#EXT-X-MAP:"):
             a = _parse_attr_list(line[len("#EXT-X-MAP:"):])
@@ -323,9 +340,12 @@ def parse_hls_manifest(text: str, base_url: str) -> Dict[str, Any]:
             pending_byterange = None
 
     variants.sort(key=lambda v: (v["height"], v["bandwidth"]), reverse=True)
+    is_live = kind == "media" and not has_endlist and playlist_type != "VOD"
     return {
         "streamType": "hls",
         "kind": kind,
+        "isLive": is_live,
+        "targetDuration": target_duration,
         "drm": drm,
         "drmReason": drm_reason,
         "encrypted": encrypted,
@@ -387,6 +407,8 @@ def _expand_dash_template(tmpl: str, vars_map: Dict[str, Any]) -> str:
 def parse_dash_manifest(xml_text: str, base_url: str) -> Dict[str, Any]:
     root = ET.fromstring(xml_text)
     duration = _parse_iso8601_duration(root.attrib.get("mediaPresentationDuration", ""))
+    is_live = root.attrib.get("type", "static").lower() == "dynamic"
+    refresh_seconds = _parse_iso8601_duration(root.attrib.get("minimumUpdatePeriod", "")) or (2.0 if is_live else 0.0)
     drm_reason: Optional[str] = None
     for el in root.iter():
         if _local_tag(el.tag) == "ContentProtection":
@@ -498,6 +520,8 @@ def parse_dash_manifest(xml_text: str, base_url: str) -> Dict[str, Any]:
     variants.sort(key=lambda v: (v["height"], v["bandwidth"]), reverse=True)
     return {
         "streamType": "dash",
+        "isLive": is_live,
+        "refreshSeconds": refresh_seconds,
         "drm": bool(drm_reason),
         "drmReason": drm_reason,
         "durationSeconds": duration,
@@ -951,12 +975,13 @@ class CompanionApp:
         self._lock = threading.Lock()
         self._jobs: Dict[str, Dict[str, Any]] = {}
         self._cancel_events: Dict[str, threading.Event] = {}
+        self._stop_events: Dict[str, threading.Event] = {}
         self._procs: Dict[str, subprocess.Popen] = {}
         self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=max_concurrent_jobs)
 
     def status(self) -> Dict[str, Any]:
         with self._lock:
-            active = sum(1 for j in self._jobs.values() if j["state"] in ("queued", "probing", "downloading", "muxing"))
+            active = sum(1 for j in self._jobs.values() if j["state"] in ("queued", "probing", "downloading", "recording", "muxing"))
         return {
             "ok": True,
             "version": VERSION,
@@ -1016,11 +1041,23 @@ class CompanionApp:
             "updatedAt": now,
         }
         cancel_ev = threading.Event()
+        stop_ev = threading.Event()
         with self._lock:
             self._jobs[job_id] = job
             self._cancel_events[job_id] = cancel_ev
-        self._executor.submit(self._run_job, job_id, payload, cancel_ev)
+            self._stop_events[job_id] = stop_ev
+        self._executor.submit(self._run_job, job_id, payload, cancel_ev, stop_ev)
         return dict(job)
+
+    def stop_job(self, job_id: str) -> bool:
+        """Stop an active live recording cleanly so captured segments are muxed to disk."""
+        with self._lock:
+            if job_id not in self._jobs:
+                return False
+            ev = self._stop_events.get(job_id)
+            if ev:
+                ev.set()
+            return True
 
     def cancel_job(self, job_id: str) -> bool:
         with self._lock:
@@ -1029,6 +1066,9 @@ class CompanionApp:
             ev = self._cancel_events.get(job_id)
             if ev:
                 ev.set()
+            sev = self._stop_events.get(job_id)
+            if sev:
+                sev.set()
             proc = self._procs.get(job_id)
             if proc and proc.poll() is None:
                 proc.terminate()
@@ -1041,10 +1081,11 @@ class CompanionApp:
             job = self._jobs.get(job_id)
             if not job:
                 return False
-            if job["state"] in ("queued", "probing", "downloading", "muxing"):
+            if job["state"] in ("queued", "probing", "downloading", "recording", "muxing"):
                 return False
             del self._jobs[job_id]
             self._cancel_events.pop(job_id, None)
+            self._stop_events.pop(job_id, None)
             return True
 
     def _update_job(self, job_id: str, **fields: Any) -> None:
@@ -1054,6 +1095,148 @@ class CompanionApp:
                 j.update(fields)
                 j["updatedAt"] = time.time()
 
+    def _record_live_hls(
+        self,
+        media_url: str,
+        initial_parsed: Dict[str, Any],
+        dest_stem: Path,
+        headers: Dict[str, str],
+        cancel_ev: threading.Event,
+        stop_ev: threading.Event,
+        progress_cb: Callable[[int, int, int, int], None],
+        on_recording: Callable[[], None],
+        max_duration: Optional[float] = None,
+    ) -> Path:
+        on_recording()
+        ext = ".mp4" if initial_parsed.get("initUrl") else ".ts"
+        dest = dest_stem.with_suffix(ext)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        seen_keys: set = set()
+        key_cache: Dict[str, bytes] = {}
+        total_bytes = 0
+        total_segs = 0
+        captured_dur = 0.0
+        parsed = initial_parsed
+
+        with dest.open("wb") as out_f:
+            if parsed.get("initUrl"):
+                init_raw, _ = self.downloader.fetch_bytes(parsed["initUrl"], headers=headers, cancel_event=cancel_ev)
+                out_f.write(init_raw)
+                total_bytes += len(init_raw)
+
+            while True:
+                if cancel_ev.is_set():
+                    raise CancelledError("download cancelled")
+                if parsed["drm"]:
+                    raise ValueError(f"DRM-protected streams cannot be downloaded ({parsed['drmReason']})")
+
+                for seg in parsed.get("segments") or []:
+                    if cancel_ev.is_set():
+                        raise CancelledError("download cancelled")
+                    seg_key = (seg.get("sequence"), seg["url"])
+                    if seg_key in seen_keys:
+                        continue
+                    seen_keys.add(seg_key)
+                    raw, _ = self.downloader.fetch_bytes(seg["url"], headers=headers, cancel_event=cancel_ev)
+                    key_info = seg.get("key")
+                    if key_info and key_info.get("method") == "AES-128" and key_info.get("uri"):
+                        k_uri = key_info["uri"]
+                        if k_uri not in key_cache:
+                            k_raw, _ = self.downloader.fetch_bytes(k_uri, headers=headers, cancel_event=cancel_ev)
+                            if len(k_raw) != 16:
+                                raise ValueError(f"HLS AES-128 key at {k_uri} is {len(k_raw)} bytes (expected 16)")
+                            key_cache[k_uri] = k_raw
+                        raw = aes128_cbc_decrypt(raw, key_cache[k_uri], parse_hls_iv(key_info.get("iv"), seg.get("sequence", total_segs)))
+                    out_f.write(raw)
+                    out_f.flush()
+                    total_bytes += len(raw)
+                    total_segs += 1
+                    captured_dur += float(seg.get("duration") or 0)
+                    progress_cb(total_bytes, 0, total_segs, 0)
+                    if max_duration and captured_dur >= max_duration:
+                        return dest
+                    if stop_ev.is_set():
+                        return dest
+
+                if not parsed.get("isLive") or stop_ev.is_set():
+                    return dest
+
+                wait_s = max(0.5, min(6.0, float(parsed.get("targetDuration") or 4.0) / 2.0))
+                if stop_ev.wait(timeout=wait_s):
+                    if cancel_ev.is_set():
+                        raise CancelledError("download cancelled")
+                    return dest
+                if cancel_ev.is_set():
+                    raise CancelledError("download cancelled")
+
+                raw_pl, _ = self.downloader.fetch_bytes(media_url, headers=headers, cancel_event=cancel_ev)
+                parsed = parse_hls_manifest(raw_pl.decode("utf-8", errors="replace"), media_url)
+
+    def _record_live_dash(
+        self,
+        mpd_url: str,
+        initial_parsed: Dict[str, Any],
+        rep_id: Optional[str],
+        dest_stem: Path,
+        headers: Dict[str, str],
+        cancel_ev: threading.Event,
+        stop_ev: threading.Event,
+        progress_cb: Callable[[int, int, int, int], None],
+        on_recording: Callable[[], None],
+        max_duration: Optional[float] = None,
+    ) -> Path:
+        on_recording()
+        dest = dest_stem.with_suffix(".mp4")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        seen_urls: set = set()
+        total_bytes = 0
+        total_segs = 0
+        captured_dur = 0.0
+        parsed = initial_parsed
+        init_written = False
+
+        with dest.open("wb") as out_f:
+            while True:
+                if cancel_ev.is_set():
+                    raise CancelledError("download cancelled")
+                if parsed["drm"]:
+                    raise ValueError(f"DRM-protected streams cannot be downloaded ({parsed['drmReason']})")
+                pool = parsed["variants"] + parsed["audioTracks"] + parsed["subtitleTracks"]
+                chosen = next((r for r in pool if rep_id and r.get("id") == rep_id), None) or (parsed["variants"][0] if parsed["variants"] else None)
+                if not chosen:
+                    raise RuntimeError("DASH live manifest contains no downloadable representations")
+                if not init_written and chosen.get("initUrl"):
+                    init_raw, _ = self.downloader.fetch_bytes(chosen["initUrl"], headers=headers, cancel_event=cancel_ev)
+                    out_f.write(init_raw)
+                    total_bytes += len(init_raw)
+                    init_written = True
+                for seg in chosen.get("segments") or []:
+                    if cancel_ev.is_set():
+                        raise CancelledError("download cancelled")
+                    if seg["url"] in seen_urls:
+                        continue
+                    seen_urls.add(seg["url"])
+                    raw, _ = self.downloader.fetch_bytes(seg["url"], headers=headers, cancel_event=cancel_ev)
+                    out_f.write(raw)
+                    out_f.flush()
+                    total_bytes += len(raw)
+                    total_segs += 1
+                    captured_dur += float(seg.get("duration") or 0)
+                    progress_cb(total_bytes, 0, total_segs, 0)
+                    if (max_duration and captured_dur >= max_duration) or stop_ev.is_set():
+                        return dest
+                if not parsed.get("isLive") or stop_ev.is_set():
+                    return dest
+                wait_s = max(0.5, min(6.0, float(parsed.get("refreshSeconds") or 2.0)))
+                if stop_ev.wait(timeout=wait_s):
+                    if cancel_ev.is_set():
+                        raise CancelledError("download cancelled")
+                    return dest
+                if cancel_ev.is_set():
+                    raise CancelledError("download cancelled")
+                raw_mpd, _ = self.downloader.fetch_bytes(mpd_url, headers=headers, cancel_event=cancel_ev)
+                parsed = parse_dash_manifest(raw_mpd.decode("utf-8", errors="replace"), mpd_url)
+
     def _download_track(
         self,
         track: Dict[str, Any],
@@ -1061,7 +1244,10 @@ class CompanionApp:
         default_headers: Dict[str, str],
         connections: int,
         cancel_ev: threading.Event,
+        stop_ev: threading.Event,
         progress_cb: Callable[[int, int, int, int], None],
+        on_recording: Callable[[], None],
+        max_duration: Optional[float] = None,
     ) -> Path:
         t_headers = {**default_headers, **(track.get("headers") or {})}
         t_type = (track.get("type") or "progressive").lower()
@@ -1072,12 +1258,18 @@ class CompanionApp:
             parsed = parse_hls_manifest(raw.decode("utf-8", errors="replace"), url)
             if parsed["drm"]:
                 raise ValueError(f"DRM-protected streams cannot be downloaded ({parsed['drmReason']})")
+            media_url = url
             if parsed["kind"] == "master" and parsed["variants"]:
                 best = parsed["variants"][0]
-                raw, _ = self.downloader.fetch_bytes(best["url"], headers=t_headers, cancel_event=cancel_ev)
-                parsed = parse_hls_manifest(raw.decode("utf-8", errors="replace"), best["url"])
+                media_url = best["url"]
+                raw, _ = self.downloader.fetch_bytes(media_url, headers=t_headers, cancel_event=cancel_ev)
+                parsed = parse_hls_manifest(raw.decode("utf-8", errors="replace"), media_url)
                 if parsed["drm"]:
                     raise ValueError(f"DRM-protected streams cannot be downloaded ({parsed['drmReason']})")
+            if parsed.get("isLive"):
+                return self._record_live_hls(
+                    media_url, parsed, dest_stem, t_headers, cancel_ev, stop_ev, progress_cb, on_recording, max_duration
+                )
             first_seg_url = parsed["segments"][0]["url"].lower().split("?", 1)[0] if parsed["segments"] else ""
             if first_seg_url.endswith(".vtt") or track.get("format") == "vtt":
                 dest = dest_stem.with_suffix(".vtt")
@@ -1090,7 +1282,6 @@ class CompanionApp:
                     cancel_event=cancel_ev,
                     on_progress=progress_cb,
                 )
-                # Remove repeated WEBVTT headers produced by concatenating WebVTT segments
                 text = dest.read_text(encoding="utf-8", errors="replace")
                 parts = re.split(r"(?m)^WEBVTT[^\n]*\n+", text)
                 cleaned = "WEBVTT\n\n" + "\n\n".join(p.strip() for p in parts if p.strip()) + "\n"
@@ -1114,6 +1305,10 @@ class CompanionApp:
             if parsed["drm"]:
                 raise ValueError(f"DRM-protected streams cannot be downloaded ({parsed['drmReason']})")
             rep_id = track.get("representationId") or track.get("id")
+            if parsed.get("isLive"):
+                return self._record_live_dash(
+                    url, parsed, rep_id, dest_stem, t_headers, cancel_ev, stop_ev, progress_cb, on_recording, max_duration
+                )
             pool = parsed["variants"] + parsed["audioTracks"] + parsed["subtitleTracks"]
             chosen = next((r for r in pool if rep_id and r.get("id") == rep_id), None) or (parsed["variants"][0] if parsed["variants"] else None)
             if not chosen:
@@ -1162,13 +1357,17 @@ class CompanionApp:
             on_progress=progress_cb,
         )
 
-    def _run_job(self, job_id: str, payload: Dict[str, Any], cancel_ev: threading.Event) -> None:
+    def _run_job(self, job_id: str, payload: Dict[str, Any], cancel_ev: threading.Event, stop_ev: threading.Event) -> None:
         staging = self.output_dir / ".streamcatch-tmp" / job_id
         staging.mkdir(parents=True, exist_ok=True)
         started = time.time()
         default_headers = payload.get("headers") or {}
         connections = int(payload.get("connections") or self.settings["maxConnectionsPerJob"])
         container = payload.get("container", "mkv")
+        max_duration = float(payload["maxDurationSeconds"]) if payload.get("maxDurationSeconds") else None
+
+        def mark_recording() -> None:
+            self._update_job(job_id, state="recording")
 
         track_progress: Dict[str, Tuple[int, int, int, int]] = {}
         prog_lock = threading.Lock()
@@ -1214,7 +1413,7 @@ class CompanionApp:
             with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, max(1, len(tasks)))) as track_pool:
                 fut_map = {
                     track_pool.submit(
-                        self._download_track, spec, stem, default_headers, connections, cancel_ev, make_cb(key)
+                        self._download_track, spec, stem, default_headers, connections, cancel_ev, stop_ev, make_cb(key), mark_recording, max_duration
                     ): key
                     for key, spec, stem in tasks
                 }
@@ -1352,6 +1551,14 @@ def create_http_server(host: str, port: int, app: CompanionApp) -> _ThreadedServ
                     return
                 job = app.enqueue_job(body)
                 self._send_json(201, {"job": job})
+                return
+
+            m_stop = re.match(r"^/jobs/([A-Za-z0-9_-]+)/stop$", path)
+            if m_stop:
+                if app.stop_job(m_stop.group(1)):
+                    self._send_json(200, {"ok": True})
+                else:
+                    self._send_json(404, {"error": "unknown job"})
                 return
 
             m_cancel = re.match(r"^/jobs/([A-Za-z0-9_-]+)/cancel$", path)

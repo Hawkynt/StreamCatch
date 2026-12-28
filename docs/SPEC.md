@@ -39,7 +39,7 @@ flagged as DRM-protected in the UI and rejected by both the extension domain and
 | **Track selection** | The owner's explicit choice for a download job: one video variant (or none for audio-only), zero or more audio renditions, zero or more subtitle renditions, output `container` (`mkv` \| `mp4`), output `filename`, and concurrency settings. |
 | **Domain filter** | A filter rule set attached to a hostname or wildcard (`example.com`, `*.example.com`) overriding the global filter defaults. |
 | **Filename template** | A pattern (default `{title}`) expanding tab/page metadata into a filesystem-safe basename. |
-| **Download job** | One queued or active transfer managed by the companion: states `queued`, `probing`, `downloading`, `muxing`, `done`, `failed`, `cancelled`, with live byte/segment/speed/ETA progress. |
+| **Download job** | One queued or active transfer managed by the companion: states `queued`, `probing`, `downloading`, `recording`, `muxing`, `done`, `failed`, `cancelled`, with live byte/segment/speed/ETA progress. |
 | **Segment** | Either one HLS/DASH media chunk or one HTTP `Range` slice of a progressive file. |
 | **Mux container** | Final output container written to disk: `mkv` (Matroska, default — accepts all common codecs and subtitle formats with stream copy) or `mp4` (MPEG-4 Part 14). |
 | **DRM marker** | Manifest or response metadata declaring Widevine, PlayReady, FairPlay, Marlin, or non-clear-key CENC encryption. Marks a candidate `drm: true` and forbids downloading. |
@@ -79,8 +79,11 @@ A candidate is classified by URL path extension, query hints and HTTP `Content-T
   and every `#EXT-X-MEDIA` rendition (`type: AUDIO | SUBTITLES | CLOSED-CAPTIONS`, `groupId`,
   `language`, `name`, `default`, `autoselect`, `channels`, resolved `url`).
 - Media playlists (`#EXTINF`): sum segment durations into `durationSeconds`, extract `#EXT-X-MAP`
-  initialization URI, `#EXT-X-MEDIA-SEQUENCE` (default `0`), `#EXT-X-BYTERANGE`, `#EXT-X-KEY`
-  entries (`method`, `uri`, `iv`, `keyformat`), and resolved segment URLs.
+  initialization URI, `#EXT-X-MEDIA-SEQUENCE` (default `0`), `#EXT-X-TARGETDURATION`, `#EXT-X-BYTERANGE`,
+  `#EXT-X-KEY` entries (`method`, `uri`, `iv`, `keyformat`), and resolved segment URLs.
+- **Live detection:** A media playlist without `#EXT-X-ENDLIST` (and not `#EXT-X-PLAYLIST-TYPE:VOD`)
+  is marked `isLive: true` with `targetDuration` (seconds, default `4`). A master playlist's live
+  status is resolved when probing its variant media playlist.
 - **Encryption handling:**
   - `METHOD=NONE`: unencrypted.
   - `METHOD=AES-128` with a clear-key `URI` and no DRM `KEYFORMAT`: standard RFC 8216 transport
@@ -94,7 +97,8 @@ A candidate is classified by URL path extension, query hints and HTTP `Content-T
 
 ### 3.3 MPEG-DASH parsing (ISO/IEC 23009-1)
 
-- Parses `<MPD>` XML (`mediaPresentationDuration` ISO-8601 `PT#H#M#.#S` into `durationSeconds`),
+- Parses `<MPD>` XML (`mediaPresentationDuration` ISO-8601 `PT#H#M#.#S` into `durationSeconds`,
+  `type="dynamic"` into `isLive: true`, `minimumUpdatePeriod` into `refreshSeconds`),
   `<Period>`, `<AdaptationSet>` (`contentType` / `mimeType` / `lang` / `label`), `<Representation>`
   (`id`, `bandwidth`, `width`, `height`, `frameRate`, `codecs`), `<BaseURL>`, `<SegmentTemplate>`
   (`initialization`, `media`, `timescale`, `duration`, `startNumber`, `<SegmentTimeline>` with
@@ -248,6 +252,20 @@ Implemented in `companion/streamcatch.py` (Python 3.9+ standard library only):
 - **DASH downloads:**
   - Downloads each selected representation's initialization segment and media segments concurrently
     and concatenates into per-track staged files (`.mp4` / `.m4s` / `.webm`) for FFmpeg muxing.
+- **Live HLS / DASH recording (non-DRM only):**
+  - When a selected HLS media playlist has `isLive: true` (no `#EXT-X-ENDLIST`) or a DASH MPD has
+    `type="dynamic"`, the job enters state `recording`.
+  - The companion polls the playlist every `max(1.0, targetDuration / 2)` seconds (or DASH
+    `minimumUpdatePeriod`), tracks already-seen media sequence numbers / segment URLs so no segment
+    is duplicated, decrypts standard RFC 8216 `AES-128` clear-key segments when present, and appends
+    new segments in order to the staged track file.
+  - Every refresh re-checks DRM markers: if a live stream introduces DRM markers, recording aborts
+    immediately with `"DRM-protected streams cannot be downloaded"`.
+  - Recording ends cleanly and enters `muxing` to produce the final `.mkv` or `.mp4` when:
+    1. the owner triggers `POST /jobs/<id>/stop` (**Stop & Save**),
+    2. the playlist emits `#EXT-X-ENDLIST` (stream finished naturally), or
+    3. an optional `maxDurationSeconds` recording limit is reached.
+  - `POST /jobs/<id>/cancel` discards the recording and deletes staged files without muxing.
 - **Cancellation & cleanup:** cancelling a job sets its cancel event, stops pending segment tasks,
   terminates any running FFmpeg subprocess, and removes its temporary staging folder.
 
@@ -270,7 +288,8 @@ HTTP endpoints:
 | `POST /probe` | `{ url, headers?, useExtractor? }` → `{ ok, streamType, drm, drmReason?, title?, durationSeconds?, variants, audioTracks, subtitleTracks }` |
 | `GET /jobs` | `{ jobs: [...] }` — all jobs newest first with live progress (`bytesDownloaded`, `totalBytes`, `segmentsDone`, `segmentsTotal`, `speedBps`, `etaSeconds`, `state`, `outputPath`, `error?`). |
 | `POST /jobs` | Enqueue a download job (§6). Rejects `drm: true` streams with HTTP `400 { error: "DRM-protected streams cannot be downloaded" }`. Answers `201 { job }`. |
-| `POST /jobs/<id>/cancel` | Cancel a queued or running job. |
+| `POST /jobs/<id>/stop` | Stop an active live recording cleanly and mux all captured segments into the final `.mkv`/`.mp4`. |
+| `POST /jobs/<id>/cancel` | Cancel a queued or running job and discard partial data. |
 | `DELETE /jobs/<id>` | Remove a finished/failed/cancelled job from the list. |
 | `POST /settings` | Update companion runtime defaults (`outputDir`, `maxConcurrentJobs`, `maxConnectionsPerJob`, `maxConnectionsPerHost`). |
 

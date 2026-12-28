@@ -158,15 +158,39 @@ function renderJobs(jobs) {
     name.className = 'name';
     name.textContent = `${j.filename}.${j.container}`;
     const badge = document.createElement('span');
-    badge.className = `badge ${j.state === 'done' ? 'mp4' : j.state === 'failed' ? 'drm' : ''}`;
-    badge.textContent = j.state;
+    badge.className = `badge ${j.state === 'done' ? 'mp4' : j.state === 'failed' ? 'drm' : j.state === 'recording' ? 'live' : ''}`;
+    badge.textContent = j.state === 'recording' ? 'LIVE REC' : j.state;
     top.append(name, badge);
+    if (j.state === 'recording') {
+      const stopBtn = document.createElement('button');
+      stopBtn.className = 'btn sm';
+      stopBtn.textContent = 'Stop & Save';
+      stopBtn.onclick = async () => {
+        if (!api) return;
+        await api.runtime.sendMessage({ type: 'stopJob', jobId: j.id });
+        const r = await api.runtime.sendMessage({ type: 'getJobs' });
+        if (r?.ok) renderJobs(r.jobs);
+      };
+      top.appendChild(stopBtn);
+    }
+    if (j.state === 'queued' || j.state === 'downloading' || j.state === 'recording') {
+      const cancelBtn = document.createElement('button');
+      cancelBtn.className = 'btn sm danger';
+      cancelBtn.textContent = 'Cancel';
+      cancelBtn.onclick = async () => {
+        if (!api) return;
+        await api.runtime.sendMessage({ type: 'cancelJob', jobId: j.id });
+        const r = await api.runtime.sendMessage({ type: 'getJobs' });
+        if (r?.ok) renderJobs(r.jobs);
+      };
+      top.appendChild(cancelBtn);
+    }
     row.appendChild(top);
 
     const bar = document.createElement('div');
     bar.className = 'progress-bar';
     const fill = document.createElement('span');
-    fill.style.width = `${pct}%`;
+    fill.style.width = `${j.state === 'recording' ? 100 : pct}%`;
     bar.appendChild(fill);
     row.appendChild(bar);
 
@@ -176,7 +200,9 @@ function renderJobs(jobs) {
       ? `${fmtSize(j.bytesDownloaded)} · saved to ${j.outputPath || 'Downloads'}`
       : j.state === 'failed'
         ? `Error: ${j.error}`
-        : `${pct}% · ${fmtSize(j.bytesDownloaded)} · ${j.segmentsDone}/${j.segmentsTotal || '?'} segs · ${fmtRate(j.speedBps)}${j.etaSeconds ? ` · ETA ${j.etaSeconds}s` : ''}`;
+        : j.state === 'recording'
+          ? `Recording live · ${fmtSize(j.bytesDownloaded)} · ${j.segmentsDone} segs · ${fmtRate(j.speedBps)}`
+          : `${pct}% · ${fmtSize(j.bytesDownloaded)} · ${j.segmentsDone}/${j.segmentsTotal || '?'} segs · ${fmtRate(j.speedBps)}${j.etaSeconds ? ` · ETA ${j.etaSeconds}s` : ''}`;
     row.appendChild(info);
     box.appendChild(row);
   }

@@ -131,3 +131,40 @@ test('parseDashManifest flags Widevine / PlayReady / CENC ContentProtection as d
   assert.equal(m.drm, true);
   assert.match(m.drmReason, /Widevine/i);
 });
+
+test('parseHlsManifest distinguishes live sliding-window playlists from VOD playlists', () => {
+  const liveHls = `#EXTM3U
+#EXT-X-VERSION:3
+#EXT-X-TARGETDURATION:4
+#EXT-X-MEDIA-SEQUENCE:100
+#EXTINF:4.0,
+seg100.ts
+#EXTINF:4.0,
+seg101.ts
+`;
+  const live = parseHlsManifest(liveHls, 'https://live.example/ch1/live.m3u8');
+  assert.equal(live.isLive, true);
+  assert.equal(live.targetDuration, 4);
+
+  const vodHls = `${liveHls}#EXT-X-ENDLIST\n`;
+  const vod = parseHlsManifest(vodHls, 'https://live.example/ch1/vod.m3u8');
+  assert.equal(vod.isLive, false);
+});
+
+test('parseDashManifest detects dynamic live MPDs and minimumUpdatePeriod', () => {
+  const dynMpd = `<?xml version="1.0"?>
+<MPD type="dynamic" minimumUpdatePeriod="PT2S">
+  <Period>
+    <AdaptationSet contentType="video" mimeType="video/mp4">
+      <SegmentTemplate timescale="1000" initialization="init.mp4" media="seg-$Number$.m4s" startNumber="10">
+        <SegmentTimeline><S t="0" d="2000" r="1"/></SegmentTimeline>
+      </SegmentTemplate>
+      <Representation id="v1" bandwidth="2000000" width="1280" height="720"/>
+    </AdaptationSet>
+  </Period>
+</MPD>`;
+  const m = parseDashManifest(dynMpd, 'https://live.example/dash/live.mpd');
+  assert.equal(m.isLive, true);
+  assert.equal(m.refreshSeconds, 2);
+  assert.equal(m.variants[0].segments.length, 2);
+});

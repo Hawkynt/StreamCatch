@@ -33,10 +33,12 @@ circumvention, telemetry or third-party cloud relays.
 
 ## ✨ Features
 
-- **Multi-protocol stream detection** — passively detects progressive HTTP(S) media (MP4, WebM, MKV,
-  audio), HLS (`.m3u8`, including standard RFC 8216 `AES-128` manifest-keyed segments), MPEG-DASH
-  (`.mpd`) and subtitle tracks (WebVTT, SRT, TTML, ASS). Optional `yt-dlp` probing adds non-DRM
-  adaptive streams on sites such as YouTube.
+- **Multi-protocol & live stream detection** — passively detects progressive HTTP(S) media (MP4,
+  WebM, MKV, audio), VOD and live sliding-window HLS (`.m3u8`, including standard RFC 8216 `AES-128`
+  manifest-keyed segments), static and dynamic MPEG-DASH (`.mpd`) and subtitle tracks (WebVTT, SRT,
+  TTML, ASS). Live recordings capture new segments continuously until you click **Stop & Save** (or
+  the stream ends) and mux straight to MKV/MP4. Optional `yt-dlp` probing adds non-DRM adaptive
+  streams on sites such as YouTube.
 - **Exact track selection** — choose the video resolution/codec plus any combination of multiple audio
   tracks and multiple subtitle tracks before downloading.
 - **Direct MKV and MP4 muxing** — remuxes selected video, audio and subtitle streams directly into
@@ -133,8 +135,9 @@ Node; the background service worker, page probe and UI are thin adapters. The fu
 - **DRM-protected streams are unsupported.** Content protected by Widevine, PlayReady, FairPlay or
   other EME/CDM schemes cannot be decrypted or downloaded; StreamCatch flags those streams as
   `DRM (unsupported)` and skips them.
-- **Live streams.** Infinite live HLS/DASH sliding-window streams are not recorded indefinitely; VOD
-  and event playlists are supported.
+- **Live streams require explicit stop.** Non-DRM live HLS and dynamic DASH streams record
+  continuously until the stream emits an end marker, hits an optional duration limit, or you click
+  **Stop & Save** to finalize and mux the captured segments.
 - **YouTube and custom players.** Sites that do not expose standard `.m3u8` / `.mpd` manifests rely on
   a user-installed `yt-dlp` binary on `PATH` and only work for non-DRM public streams.
 - **Container codec compatibility.** MKV accepts nearly all modern video, audio and subtitle codecs

@@ -43,6 +43,7 @@ button, input, select { font: inherit; color: inherit; }
 .badge.mp4 { background: rgba(22, 163, 74, 0.18); color: var(--ok); }
 .badge.yt { background: rgba(239, 68, 68, 0.18); color: var(--danger); }
 .badge.drm { background: rgba(220, 38, 38, 0.18); color: var(--danger); }
+.badge.live { background: rgba(217, 119, 6, 0.18); color: var(--warn); }
 .badge.muted { background: var(--hover); color: var(--muted); }
 
 .btn {

@@ -529,6 +529,212 @@ class CompanionTests(unittest.TestCase):
             host2_srv.shutdown()
             host2_srv.server_close()
 
+    def test_live_hls_sliding_window_record_stop_and_mux(self):
+        import streamcatch
+
+        ffmpeg = shutil.which("ffmpeg")
+        ffprobe = shutil.which("ffprobe")
+        if not (ffmpeg and ffprobe):
+            self.skipTest("ffmpeg or ffprobe not available")
+
+        # Generate 3 real 1-second MPEG-TS segments with video + audio
+        segs = []
+        for idx, freq in enumerate((440, 550, 660), 100):
+            p = self.work / f"live_{idx}.ts"
+            subprocess.run(
+                [
+                    ffmpeg, "-y",
+                    "-f", "lavfi", "-i", "testsrc=duration=1:size=320x240:rate=25",
+                    "-f", "lavfi", "-i", f"sine=frequency={freq}:duration=1",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+                    "-f", "mpegts", str(p),
+                ],
+                check=True, capture_output=True,
+            )
+            segs.append((idx, p.read_bytes()))
+
+        # Dynamic live HLS server whose sliding window advances on each playlist poll
+        poll_count = {"n": 0}
+        seg_map = {f"/seg{idx}.ts": data for idx, data in segs}
+
+        class LiveHlsHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_GET(self):
+                path = self.path.split("?", 1)[0]
+                if path == "/live.m3u8":
+                    poll_count["n"] += 1
+                    # Poll 1: seg100, seg101; Poll 2+: sliding window shifts to seg101, seg102 (no ENDLIST!)
+                    if poll_count["n"] == 1:
+                        body = (
+                            "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n"
+                            "#EXT-X-MEDIA-SEQUENCE:100\n"
+                            "#EXTINF:1.0,\n/seg100.ts\n"
+                            "#EXTINF:1.0,\n/seg101.ts\n"
+                        ).encode("utf-8")
+                    else:
+                        body = (
+                            "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n"
+                            "#EXT-X-MEDIA-SEQUENCE:101\n"
+                            "#EXTINF:1.0,\n/seg101.ts\n"
+                            "#EXTINF:1.0,\n/seg102.ts\n"
+                        ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if path in seg_map:
+                    data = seg_map[path]
+                    self.send_response(200)
+                    self.send_header("Content-Type", "video/mp2t")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+                self.send_error(404)
+
+        live_srv = ThreadedHTTPServer(("127.0.0.1", 0), LiveHlsHandler)
+        threading.Thread(target=live_srv.serve_forever, daemon=True).start()
+        live_url = f"http://127.0.0.1:{live_srv.server_address[1]}"
+
+        app = streamcatch.CompanionApp(output_dir=self.out_dir)
+        srv = streamcatch.create_http_server("127.0.0.1", 0, app)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+
+        try:
+            code, res = api_request(
+                base,
+                "POST",
+                "/jobs",
+                body={
+                    "container": "mkv",
+                    "filename": "Live Concert",
+                    "video": {"url": f"{live_url}/live.m3u8", "type": "hls"},
+                },
+            )
+            self.assertEqual(code, 201, res)
+            job_id = res["job"]["id"]
+
+            # Wait until sliding window has advanced and at least 3 unique segments were captured
+            deadline = time.time() + 15
+            while time.time() < deadline:
+                _, listing = api_request(base, "GET", "/jobs")
+                j = next(x for x in listing["jobs"] if x["id"] == job_id)
+                if j["state"] == "recording" and j["segmentsDone"] >= 3:
+                    break
+                self.assertNotIn(j["state"], ("failed", "cancelled"), j)
+                time.sleep(0.15)
+
+            self.assertEqual(j["state"], "recording")
+            self.assertEqual(j["segmentsDone"], 3, "sliding window should deduplicate seg101 and capture exactly 3 unique segments")
+
+            # Stop & Save -> muxes captured segments cleanly into MKV
+            code, stop_res = api_request(base, "POST", f"/jobs/{job_id}/stop", body={})
+            self.assertEqual(code, 200, stop_res)
+
+            deadline = time.time() + 15
+            final_job = None
+            while time.time() < deadline:
+                _, listing = api_request(base, "GET", "/jobs")
+                final_job = next(x for x in listing["jobs"] if x["id"] == job_id)
+                if final_job["state"] in ("done", "failed", "cancelled"):
+                    break
+                time.sleep(0.1)
+
+            self.assertEqual(final_job["state"], "done", final_job.get("error"))
+            out_path = Path(final_job["outputPath"])
+            self.assertTrue(out_path.exists())
+            probe = json.loads(
+                subprocess.run(
+                    [ffprobe, "-v", "error", "-show_streams", "-show_format", "-of", "json", str(out_path)],
+                    capture_output=True, text=True, check=True,
+                ).stdout
+            )
+            self.assertEqual(len([s for s in probe["streams"] if s["codec_type"] == "video"]), 1)
+            self.assertEqual(len([s for s in probe["streams"] if s["codec_type"] == "audio"]), 1)
+            self.assertGreaterEqual(float(probe["format"]["duration"]), 2.5)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            live_srv.shutdown()
+            live_srv.server_close()
+
+    def test_live_hls_aborts_if_refresh_introduces_drm(self):
+        import streamcatch
+
+        poll_count = {"n": 0}
+
+        class LiveDrmSwitchHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_GET(self):
+                if self.path == "/switch.m3u8":
+                    poll_count["n"] += 1
+                    if poll_count["n"] == 1:
+                        body = b"#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:1\n#EXTINF:1.0,\n/s1.ts\n"
+                    else:
+                        body = (
+                            b"#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:2\n"
+                            b'#EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://x",KEYFORMAT="com.apple.streamingkeydelivery"\n'
+                            b"#EXTINF:1.0,\n/s2.ts\n"
+                        )
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if self.path == "/s1.ts":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "video/mp2t")
+                    self.send_header("Content-Length", "4")
+                    self.end_headers()
+                    self.wfile.write(b"TS01")
+                    return
+                self.send_error(404)
+
+        live_srv = ThreadedHTTPServer(("127.0.0.1", 0), LiveDrmSwitchHandler)
+        threading.Thread(target=live_srv.serve_forever, daemon=True).start()
+        live_url = f"http://127.0.0.1:{live_srv.server_address[1]}"
+
+        app = streamcatch.CompanionApp(output_dir=self.out_dir)
+        srv = streamcatch.create_http_server("127.0.0.1", 0, app)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        try:
+            code, res = api_request(
+                base,
+                "POST",
+                "/jobs",
+                body={
+                    "container": "mkv",
+                    "filename": "DrmSwitch",
+                    "video": {"url": f"{live_url}/switch.m3u8", "type": "hls"},
+                },
+            )
+            self.assertEqual(code, 201)
+            job_id = res["job"]["id"]
+            deadline = time.time() + 10
+            final_job = None
+            while time.time() < deadline:
+                _, listing = api_request(base, "GET", "/jobs")
+                final_job = next(x for x in listing["jobs"] if x["id"] == job_id)
+                if final_job["state"] in ("done", "failed", "cancelled"):
+                    break
+                time.sleep(0.1)
+            self.assertEqual(final_job["state"], "failed")
+            self.assertIn("drm", (final_job.get("error") or "").lower())
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            live_srv.shutdown()
+            live_srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

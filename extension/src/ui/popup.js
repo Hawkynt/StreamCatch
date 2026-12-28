@@ -135,6 +135,13 @@ function render(state) {
     b.textContent = s.drm ? 'DRM (unsupported)' : (s.streamType || 'stream').toUpperCase();
     top.appendChild(b);
 
+    if (s.isLive && !s.drm) {
+      const liveBadge = document.createElement('span');
+      liveBadge.className = 'badge live';
+      liveBadge.textContent = 'LIVE';
+      top.appendChild(liveBadge);
+    }
+
     const best = s.variants?.[0];
     const parts = [];
     if (best?.height) parts.push(`${best.height}p`);

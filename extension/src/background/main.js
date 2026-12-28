@@ -293,6 +293,7 @@ api.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
             streamType: res.streamType || 'hls',
             drm: Boolean(res.drm),
             drmReason: res.drmReason || null,
+            isLive: Boolean(res.isLive),
             durationSeconds: res.durationSeconds || 0,
             variants: res.variants || [],
             audioTracks: res.audioTracks || [],
@@ -314,6 +315,9 @@ api.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 
       case 'getJobs':
         return { ok: true, ...(await companionFetch('/jobs')) };
+
+      case 'stopJob':
+        return await companionFetch(`/jobs/${encodeURIComponent(msg.jobId)}/stop`, { method: 'POST', body: '{}' });
 
       case 'cancelJob':
         return await companionFetch(`/jobs/${encodeURIComponent(msg.jobId)}/cancel`, { method: 'POST', body: '{}' });
