@@ -46,22 +46,35 @@ flagged as DRM-protected in the UI and rejected by both the extension domain and
 
 ## 3. Stream detection
 
-The extension passively observes network traffic per tab via `webRequest` (`onBeforeRequest`,
-`onSendHeaders`, `onHeadersReceived`) and, when the popup or manager opens, injects an on-demand page
-probe (`src/page/probe.js`) to read page title metadata and `<video>`/`<audio>`/`<track>` elements.
+The extension passively observes network traffic per tab across **all frames** (top document and
+nested `<iframe>` players) via `webRequest` (`onBeforeRequest`, `onSendHeaders`, `onHeadersReceived`),
+sniffs `#EXTM3U` / `<MPD` signatures from read-only `fetch`/`XMLHttpRequest` manifest responses so
+extensionless or disguised-MIME playlists are detected generically, and runs an on-demand all-frames
+page probe (`src/page/probe.js`, `allFrames: true`) to read title metadata and
+`<video>`/`<audio>`/`<track>` elements.
 
 ### 3.1 Classification rules
 
-A candidate is classified by URL path extension, query hints and HTTP `Content-Type`:
+A candidate is classified by HTTP `Content-Type`, `Content-Disposition` filename, `Content-Range`
+media transfer headers, URL path extension, and query-parameter hints (`mime=`, `format=`, `type=`):
 
-| Stream type | Content-Type signals | URL signals |
+| Stream type | Content-Type / header signals | URL signals |
 | --- | --- | --- |
-| `hls` | `application/vnd.apple.mpegurl`, `application/x-mpegurl`, `audio/mpegurl` | `.m3u8` |
-| `dash` | `application/dash+xml` | `.mpd` |
-| `progressive` | `video/*` (excluding raw `video/mp2t` segments) | `.mp4`, `.m4v`, `.webm`, `.mkv`, `.mov`, `.flv`, `.ogv` |
-| `audio` | `audio/*` (excluding `mpegurl`) | `.m4a`, `.mp3`, `.aac`, `.opus`, `.ogg`, `.flac`, `.wav` |
+| `hls` | `application/vnd.apple.mpegurl`, `application/x-mpegurl`, `audio/mpegurl`, or `#EXTM3U` body signature | `.m3u8`, or query hint `m3u8`/`hls` |
+| `dash` | `application/dash+xml`, or `<MPD` body signature | `.mpd`, or query hint `mpd`/`dash` |
+| `progressive` | `video/*` (excluding raw `video/mp2t`), `Content-Disposition` video filename, or `application/octet-stream` with `Content-Range` total ≥ 1 MiB | `.mp4`, `.m4v`, `.webm`, `.mkv`, `.mov`, `.flv`, `.ogv`, or `mime=video/*` |
+| `audio` | `audio/*` (excluding `mpegurl`), `Content-Disposition` audio filename | `.m4a`, `.mp3`, `.aac`, `.opus`, `.ogg`, `.flac`, `.wav`, or `mime=audio/*` |
 | `subtitle` | `text/vtt`, `application/x-subrip`, `application/ttml+xml`, `text/x-ssa` | `.vtt`, `.srt`, `.ttml`, `.dfxp`, `.ass`, `.ssa` |
 | `segment` | `video/mp2t`, `video/iso.segment` | `.ts`, `.m4s`, `.cmfv`, `.cmfa`, `.fmp4`, or URLs matching `/seg[-_]?\d+` / `range=` |
+
+- **Disguised extensions:** When a stream is positively identified by `Content-Type`, body signature
+  (`#EXTM3U` / `<MPD`), or `Content-Disposition` (marked `confirmedByHeader: true`), `blockedExtensions`
+  in filters does not reject it even if the CDN URL ends in `.png`, `.jpg`, `.txt`, or no extension.
+  Likewise, HLS media segments with disguised extensions (`.jpg`, `.png`, `.html`, none) are staged
+  as MPEG-TS or fMP4 according to `#EXT-X-MAP` rather than their URL extension.
+- **Iframe headers:** When a request originates from a nested iframe (`frameId > 0`), the captured
+  `Referer` and `Origin` (falling back to the request's `initiator` / `documentUrl` if absent) are
+  preserved per stream candidate so the companion fetches from the player's own referer context.
 
 - **Given** a tab has detected an `hls` or `dash` manifest on the same page, **when** `hideSegmentsWhenManifestPresent`
   is enabled (default `true`), **then** raw `segment` entries are hidden from the default candidate list

@@ -91,3 +91,22 @@ test('evaluateFilter keeps DRM streams visible by default so user sees why they 
   assert.equal(hidden.accepted, false);
   assert.match(hidden.reason, /DRM/i);
 });
+
+test('evaluateFilter does not block disguised extensions when stream was confirmed by MIME/signature', () => {
+  const disguisedHls = {
+    url: 'https://cdn.example/thumbs/poster.png?t=1',
+    streamType: 'hls',
+    extension: 'png',
+    confirmedByHeader: true,
+  };
+  assert.equal(evaluateFilter(disguisedHls, DEFAULT_GLOBAL_FILTER, {}).accepted, true);
+
+  // Unconfirmed .png is still rejected
+  const realPng = {
+    url: 'https://cdn.example/thumbs/poster.png',
+    streamType: 'progressive',
+    extension: 'png',
+    confirmedByHeader: false,
+  };
+  assert.equal(evaluateFilter(realPng, DEFAULT_GLOBAL_FILTER, {}).accepted, false);
+});

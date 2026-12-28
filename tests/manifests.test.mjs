@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { parseHlsManifest, parseDashManifest } from '../extension/src/domain/manifests.js';
+import { parseHlsManifest, parseDashManifest, sniffManifestText } from '../extension/src/domain/manifests.js';
 
 const HLS_MASTER = `#EXTM3U
 #EXT-X-VERSION:6
@@ -167,4 +167,17 @@ test('parseDashManifest detects dynamic live MPDs and minimumUpdatePeriod', () =
   assert.equal(m.isLive, true);
   assert.equal(m.refreshSeconds, 2);
   assert.equal(m.variants[0].segments.length, 2);
+});
+
+test('sniffManifestText detects extensionless HLS and DASH responses by body signature and preserves DRM detection', () => {
+  const hls = sniffManifestText('#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\nseg1.jpg\n#EXT-X-ENDLIST', 'https://cdn.example/blob/9921');
+  assert.equal(hls.streamType, 'hls');
+  assert.equal(hls.drm, false);
+  assert.equal(hls.segments[0].url, 'https://cdn.example/blob/seg1.jpg');
+
+  const dash = sniffManifestText('<?xml version="1.0"?><MPD type="static" mediaPresentationDuration="PT30S"><Period></Period></MPD>', 'https://cdn.example/data/x');
+  assert.equal(dash.streamType, 'dash');
+  assert.equal(dash.drm, false);
+
+  assert.equal(sniffManifestText('{"ok": true}', 'https://cdn.example/api'), null);
 });

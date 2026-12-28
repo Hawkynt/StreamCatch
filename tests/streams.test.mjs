@@ -66,3 +66,39 @@ test('mergeCandidate updates size and headers without losing earlier metadata', 
   assert.equal(merged.firstSeen, 100);
   assert.equal(merged.lastSeen, 250);
 });
+
+test('classifyStream catches extensionless URLs via query hints, Content-Disposition, and ranged octet-stream', () => {
+  // Extensionless URL with query mime hint (e.g. videoplayback?mime=video%2Fmp4)
+  const qVid = classifyStream('https://cdn.example/videoplayback?id=99&mime=video%2Fmp4', 'application/octet-stream');
+  assert.equal(qVid.streamType, 'progressive');
+  assert.equal(qVid.confirmedByHeader, true);
+
+  // Extensionless HLS via query format hint
+  const qHls = classifyStream('https://cdn.example/play/abc123?format=m3u8', 'text/plain');
+  assert.equal(qHls.streamType, 'hls');
+
+  // Disguised .png URL actually serving HLS manifest via Content-Type
+  const disguised = classifyStream('https://cdn.example/assets/frame01.png', 'application/vnd.apple.mpegurl');
+  assert.equal(disguised.streamType, 'hls');
+  assert.equal(disguised.confirmedByHeader, true);
+
+  // Generic octet-stream with Content-Disposition video filename
+  const disp = classifyStream('https://cdn.example/dl/839201', 'application/octet-stream', {
+    contentDisposition: 'attachment; filename="Episode01.mp4"',
+  });
+  assert.equal(disp.streamType, 'progressive');
+  assert.equal(disp.confirmedByHeader, true);
+
+  // Generic octet-stream with large Content-Range (>= 1 MiB)
+  const ranged = classifyStream('https://cdn.example/stream/998877', 'application/octet-stream', {
+    contentRange: 'bytes 0-1048575/42000000',
+  });
+  assert.equal(ranged.streamType, 'progressive');
+  assert.equal(ranged.confirmedByHeader, true);
+
+  // Small octet-stream range (< 1 MiB) is NOT misclassified as video
+  const smallOctet = classifyStream('https://cdn.example/data/chunk', 'application/octet-stream', {
+    contentRange: 'bytes 0-4095/8192',
+  });
+  assert.equal(smallOctet, null);
+});

@@ -1,5 +1,6 @@
 // StreamCatch Manifest V3 background service worker / event page (spec §3, §8, §9).
 import { classifyStream, extractRelevantHeaders, parseContentRangeTotal, normalizeStreamUrl, mergeCandidate } from '../domain/streams.js';
+import { sniffManifestText } from '../domain/manifests.js';
 import { DEFAULT_GLOBAL_FILTER, resolveEffectiveFilter, evaluateFilter } from '../domain/filters.js';
 import { deriveFilename } from '../domain/naming.js';
 import { COMPANION_HEADER, DEFAULT_PORT, validateDownloadJob } from '../domain/protocol.js';
@@ -75,6 +76,7 @@ function recordCandidate(tabId, entry) {
       url: entry.url,
       streamType: entry.streamType,
       extension: entry.extension || '',
+      confirmedByHeader: Boolean(entry.confirmedByHeader),
       contentType: entry.contentType || '',
       contentDisposition: entry.contentDisposition || '',
       sizeBytes: entry.sizeBytes || 0,
@@ -143,6 +145,10 @@ if (api.webRequest) {
     (details) => {
       if (details.tabId < 0) return;
       const hdrs = extractRelevantHeaders(details.requestHeaders);
+      const fallbackRef = details.documentUrl || details.initiator;
+      if (!hdrs.Referer && fallbackRef && /^https?:\/\//i.test(fallbackRef)) {
+        hdrs.Referer = fallbackRef;
+      }
       if (Object.keys(hdrs).length > 0) {
         pendingHeaders.set(details.requestId, hdrs);
       }
@@ -164,6 +170,7 @@ if (api.webRequest) {
       let contentType = '';
       let sizeBytes = 0;
       let contentDisposition = '';
+      let contentRange = '';
       for (const h of details.responseHeaders || []) {
         const name = (h.name || '').toLowerCase();
         if (name === 'content-type') contentType = h.value || '';
@@ -171,14 +178,15 @@ if (api.webRequest) {
           const n = parseInt(h.value || '0', 10);
           if (n > sizeBytes) sizeBytes = n;
         } else if (name === 'content-range') {
-          const total = parseContentRangeTotal(h.value || '');
+          contentRange = h.value || '';
+          const total = parseContentRangeTotal(contentRange);
           if (total && total > sizeBytes) sizeBytes = total;
         } else if (name === 'content-disposition') {
           contentDisposition = h.value || '';
         }
       }
 
-      const cls = classifyStream(details.url, contentType);
+      const cls = classifyStream(details.url, contentType, { contentDisposition, contentRange });
       if (cls) {
         recordCandidate(details.tabId, {
           url: details.url,
@@ -206,13 +214,74 @@ api.tabs.onUpdated.addListener((tabId, changeInfo) => {
   }
 });
 
+async function registerManifestSniffers() {
+  if (!api.scripting?.registerContentScripts) return;
+  try {
+    const existing = await api.scripting.getRegisteredContentScripts();
+    const ids = new Set(existing.map((s) => s.id));
+    const toAdd = [];
+    if (!ids.has('sc-sniffer-main')) {
+      toAdd.push({
+        id: 'sc-sniffer-main',
+        js: ['src/page/sniffer.js'],
+        matches: ['http://*/*', 'https://*/*'],
+        allFrames: true,
+        runAt: 'document_start',
+        world: 'MAIN',
+      });
+    }
+    if (!ids.has('sc-sniffer-relay')) {
+      toAdd.push({
+        id: 'sc-sniffer-relay',
+        js: ['src/page/relay.js'],
+        matches: ['http://*/*', 'https://*/*'],
+        allFrames: true,
+        runAt: 'document_start',
+        world: 'ISOLATED',
+      });
+    }
+    if (toAdd.length > 0) {
+      await api.scripting.registerContentScripts(toAdd);
+    }
+  } catch {
+    // fallback silently to webRequest-only detection if a browser rejects dynamic registration
+  }
+}
+
+void registerManifestSniffers();
+api.runtime.onInstalled?.addListener(() => void registerManifestSniffers());
+api.runtime.onStartup?.addListener(() => void registerManifestSniffers());
+
 async function probePageDom(tabId) {
   try {
     const results = await api.scripting.executeScript({
-      target: { tabId },
+      target: { tabId, allFrames: true },
       files: ['src/page/probe.js'],
     });
-    return results?.[0]?.result || null;
+    if (!Array.isArray(results) || results.length === 0) return null;
+    // Prefer top frame (frameId === 0) for page title metadata, aggregate media/tracks across all iframes
+    const top = results.find((r) => r.frameId === 0)?.result || results[0]?.result || {};
+    const media = [];
+    const tracks = [];
+    const seen = new Set();
+    for (const r of results) {
+      const val = r?.result;
+      if (!val) continue;
+      for (const m of val.media || []) {
+        if (m?.url && !seen.has(m.url)) { seen.add(m.url); media.push(m); }
+      }
+      for (const t of val.tracks || []) {
+        if (t?.url && !seen.has(t.url)) { seen.add(t.url); tracks.push(t); }
+      }
+    }
+    return {
+      videoTitle: top.videoTitle || '',
+      ogTitle: top.ogTitle || '',
+      twitterTitle: top.twitterTitle || '',
+      heading: top.heading || '',
+      media,
+      tracks,
+    };
   } catch {
     return null;
   }
@@ -226,9 +295,36 @@ async function resolveTargetTab(requestedTabId) {
   return active || null;
 }
 
-api.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   (async () => {
     switch (msg?.type) {
+      case 'sniffedManifest': {
+        const tabId = sender?.tab?.id;
+        if (!Number.isInteger(tabId) || tabId < 0) return { ok: false };
+        const parsed = sniffManifestText(msg.text, msg.url);
+        if (!parsed) return { ok: false };
+        const hdrs = {};
+        if (msg.frameUrl && /^https?:\/\//i.test(msg.frameUrl)) {
+          hdrs.Referer = msg.frameUrl;
+          try { hdrs.Origin = new URL(msg.frameUrl).origin; } catch { /* ignore */ }
+        }
+        recordCandidate(tabId, {
+          url: msg.url,
+          streamType: parsed.streamType,
+          extension: parsed.streamType === 'hls' ? 'm3u8' : 'mpd',
+          confirmedByHeader: true,
+          drm: Boolean(parsed.drm),
+          drmReason: parsed.drmReason || null,
+          isLive: Boolean(parsed.isLive),
+          durationSeconds: parsed.durationSeconds || 0,
+          variants: parsed.variants || [],
+          audioTracks: parsed.audioTracks || [],
+          subtitleTracks: parsed.subtitleTracks || [],
+          headers: hdrs,
+        });
+        return { ok: true };
+      }
+
       case 'getTabState': {
         const tab = await resolveTargetTab(msg.tabId);
         const settings = await getSettings();

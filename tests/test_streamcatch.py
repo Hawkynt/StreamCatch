@@ -735,6 +735,79 @@ class CompanionTests(unittest.TestCase):
             live_srv.shutdown()
             live_srv.server_close()
 
+    def test_hls_disguised_segment_extensions_and_extensionless_playlist_mux(self):
+        import streamcatch
+
+        ffmpeg = shutil.which("ffmpeg")
+        ffprobe = shutil.which("ffprobe")
+        if not (ffmpeg and ffprobe):
+            self.skipTest("ffmpeg or ffprobe not available")
+
+        seg_ts = self.work / "disguised.ts"
+        subprocess.run(
+            [
+                ffmpeg, "-y",
+                "-f", "lavfi", "-i", "testsrc=duration=1:size=320x240:rate=25",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+                "-f", "mpegts", str(seg_ts),
+            ],
+            check=True, capture_output=True,
+        )
+        # Playlist served at extensionless URL with text/plain, referencing .png/.jpg disguised TS segments
+        playlist = b"#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXTINF:1.0,\n/img/chunk01.png\n#EXTINF:1.0,\n/img/chunk02.jpg\n#EXT-X-ENDLIST\n"
+        mock_srv, mock_url, _ = start_mock_server({
+            "/stream/token9912": (playlist, "text/plain"),
+            "/img/chunk01.png": (seg_ts.read_bytes(), "image/png"),
+            "/img/chunk02.jpg": (seg_ts.read_bytes(), "image/jpeg"),
+        })
+        app = streamcatch.CompanionApp(output_dir=self.out_dir)
+        srv = streamcatch.create_http_server("127.0.0.1", 0, app)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        try:
+            # Probe detects #EXTM3U signature despite text/plain and no .m3u8 extension
+            code, probed = api_request(base, "POST", "/probe", body={"url": f"{mock_url}/stream/token9912"})
+            self.assertEqual(code, 200)
+            self.assertEqual(probed["streamType"], "hls")
+            self.assertFalse(probed["drm"])
+
+            # Download and mux disguised .png/.jpg TS segments cleanly into MKV
+            code, res = api_request(
+                base,
+                "POST",
+                "/jobs",
+                body={
+                    "container": "mkv",
+                    "filename": "Disguised Segments",
+                    "video": {"url": f"{mock_url}/stream/token9912", "type": "hls"},
+                },
+            )
+            self.assertEqual(code, 201, res)
+            job_id = res["job"]["id"]
+            deadline = time.time() + 20
+            final_job = None
+            while time.time() < deadline:
+                _, listing = api_request(base, "GET", "/jobs")
+                final_job = next(j for j in listing["jobs"] if j["id"] == job_id)
+                if final_job["state"] in ("done", "failed", "cancelled"):
+                    break
+                time.sleep(0.1)
+            self.assertEqual(final_job["state"], "done", final_job.get("error"))
+            probe = json.loads(
+                subprocess.run(
+                    [ffprobe, "-v", "error", "-show_streams", "-of", "json", final_job["outputPath"]],
+                    capture_output=True, text=True, check=True,
+                ).stdout
+            )
+            self.assertEqual(len([s for s in probe["streams"] if s["codec_type"] == "video"]), 1)
+            self.assertEqual(len([s for s in probe["streams"] if s["codec_type"] == "audio"]), 1)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            mock_srv.shutdown()
+            mock_srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

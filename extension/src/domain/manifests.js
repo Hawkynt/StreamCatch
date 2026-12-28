@@ -443,3 +443,15 @@ export function parseDashManifest(xmlText, baseUrl) {
     subtitleTracks,
   };
 }
+
+export function sniffManifestText(text, url) {
+  if (!text || typeof text !== 'string') return null;
+  const head = text.slice(0, 512).trimStart();
+  if (head.startsWith('#EXTM3U')) {
+    return parseHlsManifest(text, url);
+  }
+  if (head.includes('<MPD') || head.includes('<mpd')) {
+    return parseDashManifest(text, url);
+  }
+  return null;
+}

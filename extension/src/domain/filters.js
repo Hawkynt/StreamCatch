@@ -99,7 +99,7 @@ export function evaluateFilter(candidate, rule, context = {}) {
   }
 
   const ext = candidate.extension || extractUrlExtension(candidate.url || '');
-  if (ext && Array.isArray(r.blockedExtensions) && r.blockedExtensions.includes(ext.toLowerCase())) {
+  if (!candidate.confirmedByHeader && ext && Array.isArray(r.blockedExtensions) && r.blockedExtensions.includes(ext.toLowerCase())) {
     return { accepted: false, reason: `blocked extension: .${ext}` };
   }
 

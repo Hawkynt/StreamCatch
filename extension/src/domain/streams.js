@@ -31,43 +31,82 @@ export function extractUrlExtension(url) {
   }
 }
 
-export function classifyStream(url, contentType = '') {
+const MIN_OCTET_RANGE_BYTES = 1048576; // 1 MiB
+
+function extractDispositionExt(headerValue) {
+  if (!headerValue) return '';
+  const m = /filename\*?=(?:UTF-8''|utf-8'')?"?([^";]+)/i.exec(headerValue);
+  if (!m) return '';
+  const name = m[1].trim().replace(/"$/, '');
+  const dot = name.lastIndexOf('.');
+  return dot > 0 ? name.slice(dot + 1).toLowerCase() : '';
+}
+
+export function classifyStream(url, contentType = '', extra = {}) {
   if (!url || typeof url !== 'string') return null;
   const mime = String(contentType || '').split(';')[0].trim().toLowerCase();
   const ext = extractUrlExtension(url);
 
   if (mime === 'application/vnd.apple.mpegurl' || mime === 'application/x-mpegurl' || mime === 'audio/mpegurl') {
-    return { streamType: 'hls', extension: ext || 'm3u8' };
+    return { streamType: 'hls', extension: ext || 'm3u8', confirmedByHeader: true };
   }
   if (mime === 'application/dash+xml') {
-    return { streamType: 'dash', extension: ext || 'mpd' };
+    return { streamType: 'dash', extension: ext || 'mpd', confirmedByHeader: true };
   }
   if (mime === 'video/mp2t' || mime === 'video/iso.segment') {
-    return { streamType: 'segment', extension: ext || 'ts' };
+    return { streamType: 'segment', extension: ext || 'ts', confirmedByHeader: true };
   }
   if (mime === 'text/vtt' || mime === 'application/x-subrip' || mime === 'application/ttml+xml' || mime === 'text/x-ssa') {
-    return { streamType: 'subtitle', extension: ext || 'vtt' };
+    return { streamType: 'subtitle', extension: ext || 'vtt', confirmedByHeader: true };
+  }
+  if (mime.startsWith('video/')) {
+    return { streamType: 'progressive', extension: ext || mime.slice(6).replace(/^x-/, ''), confirmedByHeader: true };
+  }
+  if (mime.startsWith('audio/')) {
+    return { streamType: 'audio', extension: ext || mime.slice(6).replace(/^x-/, ''), confirmedByHeader: true };
   }
 
   for (const [streamType, exts] of EXT_GROUPS) {
-    if (ext && exts.has(ext)) return { streamType, extension: ext };
+    if (ext && exts.has(ext)) return { streamType, extension: ext, confirmedByHeader: false };
   }
 
+  // Content-Disposition filename extension on generic/octet-stream responses
+  const dispExt = extractDispositionExt(extra?.contentDisposition || '');
+  if (dispExt) {
+    for (const [streamType, exts] of EXT_GROUPS) {
+      if (exts.has(dispExt)) return { streamType, extension: dispExt, confirmedByHeader: true };
+    }
+  }
+
+  // Query-parameter hints (e.g. mime=video/mp4, format=m3u8, type=hls)
   try {
     const u = new URL(url);
+    const qMime = (u.searchParams.get('mime') || '').toLowerCase();
+    if (qMime.startsWith('video/')) {
+      return { streamType: 'progressive', extension: ext || qMime.slice(6).replace(/^x-/, ''), confirmedByHeader: true };
+    }
+    if (qMime.startsWith('audio/')) {
+      return { streamType: 'audio', extension: ext || qMime.slice(6).replace(/^x-/, ''), confirmedByHeader: true };
+    }
+    const qFmt = (u.searchParams.get('format') || u.searchParams.get('type') || '').toLowerCase();
+    if (qFmt === 'm3u8' || qFmt === 'hls') return { streamType: 'hls', extension: 'm3u8', confirmedByHeader: false };
+    if (qFmt === 'mpd' || qFmt === 'dash') return { streamType: 'dash', extension: 'mpd', confirmedByHeader: false };
+
     if (SEGMENT_PATH_RE.test(u.pathname) || (u.searchParams.has('range') && (mime.startsWith('video/') || mime.startsWith('audio/')))) {
-      return { streamType: 'segment', extension: ext || 'm4s' };
+      return { streamType: 'segment', extension: ext || 'm4s', confirmedByHeader: false };
     }
   } catch {
     // ignore malformed URL
   }
 
-  if (mime.startsWith('video/')) {
-    return { streamType: 'progressive', extension: ext || mime.slice(6).replace(/^x-/, '') };
+  // Large ranged octet-stream transfer (common on extensionless CDN video servers)
+  if (!mime || mime === 'application/octet-stream' || mime === 'binary/octet-stream') {
+    const total = parseContentRangeTotal(extra?.contentRange || '');
+    if (total !== null && total >= MIN_OCTET_RANGE_BYTES) {
+      return { streamType: 'progressive', extension: ext || 'mp4', confirmedByHeader: true };
+    }
   }
-  if (mime.startsWith('audio/')) {
-    return { streamType: 'audio', extension: ext || mime.slice(6).replace(/^x-/, '') };
-  }
+
   return null;
 }
 
