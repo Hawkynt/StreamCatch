@@ -151,3 +151,38 @@ export function evaluateFilter(candidate, rule, context = {}) {
 
   return { accepted: true, reason: null };
 }
+
+export function deriveSimilarDomainRule(candidate = {}) {
+  const st = candidate.streamType || 'hls';
+  const audioList = Array.isArray(candidate.audioTracks) ? candidate.audioTracks : [];
+  const variants = Array.isArray(candidate.variants) ? candidate.variants : [];
+  const hasAudioCodec = (codecs) => /(?:mp4a|aac|opus|ac-?3|ec-?3|vorbis|flac|mp3)/i.test(String(codecs || ''));
+
+  const isVideoType = st === 'hls' || st === 'dash' || st === 'progressive' || st === 'extractor';
+  const hasAudio = st === 'audio'
+    || audioList.length > 0
+    || variants.some((v) => v.hasAudio === true || hasAudioCodec(v.codecs))
+    || (st === 'progressive' && candidate.hasAudio !== false);
+
+  const rule = {
+    enabled: true,
+    allowedTypes: [st],
+    requireVideo: isVideoType,
+    requireAudio: hasAudio,
+  };
+
+  const dur = Number(candidate.durationSeconds || 0);
+  if (dur > 0) {
+    const floor = Math.max(10, Math.min(120, Math.round((dur * 0.25) / 5) * 5));
+    rule.minDurationSeconds = floor;
+  }
+
+  const sizeExempt = st === 'hls' || st === 'dash' || st === 'subtitle' || st === 'extractor';
+  const sz = Number(candidate.sizeBytes || 0);
+  if (!sizeExempt && sz > 0) {
+    const floor = Math.max(262144, Math.min(10 * 1048576, Math.round((sz * 0.25) / 65536) * 65536));
+    rule.minSizeBytes = floor;
+  }
+
+  return rule;
+}

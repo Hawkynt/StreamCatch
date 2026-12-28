@@ -1,5 +1,6 @@
 // Toolbar popup controller (live extension mode + deterministic demo mode for screenshots).
 import { DEFAULT_PREFERENCES, pickPreferredVariant, pickPreferredTracks } from '../domain/preferences.js';
+import { deriveSimilarDomainRule } from '../domain/filters.js';
 
 const api = (globalThis.browser?.runtime?.id ? globalThis.browser : null)
   || (globalThis.chrome?.runtime?.id ? globalThis.chrome : null);
@@ -62,6 +63,73 @@ const DEMO_STATE = {
 };
 
 let currentState = null;
+let openCtxMenu = null;
+
+function closeContextMenu() {
+  if (openCtxMenu) {
+    openCtxMenu.remove();
+    openCtxMenu = null;
+  }
+}
+
+document.addEventListener('click', closeContextMenu);
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeContextMenu(); });
+
+function showStreamContextMenu(event, stream) {
+  event.preventDefault();
+  closeContextMenu();
+  const host = currentState?.host || '';
+  const menu = document.createElement('div');
+  menu.className = 'ctx-menu';
+
+  const addItem = (label, onClick) => {
+    const b = document.createElement('button');
+    b.textContent = label;
+    b.onclick = (e) => {
+      e.stopPropagation();
+      closeContextMenu();
+      onClick();
+    };
+    menu.appendChild(b);
+  };
+
+  addItem(host ? `Filter ${host} to similar items only…` : 'Filter domain to similar items only…', () => {
+    const draft = deriveSimilarDomainRule(stream);
+    if (api) {
+      api.runtime.sendMessage({
+        type: 'openManager',
+        tabId: currentState?.tab?.id,
+        view: 'filters',
+        domain: host,
+        draft,
+      });
+    } else {
+      setStatus(`Draft rule: ${JSON.stringify(draft)}`);
+    }
+  });
+
+  if (host) {
+    addItem(`Edit filter rule for ${host}…`, () => {
+      api?.runtime.sendMessage({
+        type: 'openManager',
+        tabId: currentState?.tab?.id,
+        view: 'filters',
+        domain: host,
+      });
+    });
+  }
+
+  addItem('Copy stream URL', () => {
+    navigator.clipboard?.writeText(stream.url).then(() => setStatus('Stream URL copied.')).catch(() => {});
+  });
+
+  document.body.appendChild(menu);
+  const maxX = Math.max(8, window.innerWidth - menu.offsetWidth - 8);
+  const maxY = Math.max(8, window.innerHeight - menu.offsetHeight - 8);
+  menu.style.left = `${Math.min(event.clientX, maxX)}px`;
+  menu.style.top = `${Math.min(event.clientY, maxY)}px`;
+  openCtxMenu = menu;
+}
 
 function fmtDuration(sec) {
   if (!sec || sec <= 0) return '';
@@ -95,9 +163,13 @@ function render(state) {
   currentState = state;
   document.getElementById('filename-preview').textContent = `Save as: ${state.suggestedFilename || 'stream'}`;
   document.getElementById('filtered-count').textContent = String((state.filtered || []).length);
-  document.getElementById('domain-rule-tag').textContent = state.effective?.matchedPattern
-    ? `Rule: ${state.effective.matchedPattern}`
-    : 'Rule: global';
+  const filterBtn = document.getElementById('filter-domain');
+  if (filterBtn) {
+    filterBtn.textContent = state.host ? `Filter ${state.host}…` : 'Filter domain…';
+    filterBtn.title = state.effective?.matchedPattern
+      ? `Active rule: ${state.effective.matchedPattern} — click to edit`
+      : 'Create or edit a filter rule for this domain';
+  }
 
   const dot = document.getElementById('dot');
   const label = document.getElementById('companion-label');
@@ -129,6 +201,8 @@ function render(state) {
   for (const s of items) {
     const card = document.createElement('div');
     card.className = `stream-card${s.drm ? ' drm' : ''}`;
+    card.title = 'Right-click to filter this domain to similar items only';
+    card.addEventListener('contextmenu', (ev) => showStreamContextMenu(ev, s));
 
     const top = document.createElement('div');
     top.className = 'row';
@@ -273,7 +347,20 @@ document.getElementById('open-manager').addEventListener('click', () => {
   api?.runtime.sendMessage({ type: 'openManager', tabId: currentState?.tab?.id, view: 'manager' });
 });
 document.getElementById('open-filters').addEventListener('click', () => {
-  api?.runtime.sendMessage({ type: 'openManager', tabId: currentState?.tab?.id, view: 'filters' });
+  api?.runtime.sendMessage({
+    type: 'openManager',
+    tabId: currentState?.tab?.id,
+    view: 'filters',
+    domain: currentState?.host || '',
+  });
+});
+document.getElementById('filter-domain').addEventListener('click', () => {
+  api?.runtime.sendMessage({
+    type: 'openManager',
+    tabId: currentState?.tab?.id,
+    view: 'filters',
+    domain: currentState?.host || '',
+  });
 });
 document.getElementById('probe-page').addEventListener('click', async () => {
   if (!api || !currentState?.tab?.url) return;

@@ -4,6 +4,7 @@ import {
   DEFAULT_GLOBAL_FILTER,
   resolveEffectiveFilter,
   evaluateFilter,
+  deriveSimilarDomainRule,
 } from '../extension/src/domain/filters.js';
 
 test('resolveEffectiveFilter prioritizes exact host over specific wildcard over parent wildcard over global', () => {
@@ -171,4 +172,35 @@ test('evaluateFilter enforces compound rules like only HLS video with at least o
   );
   assert.equal(audioOnly.accepted, false);
   assert.match(audioOnly.reason, /video/i);
+});
+
+test('deriveSimilarDomainRule derives editable domain filter rules from a selected stream', () => {
+  const hlsWithAudio = deriveSimilarDomainRule({
+    streamType: 'hls',
+    durationSeconds: 1800,
+    variants: [{ width: 1920, height: 1080, codecs: 'avc1.64002a' }],
+    audioTracks: [{ language: 'deu', url: 'https://cdn.example/de.m3u8' }],
+  });
+  assert.equal(hlsWithAudio.enabled, true);
+  assert.deepEqual(hlsWithAudio.allowedTypes, ['hls']);
+  assert.equal(hlsWithAudio.requireVideo, true);
+  assert.equal(hlsWithAudio.requireAudio, true);
+  assert.ok(hlsWithAudio.minDurationSeconds >= 60);
+
+  const progMp4 = deriveSimilarDomainRule({
+    streamType: 'progressive',
+    sizeBytes: 120_000_000,
+    durationSeconds: 600,
+  });
+  assert.deepEqual(progMp4.allowedTypes, ['progressive']);
+  assert.equal(progMp4.requireVideo, true);
+  assert.ok(progMp4.minSizeBytes >= 1_048_576);
+
+  const audioOnly = deriveSimilarDomainRule({
+    streamType: 'audio',
+    sizeBytes: 4_000_000,
+  });
+  assert.deepEqual(audioOnly.allowedTypes, ['audio']);
+  assert.equal(audioOnly.requireVideo, false);
+  assert.equal(audioOnly.requireAudio, true);
 });

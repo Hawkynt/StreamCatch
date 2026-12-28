@@ -639,6 +639,8 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         if (msg.tabId) qs.set('tabId', String(msg.tabId));
         if (msg.view) qs.set('view', msg.view);
         if (msg.streamUrl) qs.set('stream', msg.streamUrl);
+        if (msg.domain) qs.set('domain', msg.domain);
+        if (msg.draft) qs.set('draft', typeof msg.draft === 'string' ? msg.draft : JSON.stringify(msg.draft));
         const url = api.runtime.getURL(`src/ui/${msg.view === 'filters' ? 'filters.html' : 'manager.html'}?${qs}`);
         await api.tabs.create({ url });
         return { ok: true };

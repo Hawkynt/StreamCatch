@@ -151,3 +151,39 @@ table.rules th, table.rules td { text-align: left; padding: 7px 8px; border-bott
 table.rules th { color: var(--muted); font-weight: 600; }
 .status-msg { padding: 6px 10px; border-radius: 6px; background: rgba(14, 165, 233, 0.14); font-size: 12px; }
 .status-msg:empty { display: none; }
+
+.ctx-menu {
+  position: fixed;
+  z-index: 1000;
+  min-width: 210px;
+  padding: 4px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: Canvas;
+  color: CanvasText;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.ctx-menu button {
+  display: block;
+  width: 100%;
+  text-align: left;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  cursor: pointer;
+  font-size: 12px;
+}
+.ctx-menu button:hover { background: var(--hover); }
+.type-pills { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+.draft-banner {
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--accent);
+  background: rgba(14, 165, 233, 0.12);
+  font-size: 12px;
+}
+.draft-banner:empty { display: none; }

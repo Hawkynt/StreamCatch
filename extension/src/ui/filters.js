@@ -22,6 +22,51 @@ let prefs = {
   preferredSubtitleLanguages: ['deu', 'eng'],
 };
 
+function loadDomainRuleIntoForm(pattern, rule = {}, bannerMsg = '') {
+  document.getElementById('d-pattern').value = pattern || '';
+  document.getElementById('d-enabled').checked = rule.enabled !== false;
+  document.getElementById('d-min-size').value = rule.minSizeBytes !== undefined ? String(Math.round(rule.minSizeBytes / 1024)) : '';
+  document.getElementById('d-min-dur').value = rule.minDurationSeconds !== undefined ? String(rule.minDurationSeconds) : '';
+  document.getElementById('d-req-video').checked = Boolean(rule.requireVideo);
+  document.getElementById('d-req-audio').checked = Boolean(rule.requireAudio);
+  const allowed = new Set(Array.isArray(rule.allowedTypes) ? rule.allowedTypes : []);
+  for (const cb of document.querySelectorAll('#d-types input[type="checkbox"]')) {
+    cb.checked = allowed.has(cb.value);
+  }
+  const banner = document.getElementById('draft-banner');
+  if (banner) banner.textContent = bannerMsg || '';
+}
+
+function applyQueryPrefill() {
+  const qs = new URLSearchParams(location.search);
+  const domain = (qs.get('domain') || '').trim().toLowerCase();
+  const rawDraft = qs.get('draft');
+  if (!domain && !rawDraft) return;
+  if (rawDraft) {
+    try {
+      const draft = JSON.parse(rawDraft);
+      loadDomainRuleIntoForm(
+        domain,
+        draft,
+        `Draft rule derived from selected stream${domain ? ` for ${domain}` : ''} — adjust any field below and click Save domain rule.`,
+      );
+      return;
+    } catch {
+      // ignore invalid draft JSON
+    }
+  }
+  if (domain) {
+    const existing = config.domains?.[domain] || { enabled: true };
+    loadDomainRuleIntoForm(
+      domain,
+      existing,
+      config.domains?.[domain]
+        ? `Editing existing filter rule for ${domain}.`
+        : `Creating a new per-domain filter rule for ${domain}.`,
+    );
+  }
+}
+
 function render() {
   const g = config.global;
   document.getElementById('g-min-size').value = Math.round((g.minSizeBytes || 0) / 1024);
@@ -43,14 +88,24 @@ function render() {
   for (const [pattern, rule] of Object.entries(config.domains || {})) {
     const tr = document.createElement('tr');
     const muted = rule.enabled === false;
+    const reqs = [];
+    if (Array.isArray(rule.allowedTypes)) reqs.push(rule.allowedTypes.join(', '));
+    if (rule.requireVideo) reqs.push('video');
+    if (rule.requireAudio) reqs.push('≥1 audio');
     tr.innerHTML = `
       <td><strong>${pattern}</strong></td>
       <td><span class="badge ${muted ? 'drm' : 'mp4'}">${muted ? 'Muted' : 'Active'}</span></td>
       <td>${rule.minSizeBytes !== undefined ? `${Math.round(rule.minSizeBytes / 1024)} KiB` : 'inherit'}</td>
       <td>${rule.minDurationSeconds !== undefined ? `${rule.minDurationSeconds} s` : 'inherit'}</td>
-      <td>${Array.isArray(rule.allowedTypes) ? rule.allowedTypes.join(', ') : 'inherit'}</td>
-      <td></td>
+      <td>${reqs.length ? reqs.join(' · ') : 'inherit'}</td>
+      <td style="white-space:nowrap;"></td>
     `;
+    const edit = document.createElement('button');
+    edit.className = 'btn sm secondary';
+    edit.style.marginRight = '5px';
+    edit.textContent = 'Edit';
+    edit.onclick = () => loadDomainRuleIntoForm(pattern, rule, `Editing rule for ${pattern}.`);
+
     const del = document.createElement('button');
     del.className = 'btn sm danger';
     del.textContent = 'Remove';
@@ -58,7 +113,7 @@ function render() {
       delete config.domains[pattern];
       await persist('Removed domain rule.');
     };
-    tr.lastElementChild.appendChild(del);
+    tr.lastElementChild.append(edit, del);
     tbody.appendChild(tr);
   }
 }
@@ -116,13 +171,19 @@ document.getElementById('save-prefs').addEventListener('click', async () => {
 document.getElementById('add-domain').addEventListener('click', async () => {
   const pattern = document.getElementById('d-pattern').value.trim().toLowerCase();
   if (!pattern) return;
-  const rule = { enabled: document.getElementById('d-enabled').checked };
+  const rule = {
+    enabled: document.getElementById('d-enabled').checked,
+    requireVideo: document.getElementById('d-req-video').checked,
+    requireAudio: document.getElementById('d-req-audio').checked,
+  };
   const sz = document.getElementById('d-min-size').value.trim();
   const dur = document.getElementById('d-min-dur').value.trim();
   if (sz !== '') rule.minSizeBytes = Math.max(0, parseInt(sz, 10) || 0) * 1024;
   if (dur !== '') rule.minDurationSeconds = Math.max(0, parseInt(dur, 10) || 0);
+  const pickedTypes = [...document.querySelectorAll('#d-types input[type="checkbox"]:checked')].map((el) => el.value);
+  if (pickedTypes.length > 0) rule.allowedTypes = pickedTypes;
   config.domains[pattern] = rule;
-  document.getElementById('d-pattern').value = '';
+  document.getElementById('draft-banner').textContent = '';
   await persist(`Saved rule for ${pattern}.`);
 });
 
@@ -142,7 +203,9 @@ if (api) {
       };
     }
     render();
+    applyQueryPrefill();
   });
 } else {
   render();
+  applyQueryPrefill();
 }

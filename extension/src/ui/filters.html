@@ -66,6 +66,7 @@
 
     <div class="panel">
       <h2>Per-Domain Overrides</h2>
+      <div class="draft-banner" id="draft-banner"></div>
       <table class="rules">
         <thead>
           <tr>
@@ -73,7 +74,7 @@
             <th>Status</th>
             <th>Min Size</th>
             <th>Min Duration</th>
-            <th>Allowed Types</th>
+            <th>Allowed Types / Requirements</th>
             <th></th>
           </tr>
         </thead>
@@ -81,7 +82,7 @@
       </table>
       <div class="grid-2" style="margin-top:6px;">
         <div class="field">
-          <label for="d-pattern">Add domain or wildcard (e.g. *.example.org)</label>
+          <label for="d-pattern">Domain or wildcard (e.g. *.example.org)</label>
           <input id="d-pattern" type="text" placeholder="video.example.org">
         </div>
         <div class="grid-2">
@@ -95,9 +96,22 @@
           </div>
         </div>
       </div>
-      <div style="display:flex; gap:10px; align-items:center;">
-        <label><input type="checkbox" id="d-enabled" checked> Detection enabled on this domain</label>
-        <button class="btn" id="add-domain">Add / update domain rule</button>
+      <div class="field">
+        <label>Allowed stream types (leave all unchecked to inherit global)</label>
+        <div class="type-pills" id="d-types">
+          <label><input type="checkbox" value="hls"> HLS</label>
+          <label><input type="checkbox" value="dash"> DASH</label>
+          <label><input type="checkbox" value="progressive"> Progressive</label>
+          <label><input type="checkbox" value="audio"> Audio</label>
+          <label><input type="checkbox" value="subtitle"> Subtitle</label>
+          <label><input type="checkbox" value="extractor"> Extractor</label>
+        </div>
+      </div>
+      <div style="display:flex; gap:14px; align-items:center; flex-wrap:wrap;">
+        <label><input type="checkbox" id="d-enabled" checked> Detection enabled</label>
+        <label><input type="checkbox" id="d-req-video"> Require video</label>
+        <label><input type="checkbox" id="d-req-audio"> Require ≥ 1 audio stream</label>
+        <button class="btn" id="add-domain" style="margin-left:auto;">Save domain rule</button>
       </div>
       <div class="status-msg" id="status"></div>
     </div>
