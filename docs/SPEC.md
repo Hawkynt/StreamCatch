@@ -1,0 +1,331 @@
+# StreamCatch — specification
+
+This document is authoritative. The README summarizes it; code and tests follow it. A behaviour that
+is not written here is not promised.
+
+## 1. Purpose
+
+A cross-browser WebExtension (Manifest V3 for Chromium-based browsers — Chrome, Vivaldi, Edge, Brave,
+Opera — and Firefox) paired with a cross-platform local companion (`streamcatch`, Linux, Windows and
+macOS) that:
+
+1. passively detects media streams (progressive HTTP(S), HLS, MPEG-DASH, standalone audio and
+   subtitles) loaded by the active browser tab;
+2. filters unwanted media (short clips, small files, raw segment noise, blocked stream types, ad
+   URLs) using global defaults and per-domain rules stored in the browser;
+3. derives clean, cross-platform filenames from page metadata and the tab title instead of opaque
+   stream IDs;
+4. lets the owner inspect variants and choose exact video, audio (multiple) and subtitle (multiple)
+   tracks, container format (`mkv` or `mp4`), output filename and connection concurrency;
+5. downloads segments and byte ranges concurrently across multiple connections and multiple hosts in
+   the local companion, decrypts standard RFC 8216 HLS `AES-128` manifest-keyed segments, and muxes
+   all selected tracks directly into `.mkv` or `.mp4` through FFmpeg;
+6. optionally queries a user-installed `yt-dlp` binary for non-DRM adaptive streams on sites such as
+   YouTube whose playback URLs are assembled outside standard `.m3u8` / `.mpd` manifests.
+
+**Explicit DRM boundary.** StreamCatch does **not** circumvent, bypass or decrypt Digital Rights
+Management (Widevine, PlayReady, FairPlay, Marlin, EME/CDM). Streams carrying DRM markers are
+flagged as DRM-protected in the UI and rejected by both the extension domain and the companion.
+
+## 2. Ubiquitous language
+
+| Term | Meaning |
+| --- | --- |
+| **Companion** | `streamcatch`, the local Python 3.9+ process listening on `127.0.0.1:8770`. It probes manifests, runs concurrent segment/range downloads, decrypts RFC 8216 AES-128 HLS segments and muxes tracks through FFmpeg. |
+| **Stream candidate** | A media URL observed in a tab (`webRequest` or page DOM probe) before or after manifest expansion: progressive video/audio, HLS master/media playlist, DASH MPD, or subtitle file. |
+| **Stream type** | One of `hls`, `dash`, `progressive`, `audio`, `subtitle`, `segment`, `extractor`. |
+| **Variant** | One selectable video (or muxed A/V) rendition inside an HLS master playlist, DASH MPD, or extractor result: resolution, framerate, bandwidth, codecs, URL. |
+| **Rendition** | One selectable non-video track: an audio track (`language`, `name`, `channels`, `codec`, `url`, `default`) or a subtitle track (`language`, `name`, `format`, `url`, `default`). |
+| **Track selection** | The owner's explicit choice for a download job: one video variant (or none for audio-only), zero or more audio renditions, zero or more subtitle renditions, output `container` (`mkv` \| `mp4`), output `filename`, and concurrency settings. |
+| **Domain filter** | A filter rule set attached to a hostname or wildcard (`example.com`, `*.example.com`) overriding the global filter defaults. |
+| **Filename template** | A pattern (default `{title}`) expanding tab/page metadata into a filesystem-safe basename. |
+| **Download job** | One queued or active transfer managed by the companion: states `queued`, `probing`, `downloading`, `muxing`, `done`, `failed`, `cancelled`, with live byte/segment/speed/ETA progress. |
+| **Segment** | Either one HLS/DASH media chunk or one HTTP `Range` slice of a progressive file. |
+| **Mux container** | Final output container written to disk: `mkv` (Matroska, default — accepts all common codecs and subtitle formats with stream copy) or `mp4` (MPEG-4 Part 14). |
+| **DRM marker** | Manifest or response metadata declaring Widevine, PlayReady, FairPlay, Marlin, or non-clear-key CENC encryption. Marks a candidate `drm: true` and forbids downloading. |
+
+## 3. Stream detection
+
+The extension passively observes network traffic per tab via `webRequest` (`onBeforeRequest`,
+`onSendHeaders`, `onHeadersReceived`) and, when the popup or manager opens, injects an on-demand page
+probe (`src/page/probe.js`) to read page title metadata and `<video>`/`<audio>`/`<track>` elements.
+
+### 3.1 Classification rules
+
+A candidate is classified by URL path extension, query hints and HTTP `Content-Type`:
+
+| Stream type | Content-Type signals | URL signals |
+| --- | --- | --- |
+| `hls` | `application/vnd.apple.mpegurl`, `application/x-mpegurl`, `audio/mpegurl` | `.m3u8` |
+| `dash` | `application/dash+xml` | `.mpd` |
+| `progressive` | `video/*` (excluding raw `video/mp2t` segments) | `.mp4`, `.m4v`, `.webm`, `.mkv`, `.mov`, `.flv`, `.ogv` |
+| `audio` | `audio/*` (excluding `mpegurl`) | `.m4a`, `.mp3`, `.aac`, `.opus`, `.ogg`, `.flac`, `.wav` |
+| `subtitle` | `text/vtt`, `application/x-subrip`, `application/ttml+xml`, `text/x-ssa` | `.vtt`, `.srt`, `.ttml`, `.dfxp`, `.ass`, `.ssa` |
+| `segment` | `video/mp2t`, `video/iso.segment` | `.ts`, `.m4s`, `.cmfv`, `.cmfa`, `.fmp4`, or URLs matching `/seg[-_]?\d+` / `range=` |
+
+- **Given** a tab has detected an `hls` or `dash` manifest on the same page, **when** `hideSegmentsWhenManifestPresent`
+  is enabled (default `true`), **then** raw `segment` entries are hidden from the default candidate list
+  so the user sees the stream once instead of hundreds of `.ts` / `.m4s` chunks.
+- **Given** the same normalized URL is requested multiple times in a tab (e.g. range seeks), **then**
+  the candidate is deduplicated in place and its observed `sizeBytes` (from `Content-Length` or
+  `Content-Range` total `/<total>`), `headers` and `lastSeen` are updated.
+- Captured per-request headers forwarded to the companion are strictly limited to playback-relevant
+  headers: `Cookie`, `Referer`, `Origin`, `User-Agent`, `Authorization`.
+
+### 3.2 HLS parsing (RFC 8216)
+
+- Master playlists (`#EXT-X-STREAM-INF`): extract each variant (`bandwidth`, `averageBandwidth`,
+  `width`, `height`, `frameRate`, `codecs`, `audioGroup`, `subtitlesGroup`, resolved absolute `url`)
+  and every `#EXT-X-MEDIA` rendition (`type: AUDIO | SUBTITLES | CLOSED-CAPTIONS`, `groupId`,
+  `language`, `name`, `default`, `autoselect`, `channels`, resolved `url`).
+- Media playlists (`#EXTINF`): sum segment durations into `durationSeconds`, extract `#EXT-X-MAP`
+  initialization URI, `#EXT-X-MEDIA-SEQUENCE` (default `0`), `#EXT-X-BYTERANGE`, `#EXT-X-KEY`
+  entries (`method`, `uri`, `iv`, `keyformat`), and resolved segment URLs.
+- **Encryption handling:**
+  - `METHOD=NONE`: unencrypted.
+  - `METHOD=AES-128` with a clear-key `URI` and no DRM `KEYFORMAT`: standard RFC 8216 transport
+    encryption (`encrypted: "aes-128"`, `drm: false`). Per RFC 8216 §5.2, when `IV` is absent, the
+    16-byte big-endian media sequence number is used as the AES-128-CBC IV; PKCS#7 padding is
+    stripped after decryption.
+  - `METHOD=SAMPLE-AES`, `SAMPLE-AES-CTR`, `SAMPLE-AES-CENC`, or any `KEYFORMAT` referencing FairPlay
+    (`com.apple.streamingkeydelivery`), Widevine (`urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed`),
+    PlayReady (`com.microsoft.playready`) or unknown DRM schemes: marked `drm: true` with `drmReason`
+    naming the scheme. Downloading is refused.
+
+### 3.3 MPEG-DASH parsing (ISO/IEC 23009-1)
+
+- Parses `<MPD>` XML (`mediaPresentationDuration` ISO-8601 `PT#H#M#.#S` into `durationSeconds`),
+  `<Period>`, `<AdaptationSet>` (`contentType` / `mimeType` / `lang` / `label`), `<Representation>`
+  (`id`, `bandwidth`, `width`, `height`, `frameRate`, `codecs`), `<BaseURL>`, `<SegmentTemplate>`
+  (`initialization`, `media`, `timescale`, `duration`, `startNumber`, `<SegmentTimeline>` with
+  `<S t d r>`), `<SegmentList>`, and `<SegmentBase>`.
+- Template tokens `$RepresentationID$`, `$Bandwidth$`, `$Number$`, `$Number%0Nd$`, `$Time$` and `$$`
+  are expanded per ISO/IEC 23009-1 §5.3.9.4.4.
+- **DRM detection:** Any `<ContentProtection>` element whose `schemeIdUri` (case-insensitive) matches
+  a DRM UUID — Widevine (`edef8ba9-79d6-4ace-a3c8-27dcd51d21ed`), PlayReady
+  (`9a04f079-9840-4286-ab92-e65be0885f95`), FairPlay (`94ce86fb-07ff-4f43-adb8-93d2fa968ca2`),
+  Marlin (`5e629af5-38da-4063-8977-97ffbd9902d4`), Adobe Primetime (`f239e769-efa3-4850-9c16-a903c6932efb`),
+  or `urn:mpeg:dash:mp4protection:2011` (`cenc` / `cbcs` / `cens` / `cbc1`) — marks the stream
+  `drm: true` with `drmReason`. Downloading is refused.
+
+### 3.4 Optional site extractor (`yt-dlp`)
+
+Sites such as YouTube assemble adaptive streams via dynamic player APIs rather than static `.m3u8`
+or `.mpd` responses. When the owner enables extractor probing (on by default when `yt-dlp` is found
+on `PATH`), the companion exposes `POST /probe` which runs `yt-dlp --dump-single-json --no-playlist`
+for the tab's URL:
+
+- Converts available non-DRM formats into the same `variants`, `audioTracks` and `subtitleTracks`
+  structure used by HLS and DASH.
+- **Given** the extractor metadata marks `_has_drm` or `has_drm: true` on the entry or on a format,
+  **then** those formats (or the whole stream) are flagged `drm: true` and cannot be downloaded.
+- When `yt-dlp` is not installed, `/probe` returns `{ available: false, reason: "yt-dlp not found" }`
+  without failing normal HLS, DASH and progressive detection.
+
+## 4. Per-domain and global filters
+
+Filter rules live in `storage.local` (`filterConfig`) and consist of a `global` rule plus an ordered
+map of per-domain rules (`domains`), keyed by lowercase hostname or wildcard (`example.com`,
+`*.example.com`).
+
+### 4.1 Rule fields
+
+| Field | Type | Default (`global`) | Meaning |
+| --- | --- | --- | --- |
+| `enabled` | `boolean` | `true` | If `false`, stream detection is muted on matching domains. |
+| `minSizeBytes` | `number` | `262144` (256 KiB) | Reject progressive/audio candidates whose known `sizeBytes > 0` is below this threshold. Manifests (`hls`, `dash`) and `subtitle` tracks are exempt from raw manifest byte-size checks (a 4 KiB `.m3u8` represents a 2 GB video). |
+| `minDurationSeconds` | `number` | `10` | Reject candidates whose known `durationSeconds > 0` is below this threshold. |
+| `allowedTypes` | `string[]` | `["hls", "dash", "progressive", "audio", "subtitle", "extractor"]` | Candidate `streamType` must be in this list. |
+| `blockedExtensions` | `string[]` | `["gif", "webp", "png", "jpg", "jpeg", "svg", "ico", "woff2"]` | Reject URLs ending in these extensions. |
+| `blockedUrlPatterns` | `string[]` | `["doubleclick\\.net", "googlesyndication", "/ads/", "adserver", "beacon", "pixel", "preroll"]` | Case-insensitive regular expressions (invalid regexes fall back to literal substring match); matching URLs are rejected. |
+| `hideSegmentsWhenManifestPresent` | `boolean` | `true` | Hide raw `segment` entries when the tab has at least one `hls` or `dash` manifest. |
+| `hideDrm` | `boolean` | `false` | When `false` (default), DRM streams stay visible with a `DRM (unsupported)` badge so the owner knows why a stream cannot be saved; when `true`, they are hidden. |
+
+### 4.2 Domain matching and inheritance
+
+- **Given** page hostname `watch.sub.example.com`, **when** resolving effective rules, **then** exact
+  match (`watch.sub.example.com`) wins over the most specific wildcard (`*.sub.example.com`, then
+  `*.example.com`), which overrides only the fields explicitly set on that domain rule; unset fields
+  inherit from `global`.
+- **Given** a filter rejects a candidate, **then** `evaluateFilter(candidate, effectiveRule, context)`
+  returns `{ accepted: false, reason }` (e.g. `"below minimum size (120 KiB < 256 KiB)"`,
+  `"below minimum duration (4s < 10s)"`, `"blocked stream type: segment"`, `"matched blocked pattern: /ads/"`,
+  `"domain muted"`). The UI offers a "Show filtered" toggle displaying rejected candidates and their
+  exact reason so the owner can refine a domain rule in one click.
+
+## 5. Filename auto-detection
+
+StreamCatch never defaults to opaque stream IDs (`index.m3u8`, `master.mpd`, `playlist`, `chunklist`,
+`a8f9c2e1...`, UUIDs) when a human-readable page title exists.
+
+### 5.1 Resolution ladder
+
+`deriveFilename({ pageMeta, tabTitle, contentDisposition, url, resolution, domain, template, now })`:
+
+1. **Page metadata title** (from on-demand `probe.js`): first non-empty meaningful string from
+   JSON-LD `VideoObject.name`, `<meta property="og:title">`, `<meta name="twitter:title">`, or
+   closest `<h1>` above the active `<video>`.
+2. **Tab title** (`tab.title`), cleaned by stripping leading notification counts (`(3) `) and
+   trailing site suffixes separated by ` - `, ` | `, ` — `, ` · `, ` :: ` when the right-hand part
+   matches the domain/brand or common site names (`YouTube`, `Vimeo`, `Twitch`, `Dailymotion`, etc.).
+3. **`Content-Disposition` filename**, unless it is classified as an opaque stream ID.
+4. **URL path basename** (extension stripped), unless it is classified as an opaque stream ID.
+5. **Fallback**: `<domain>-<yyyy-mm-dd-hhmm>`.
+
+### 5.2 Stream-ID detector
+
+A candidate basename is classified as an **opaque stream ID** (and rejected in favour of higher
+priority titles or fallback) if, case-insensitively:
+- it equals a generic manifest/chunk token: `index`, `master`, `playlist`, `manifest`, `stream`,
+  `video`, `audio`, `media`, `chunklist`, `prog_index`, `videoplayback`, `watch`, `embed`, `player`,
+  `init`, `segment`, `chunk`;
+- it matches a UUID (`8-4-4-4-12` hex);
+- it is purely numeric (`^\d+$`), or a hex/alphanumeric token of length ≥ 12 with no spaces and high
+  digit/hex ratio (e.g. `seg_00042`, `a9f4c28e11b0d7e3`, `v1_720p_93847123`).
+
+### 5.3 Cross-platform sanitization and templates
+
+- Template tokens: `{title}`, `{domain}`, `{resolution}` (e.g. `1080p`), `{date}` (`YYYY-MM-DD`).
+  Empty optional tokens collapse surrounding brackets/spaces cleanly (e.g. `"{title} [{resolution}]"`
+  with no resolution becomes `"{title}"`).
+- Illegal filesystem characters (`< > : " / \ | ? *` and ASCII control chars `0x00–0x1F`) are
+  replaced with a single space or `-`; consecutive whitespace collapses to one space; leading/trailing
+  dots and spaces are stripped (Windows requirement).
+- Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`, any case)
+  get a `_` suffix (`CON_`).
+- Basename is truncated to at most 180 UTF-8 code points (preserving room for `.mkv` / `.mp4` and
+  duplicate counters ` (2)`).
+
+## 6. Track selection and MKV / MP4 muxing
+
+- Every download job specifies:
+  - `container`: `"mkv"` (default) or `"mp4"`.
+  - `video`: optional selected variant (`{ url, type, codecs, width, height, initUrl?, segments?, key?, headers? }`).
+  - `audio`: array of zero or more selected audio tracks (`{ url, type, language?, title?, codec?, initUrl?, segments?, key?, headers? }`).
+  - `subtitles`: array of zero or more selected subtitle tracks (`{ url, format?, language?, title?, segments?, headers? }`).
+  - At least one of `video`, `audio`, or `subtitles` must be selected.
+- **FFmpeg command construction (`build_mux_command`):**
+  - Inputs: video (if selected), each audio track in order, each subtitle track in order.
+  - Stream mapping: explicit `-map` for every input stream (`-map 0:v:0?`, `-map 0:a?` only when no
+    separate audio tracks are selected or when the owner keeps muxed audio, `-map <i>:a:0` for each
+    selected audio track, `-map <j>:s:0` for each selected subtitle track).
+  - Default codec handling: `-c:v copy -c:a copy` (zero quality loss, fast remux). When `container == "mp4"`
+    and an audio/video codec is flagged incompatible with MP4 (or `remuxFallback: true` is requested
+    after a copy failure), FFmpeg falls back cleanly or converts subtitles (`-c:s mov_text` for MP4;
+    `-c:s srt` or `-c:s webvtt` / `copy` for MKV).
+  - Track metadata: for each audio track `k` and subtitle track `m`, sets
+    `-metadata:s:a:<k> language=<iso639>` and `-metadata:s:a:<k> title=<label>` (likewise `s:s:<m>`).
+  - MP4 faststart: adds `-movflags +faststart` for `.mp4` outputs.
+  - Atomic output: muxes to `<dest>.part.<ext>` inside the output directory and atomically renames to
+    `<dest>.<ext>` (appending ` (2)`, ` (3)` if a file already exists unless `overwrite: true`).
+
+## 7. Multi-segment and multi-host download engine
+
+Implemented in `companion/streamcatch.py` (Python 3.9+ standard library only):
+
+- **Concurrent job scheduler:** runs up to `maxConcurrentJobs` jobs simultaneously (default `3`, range
+  `1..8`). Additional jobs stay `queued` until a slot opens.
+- **Per-job segment/chunk pool:** each job fetches segments using a thread pool of up to
+  `maxConnectionsPerJob` workers (default `8`, range `1..32`).
+- **Per-host semaphore:** each distinct `scheme://host:port` has a shared semaphore capped at
+  `maxConnectionsPerHost` (default `6`, range `1..16`). When a job spans multiple hosts (e.g. video on
+  `video-cdn.example`, audio on `audio-cdn.example`, subtitles on `subs-cdn.example`, or multiple
+  jobs downloading from different hosts), all hosts transfer concurrently without saturating any
+  single origin.
+- **Progressive HTTP(S) ranged downloads:**
+  - Probes `HEAD` (or `Range: bytes=0-0` `GET` fallback) for `Content-Length` and `Accept-Ranges: bytes`.
+  - When ranged requests are supported and size ≥ `minSplitSizeBytes` (default `1 MiB`), splits the
+    file into `maxConnectionsPerJob` contiguous byte ranges and downloads each slice concurrently into
+    `<staging>/chunk_<n>.part`, retrying transient HTTP 5xx/429/socket errors with exponential
+    backoff (up to `maxRetries`, default `3`), then concatenates in order.
+  - When ranges are not supported or total size is unknown, streams directly on one connection.
+- **HLS downloads:**
+  - Downloads `#EXT-X-MAP` init segment (if present) and all media segments concurrently.
+  - If a segment's active `#EXT-X-KEY` is `METHOD=AES-128`, caches the fetched 16-byte key per URI and
+    decrypts each segment in memory via FIPS-197 AES-128-CBC (RFC 8216 §5.2 IV and PKCS#7 unpadding)
+    before writing to staging.
+  - Concatenates init + ordered segments per track into a staged track file for FFmpeg muxing.
+- **DASH downloads:**
+  - Downloads each selected representation's initialization segment and media segments concurrently
+    and concatenates into per-track staged files (`.mp4` / `.m4s` / `.webm`) for FFmpeg muxing.
+- **Cancellation & cleanup:** cancelling a job sets its cancel event, stops pending segment tasks,
+  terminates any running FFmpeg subprocess, and removes its temporary staging folder.
+
+## 8. Companion HTTP protocol
+
+`companion/streamcatch.py` listens on `127.0.0.1:8770` (`--port` / `STREAMCATCH_PORT` to override).
+
+| Subcommand | Behaviour |
+| --- | --- |
+| `serve` | Start the loopback companion server (`--port 8770`, `--output-dir <dir>`). |
+| `probe <url>` | Inspect an HLS, DASH, progressive URL (or `yt-dlp` URL) and print JSON tracks. |
+| `download` | Submit or run a download job from CLI (`--url`, `--container mkv\|mp4`, `--output`, `--connections`). |
+| `status` | Query a running companion's version, FFmpeg/`yt-dlp` availability and active jobs. |
+
+HTTP endpoints:
+
+| Endpoint | Behaviour |
+| --- | --- |
+| `GET /status` | `{ ok, version, platform, ffmpeg, ffprobe, ytdlp, outputDir, settings, activeJobs }` |
+| `POST /probe` | `{ url, headers?, useExtractor? }` → `{ ok, streamType, drm, drmReason?, title?, durationSeconds?, variants, audioTracks, subtitleTracks }` |
+| `GET /jobs` | `{ jobs: [...] }` — all jobs newest first with live progress (`bytesDownloaded`, `totalBytes`, `segmentsDone`, `segmentsTotal`, `speedBps`, `etaSeconds`, `state`, `outputPath`, `error?`). |
+| `POST /jobs` | Enqueue a download job (§6). Rejects `drm: true` streams with HTTP `400 { error: "DRM-protected streams cannot be downloaded" }`. Answers `201 { job }`. |
+| `POST /jobs/<id>/cancel` | Cancel a queued or running job. |
+| `DELETE /jobs/<id>` | Remove a finished/failed/cancelled job from the list. |
+| `POST /settings` | Update companion runtime defaults (`outputDir`, `maxConcurrentJobs`, `maxConnectionsPerJob`, `maxConnectionsPerHost`). |
+
+**Security:**
+- Every request must carry `X-StreamCatch: 1`.
+- Any request carrying an `Origin` header must come from `chrome-extension://` or `moz-extension://`.
+- The companion never answers CORS preflight (`OPTIONS` returns `403`), so no web page can probe or
+  enqueue downloads.
+- Output filenames are resolved inside `outputDir` with strict path-traversal rejection (`..` or
+  directory separators in `filename` are stripped/rejected).
+
+## 9. User interface
+
+- **Toolbar popup (`src/ui/popup.html`):**
+  - Toolbar badge shows count of accepted non-DRM streams on the active tab.
+  - Lists detected streams for the active tab (title, type badge `HLS`/`DASH`/`MP4`/`YT`, resolution,
+    duration, audio/subtitle counts, `DRM (unsupported)` badge when DRM-marked).
+  - Quick actions per stream: **Download MKV**, **Download MP4**, **Select tracks…** (opens full
+    manager pre-focused on that stream), **Hide domain / filter**.
+  - Toggle **Show filtered (N)** to inspect suppressed items and why each was filtered.
+  - Companion connection indicator (green connected, amber offline with one-line start command).
+- **Track picker & download manager (`src/ui/manager.html`):**
+  - Full-width view with three tabs: **Streams** (track selector: radio for video variant, checkboxes
+    for multiple audio tracks, checkboxes for multiple subtitle tracks, editable filename with auto-detected
+    tab title, container `MKV` / `MP4`, connection count), **Downloads** (live queue with progress bars,
+    speed, segments, hosts, pause/cancel/remove), and **Domain Filters** (global defaults + per-domain
+    rule editor).
+  - Outside the extension (plain HTTP / `file://`), all UI pages render deterministic demo data for
+    `tools/screenshots.sh`.
+
+## 10. Packaging
+
+- Single source tree (`extension/`); `tools/build.mjs` emits `dist/chromium/` and `dist/firefox/`
+  with target-specific Manifest V3 `manifest.json`:
+  - Chromium (`minimum_chrome_version: "116"`): `background.service_worker`, `permissions: ["webRequest", "tabs", "scripting", "storage", "downloads", "alarms"]`, `host_permissions: ["<all_urls>"]`.
+  - Firefox (`strict_min_version: "128.0"`): `background.scripts`, `browser_specific_settings.gecko`
+    with `id: "streamcatch@hawkynt.github.io"` and `data_collection_permissions: { required: ["none"] }`.
+- Artifacts: `streamcatch-chromium-<v>.crx`, `streamcatch-chromium-<v>.zip`,
+  `streamcatch-firefox-<v>.xpi`, `streamcatch-companion-<v>.py`.
+- `package.json` version `X.Y.Z+N` (stamped by CI) maps to extension version `X.Y.Z.N`.
+
+## 11. Sources
+
+- **CRX3 container** (`tools/crx3.mjs`): Chromium `components/crx_file/crx3.proto` and `crx_verifier.cc`
+  (BSD-3-Clause; rung 1), matching Hawkynt's `AiShellExtension` packer (LGPL-3.0-or-later).
+- **ZIP writer** (`tools/zip.mjs`): PKWARE APPNOTE.TXT 6.3.x (reference material; rung 3), CRC-32
+  polynomial `0xEDB88320`.
+- **HLS playlist syntax & AES-128 IV / PKCS#7 rules**: IETF RFC 8216 — HTTP Live Streaming (reference
+  material; rung 3).
+- **MPEG-DASH MPD schema & SegmentTemplate expansion**: ISO/IEC 23009-1 (reference material; rung 3).
+- **AES-128-CBC block cipher**: NIST FIPS 197 (AES) & NIST SP 800-38A (CBC mode) (reference material;
+  rung 3), verified in tests against OpenSSL (`openssl enc -aes-128-cbc`) and NIST FIPS-197 Appendix B
+  test vectors.
+- **DASH / HLS DRM System IDs**: DASH-IF Content Protection System IDs registry (reference material;
+  rung 3) — used strictly for detection and refusal of DRM-protected streams.
+- **HTTP Byte-Range requests**: IETF RFC 9110 §14 (reference material; rung 3).
+- **Muxing & container metadata**: FFmpeg documentation (`ffmpeg`, `ffprobe`, LGPL/GPL external tool
+  invoked as a subprocess by the user).

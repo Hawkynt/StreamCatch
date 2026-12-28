@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>StreamCatch — Track Picker &amp; Downloads</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="head">
+    <img src="../../icons/icon-32.png" alt="">
+    <span>StreamCatch — Track Picker &amp; Download Manager</span>
+    <span class="spacer"></span>
+    <span class="dot" id="dot"></span>
+    <span class="muted" id="companion-label">Companion</span>
+  </div>
+  <div class="page">
+    <div class="grid-2">
+      <div class="panel">
+        <h2>Video Variant</h2>
+        <div class="track-list" id="video-tracks"></div>
+        <h2>Audio Tracks (multi-select)</h2>
+        <div class="track-list" id="audio-tracks"></div>
+        <h2>Subtitles (multi-select)</h2>
+        <div class="track-list" id="sub-tracks"></div>
+      </div>
+      <div class="panel">
+        <h2>Output &amp; Connections</h2>
+        <div class="field">
+          <label for="filename">Filename (auto-detected from tab title)</label>
+          <input id="filename" type="text">
+        </div>
+        <div class="grid-2">
+          <div class="field">
+            <label for="container">Container</label>
+            <select id="container">
+              <option value="mkv">MKV (Matroska — lossless all codecs)</option>
+              <option value="mp4">MP4 (MPEG-4 + faststart)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="connections">Connections per job</label>
+            <input id="connections" type="number" min="1" max="32" value="8">
+          </div>
+        </div>
+        <div style="display:flex; gap:8px; margin-top:4px;">
+          <button class="btn" id="start-btn">Download selected tracks</button>
+          <button class="btn secondary" id="refresh-btn">Refresh</button>
+        </div>
+        <div class="status-msg" id="status"></div>
+        <h2 style="margin-top:8px;">Active &amp; Recent Downloads</h2>
+        <div id="jobs" style="display:flex; flex-direction:column; gap:8px;"></div>
+      </div>
+    </div>
+  </div>
+  <script type="module" src="manager.js"></script>
+</body>
+</html>

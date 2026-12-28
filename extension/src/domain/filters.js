@@ -1,0 +1,131 @@
+// Per-domain and global stream filter engine (spec §4).
+
+import { extractUrlExtension } from './streams.js';
+
+export const DEFAULT_GLOBAL_FILTER = Object.freeze({
+  enabled: true,
+  minSizeBytes: 262144, // 256 KiB
+  minDurationSeconds: 10,
+  allowedTypes: ['hls', 'dash', 'progressive', 'audio', 'subtitle', 'extractor'],
+  blockedExtensions: ['gif', 'webp', 'png', 'jpg', 'jpeg', 'svg', 'ico', 'woff2'],
+  blockedUrlPatterns: [
+    'doubleclick\\.net',
+    'googlesyndication',
+    '/ads/',
+    'adserver',
+    'beacon',
+    'pixel',
+    'preroll',
+  ],
+  hideSegmentsWhenManifestPresent: true,
+  hideDrm: false,
+});
+
+function formatBytes(bytes) {
+  if (bytes >= 1048576) return `${(bytes / 1048576).toFixed(1)} MiB`;
+  if (bytes >= 1024) return `${Math.round(bytes / 1024)} KiB`;
+  return `${bytes} B`;
+}
+
+export function normalizeHostPattern(pattern) {
+  return String(pattern || '').trim().toLowerCase().replace(/^\.+/, '');
+}
+
+function wildcardSpecificity(hostname, pattern) {
+  const host = normalizeHostPattern(hostname);
+  const pat = normalizeHostPattern(pattern);
+  if (!host || !pat) return -1;
+  if (pat === host) return 10000 + pat.length;
+  if (pat.startsWith('*.')) {
+    const suffix = pat.slice(1); // ".example.com"
+    if (host.endsWith(suffix) && host.length > suffix.length) {
+      return pat.length;
+    }
+  }
+  return -1;
+}
+
+export function resolveEffectiveFilter(hostname, filterConfig) {
+  const base = { ...DEFAULT_GLOBAL_FILTER, ...(filterConfig?.global || {}) };
+  const domains = filterConfig?.domains || {};
+  let bestScore = -1;
+  let bestOverride = null;
+  let matchedPattern = null;
+
+  for (const [pattern, override] of Object.entries(domains)) {
+    if (!override || typeof override !== 'object') continue;
+    const score = wildcardSpecificity(hostname, pattern);
+    if (score > bestScore) {
+      bestScore = score;
+      bestOverride = override;
+      matchedPattern = pattern;
+    }
+  }
+
+  if (!bestOverride) return { ...base, matchedPattern: null };
+  const merged = { ...base };
+  for (const [k, v] of Object.entries(bestOverride)) {
+    if (v !== undefined) merged[k] = v;
+  }
+  merged.matchedPattern = matchedPattern;
+  return merged;
+}
+
+function matchesPattern(url, pattern) {
+  try {
+    return new RegExp(pattern, 'i').test(url);
+  } catch {
+    return url.toLowerCase().includes(String(pattern).toLowerCase());
+  }
+}
+
+export function evaluateFilter(candidate, rule, context = {}) {
+  const r = { ...DEFAULT_GLOBAL_FILTER, ...(rule || {}) };
+  if (r.enabled === false) {
+    return { accepted: false, reason: 'domain muted by filter rule' };
+  }
+
+  const streamType = candidate.streamType || '';
+  if (candidate.drm && r.hideDrm) {
+    return { accepted: false, reason: `DRM stream hidden (${candidate.drmReason || 'DRM'})` };
+  }
+
+  if (streamType === 'segment' && r.hideSegmentsWhenManifestPresent && context.hasManifest) {
+    return { accepted: false, reason: 'raw segment hidden because manifest is present' };
+  }
+
+  if (Array.isArray(r.allowedTypes) && !r.allowedTypes.includes(streamType)) {
+    return { accepted: false, reason: `blocked stream type: ${streamType || 'unknown'}` };
+  }
+
+  const ext = candidate.extension || extractUrlExtension(candidate.url || '');
+  if (ext && Array.isArray(r.blockedExtensions) && r.blockedExtensions.includes(ext.toLowerCase())) {
+    return { accepted: false, reason: `blocked extension: .${ext}` };
+  }
+
+  if (candidate.url && Array.isArray(r.blockedUrlPatterns)) {
+    for (const pat of r.blockedUrlPatterns) {
+      if (pat && matchesPattern(candidate.url, pat)) {
+        return { accepted: false, reason: `matched blocked pattern: ${pat}` };
+      }
+    }
+  }
+
+  // Manifests (hls/dash), extractor entries, and subtitles are exempt from raw byte-size threshold.
+  const sizeExempt = streamType === 'hls' || streamType === 'dash' || streamType === 'subtitle' || streamType === 'extractor';
+  if (!sizeExempt && r.minSizeBytes > 0 && Number(candidate.sizeBytes) > 0 && candidate.sizeBytes < r.minSizeBytes) {
+    return {
+      accepted: false,
+      reason: `below minimum size (${formatBytes(candidate.sizeBytes)} < ${formatBytes(r.minSizeBytes)})`,
+    };
+  }
+
+  if (r.minDurationSeconds > 0 && Number(candidate.durationSeconds) > 0 && candidate.durationSeconds < r.minDurationSeconds) {
+    return {
+      accepted: false,
+      reason: `below minimum duration (${Math.round(candidate.durationSeconds)}s < ${r.minDurationSeconds}s)`,
+    };
+  }
+
+  return { accepted: true, reason: null };
+}

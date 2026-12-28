@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>StreamCatch — Per-Domain Filters</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="head">
+    <img src="../../icons/icon-32.png" alt="">
+    <span>StreamCatch — Per-Domain &amp; Global Stream Filters</span>
+  </div>
+  <div class="page">
+    <div class="panel">
+      <h2>Global Default Filter</h2>
+      <div class="grid-2">
+        <div class="field">
+          <label for="g-min-size">Minimum file size (KiB)</label>
+          <input id="g-min-size" type="number" min="0" value="256">
+        </div>
+        <div class="field">
+          <label for="g-min-dur">Minimum duration (seconds)</label>
+          <input id="g-min-dur" type="number" min="0" value="10">
+        </div>
+      </div>
+      <div class="field">
+        <label for="g-patterns">Blocked URL patterns (one regex per line)</label>
+        <textarea id="g-patterns" rows="3"></textarea>
+      </div>
+      <div style="display:flex; gap:14px; align-items:center;">
+        <label><input type="checkbox" id="g-hide-segs" checked> Hide raw segments when manifest present</label>
+        <label><input type="checkbox" id="g-hide-drm"> Hide DRM-protected streams</label>
+        <button class="btn" id="save-global" style="margin-left:auto;">Save global defaults</button>
+      </div>
+    </div>
+
+    <div class="panel">
+      <h2>Per-Domain Overrides</h2>
+      <table class="rules">
+        <thead>
+          <tr>
+            <th>Domain / Wildcard</th>
+            <th>Status</th>
+            <th>Min Size</th>
+            <th>Min Duration</th>
+            <th>Allowed Types</th>
+            <th></th>
+          </tr>
+        </thead>
+        <tbody id="domain-rows"></tbody>
+      </table>
+      <div class="grid-2" style="margin-top:6px;">
+        <div class="field">
+          <label for="d-pattern">Add domain or wildcard (e.g. *.example.org)</label>
+          <input id="d-pattern" type="text" placeholder="video.example.org">
+        </div>
+        <div class="grid-2">
+          <div class="field">
+            <label for="d-min-size">Min size (KiB)</label>
+            <input id="d-min-size" type="number" min="0" placeholder="inherit">
+          </div>
+          <div class="field">
+            <label for="d-min-dur">Min duration (s)</label>
+            <input id="d-min-dur" type="number" min="0" placeholder="inherit">
+          </div>
+        </div>
+      </div>
+      <div style="display:flex; gap:10px; align-items:center;">
+        <label><input type="checkbox" id="d-enabled" checked> Detection enabled on this domain</label>
+        <button class="btn" id="add-domain">Add / update domain rule</button>
+      </div>
+      <div class="status-msg" id="status"></div>
+    </div>
+  </div>
+  <script type="module" src="filters.js"></script>
+</body>
+</html>

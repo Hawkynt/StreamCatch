@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>StreamCatch</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body class="popup">
+  <div class="head">
+    <img src="../../icons/icon-32.png" alt="">
+    <span>StreamCatch</span>
+    <span class="spacer"></span>
+    <button class="btn sm secondary" id="open-filters" title="Per-domain filter rules">Filters</button>
+    <button class="btn sm secondary" id="open-manager" title="Track picker &amp; download queue">Manager</button>
+  </div>
+  <div class="bar">
+    <span class="filename-preview" id="filename-preview" title="Auto-detected filename from tab title"></span>
+    <button class="btn sm secondary" id="probe-page" title="Probe page via yt-dlp (non-DRM)">Probe page</button>
+  </div>
+  <div class="stream-list" id="stream-list"></div>
+  <div class="bar">
+    <label class="muted"><input type="checkbox" id="show-filtered"> Show filtered (<span id="filtered-count">0</span>)</label>
+    <span class="spacer"></span>
+    <span class="muted" id="domain-rule-tag"></span>
+  </div>
+  <div class="status-msg" id="status"></div>
+  <div class="foot">
+    <span class="dot" id="dot"></span>
+    <span id="companion-label">Companion</span>
+    <span class="spacer"></span>
+    <label>port <input id="port" type="number" min="1" max="65535"></label>
+  </div>
+  <script type="module" src="popup.js"></script>
+</body>
+</html>

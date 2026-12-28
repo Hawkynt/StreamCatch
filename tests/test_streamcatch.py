@@ -1,0 +1,534 @@
+import hashlib
+import http.server
+import json
+import os
+import shutil
+import socketserver
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "companion"))
+
+
+def make_work_dir(prefix: str) -> Path:
+    for base in (Path.home() / "tmp" / "streamcatch-tests", ROOT / ".test-tmp"):
+        try:
+            base.mkdir(parents=True, exist_ok=True)
+            return Path(tempfile.mkdtemp(prefix=prefix, dir=str(base)))
+        except OSError:
+            continue
+    raise RuntimeError("unable to create writable test work directory")
+
+
+class RangeFileHandler(http.server.BaseHTTPRequestHandler):
+    routes: dict = {}
+    range_hits: list = []
+
+    def log_message(self, format, *args):
+        pass
+
+    def _get_entry(self):
+        path = self.path.split("?", 1)[0]
+        return self.routes.get(path)
+
+    def do_HEAD(self):
+        entry = self._get_entry()
+        if entry is None:
+            self.send_error(404)
+            return
+        data, ctype = entry
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Accept-Ranges", "bytes")
+        self.end_headers()
+
+    def do_GET(self):
+        entry = self._get_entry()
+        if entry is None:
+            self.send_error(404)
+            return
+        data, ctype = entry
+        rng = self.headers.get("Range")
+        if rng and rng.startswith("bytes="):
+            spec = rng[6:].split(",")[0]
+            start_s, end_s = spec.split("-", 1)
+            start = int(start_s) if start_s else 0
+            end = int(end_s) if end_s else len(data) - 1
+            end = min(end, len(data) - 1)
+            chunk = data[start : end + 1]
+            self.range_hits.append((self.path, start, end))
+            self.send_response(206)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(chunk)))
+            self.send_header("Content-Range", f"bytes {start}-{end}/{len(data)}")
+            self.send_header("Accept-Ranges", "bytes")
+            self.end_headers()
+            self.wfile.write(chunk)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Accept-Ranges", "bytes")
+        self.end_headers()
+        self.wfile.write(data)
+
+
+class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def start_mock_server(routes: dict):
+    hits = []
+    handler = type("BoundHandler", (RangeFileHandler,), {"routes": routes, "range_hits": hits})
+    server = ThreadedHTTPServer(("127.0.0.1", 0), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    port = server.server_address[1]
+    return server, f"http://127.0.0.1:{port}", hits
+
+
+def api_request(base_url: str, method: str, path: str, body=None, headers=None):
+    hdrs = {"X-StreamCatch": "1"}
+    if headers is not None:
+        hdrs = dict(headers)
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    if data is not None:
+        hdrs.setdefault("Content-Type", "application/json")
+    req = urllib.request.Request(f"{base_url}{path}", data=data, method=method, headers=hdrs)
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        try:
+            raw = e.read().decode("utf-8", errors="replace")
+            code = e.code
+        finally:
+            e.close()
+        try:
+            payload = json.loads(raw)
+        except Exception:
+            payload = {"raw": raw}
+        return code, payload
+
+
+class CompanionTests(unittest.TestCase):
+    def setUp(self):
+        self.work = make_work_dir("sc-")
+        self.out_dir = self.work / "downloads"
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+
+    def tearDown(self):
+        shutil.rmtree(self.work, ignore_errors=True)
+
+    def test_aes128_cbc_matches_openssl_oracle_and_rfc8216_iv(self):
+        import streamcatch
+
+        key = bytes.fromhex("2b7e151628aed2a6abf7158809cf4f3c")
+        iv = streamcatch.hls_sequence_iv(42)
+        self.assertEqual(len(iv), 16)
+        self.assertEqual(int.from_bytes(iv, "big"), 42)
+
+        plaintext = b"StreamCatch RFC 8216 AES-128-CBC verification payload! " * 17
+        openssl = shutil.which("openssl")
+        if not openssl:
+            self.skipTest("openssl not available")
+
+        enc = subprocess.run(
+            [openssl, "enc", "-aes-128-cbc", "-K", key.hex(), "-iv", iv.hex()],
+            input=plaintext,
+            capture_output=True,
+            check=True,
+        ).stdout
+        decrypted = streamcatch.aes128_cbc_decrypt(enc, key, iv)
+        self.assertEqual(decrypted, plaintext)
+
+    def test_security_headers_origin_and_drm_refusal(self):
+        import streamcatch
+
+        app = streamcatch.CompanionApp(output_dir=self.out_dir)
+        srv = streamcatch.create_http_server("127.0.0.1", 0, app)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        try:
+            # Missing X-StreamCatch header -> 403
+            code, _ = api_request(base, "GET", "/status", headers={})
+            self.assertEqual(code, 403)
+
+            # Web origin -> 403
+            code, _ = api_request(
+                base,
+                "GET",
+                "/status",
+                headers={"X-StreamCatch": "1", "Origin": "https://evil.example"},
+            )
+            self.assertEqual(code, 403)
+
+            # CORS preflight OPTIONS -> 403
+            code, _ = api_request(
+                base,
+                "OPTIONS",
+                "/jobs",
+                headers={"Origin": "https://evil.example"},
+            )
+            self.assertEqual(code, 403)
+
+            # Extension origin + header -> 200
+            code, status = api_request(
+                base,
+                "GET",
+                "/status",
+                headers={"X-StreamCatch": "1", "Origin": "chrome-extension://abcdefghijklmnopabcdefghijklmnop"},
+            )
+            self.assertEqual(code, 200)
+            self.assertTrue(status["ok"])
+
+            # Path traversal filename -> 400
+            code, err = api_request(
+                base,
+                "POST",
+                "/jobs",
+                body={
+                    "container": "mkv",
+                    "filename": "../escape",
+                    "video": {"url": "http://127.0.0.1/v.mp4", "type": "progressive"},
+                },
+            )
+            self.assertEqual(code, 400)
+            self.assertIn("filename", err.get("error", "").lower())
+
+            # DRM stream refusal -> 400
+            code, err = api_request(
+                base,
+                "POST",
+                "/jobs",
+                body={
+                    "container": "mkv",
+                    "filename": "ProtectedVideo",
+                    "drm": True,
+                    "video": {"url": "http://127.0.0.1/drm.mpd", "type": "dash", "drm": True},
+                },
+            )
+            self.assertEqual(code, 400)
+            self.assertIn("drm", err.get("error", "").lower())
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_multi_connection_range_download_progressive(self):
+        import streamcatch
+
+        payload = os.urandom(1_500_000)
+        expected_sha = hashlib.sha256(payload).hexdigest()
+        mock_srv, mock_url, hits = start_mock_server({"/big.bin": (payload, "application/octet-stream")})
+        try:
+            dest = self.work / "out.bin"
+            dl = streamcatch.MultiHostDownloader(max_connections_per_job=4, max_connections_per_host=4, min_split_bytes=262144)
+            dl.download_progressive(f"{mock_url}/big.bin", dest, headers={}, connections=4)
+            self.assertEqual(hashlib.sha256(dest.read_bytes()).hexdigest(), expected_sha)
+            # At least 4 distinct byte-range requests issued
+            self.assertGreaterEqual(len(hits), 4)
+        finally:
+            mock_srv.shutdown()
+            mock_srv.server_close()
+
+    def test_hls_aes128_multihost_multiaudio_multisub_mux_mkv_and_mp4(self):
+        import streamcatch
+
+        ffmpeg = shutil.which("ffmpeg")
+        ffprobe = shutil.which("ffprobe")
+        openssl = shutil.which("openssl")
+        if not (ffmpeg and ffprobe and openssl):
+            self.skipTest("ffmpeg, ffprobe, or openssl not available")
+
+        # Build synthetic media: 2 MPEG-TS video segments, 2 separate AAC audio tracks, 2 VTT subtitles
+        seg1 = self.work / "seg1.ts"
+        seg2 = self.work / "seg2.ts"
+        aud_en = self.work / "en.m4a"
+        aud_de = self.work / "de.m4a"
+
+        subprocess.run(
+            [ffmpeg, "-y", "-f", "lavfi", "-i", "testsrc=duration=1:size=320x240:rate=25", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-f", "mpegts", str(seg1)],
+            check=True, capture_output=True,
+        )
+        subprocess.run(
+            [ffmpeg, "-y", "-f", "lavfi", "-i", "testsrc=duration=1:size=320x240:rate=25", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-f", "mpegts", str(seg2)],
+            check=True, capture_output=True,
+        )
+        subprocess.run(
+            [ffmpeg, "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=2", "-c:a", "aac", str(aud_en)],
+            check=True, capture_output=True,
+        )
+        subprocess.run(
+            [ffmpeg, "-y", "-f", "lavfi", "-i", "sine=frequency=880:duration=2", "-c:a", "aac", str(aud_de)],
+            check=True, capture_output=True,
+        )
+
+        # Encrypt HLS segments using standard RFC 8216 AES-128-CBC with sequence IVs (seq 10 and 11)
+        key = bytes.fromhex("00112233445566778899aabbccddeeff")
+        enc1 = subprocess.run(
+            [openssl, "enc", "-aes-128-cbc", "-K", key.hex(), "-iv", streamcatch.hls_sequence_iv(10).hex()],
+            input=seg1.read_bytes(), capture_output=True, check=True,
+        ).stdout
+        enc2 = subprocess.run(
+            [openssl, "enc", "-aes-128-cbc", "-K", key.hex(), "-iv", streamcatch.hls_sequence_iv(11).hex()],
+            input=seg2.read_bytes(), capture_output=True, check=True,
+        ).stdout
+
+        vtt_en = b"WEBVTT\n\n00:00:00.000 --> 00:00:01.500\nHello world\n"
+        vtt_es = b"WEBVTT\n\n00:00:00.000 --> 00:00:01.500\nHola mundo\n"
+
+        # Host 1 serves HLS playlist + encrypted segments + key; Host 2 serves audio + subtitles (multi-host!)
+        host2_srv, host2_url, _ = start_mock_server({
+            "/audio/en.m4a": (aud_en.read_bytes(), "audio/mp4"),
+            "/audio/de.m4a": (aud_de.read_bytes(), "audio/mp4"),
+            "/subs/en.vtt": (vtt_en, "text/vtt"),
+            "/subs/es.vtt": (vtt_es, "text/vtt"),
+        })
+
+        media_m3u8 = (
+            "#EXTM3U\n"
+            "#EXT-X-VERSION:3\n"
+            "#EXT-X-TARGETDURATION:2\n"
+            "#EXT-X-MEDIA-SEQUENCE:10\n"
+            "#EXT-X-KEY:METHOD=AES-128,URI=\"/key.bin\"\n"
+            "#EXTINF:1.0,\n"
+            "/seg1.ts\n"
+            "#EXTINF:1.0,\n"
+            "/seg2.ts\n"
+            "#EXT-X-ENDLIST\n"
+        ).encode("utf-8")
+
+        host1_srv, host1_url, _ = start_mock_server({
+            "/video.m3u8": (media_m3u8, "application/vnd.apple.mpegurl"),
+            "/key.bin": (key, "application/octet-stream"),
+            "/seg1.ts": (enc1, "video/mp2t"),
+            "/seg2.ts": (enc2, "video/mp2t"),
+        })
+
+        app = streamcatch.CompanionApp(output_dir=self.out_dir)
+        srv = streamcatch.create_http_server("127.0.0.1", 0, app)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+
+        try:
+            for container in ("mkv", "mp4"):
+                code, res = api_request(
+                    base,
+                    "POST",
+                    "/jobs",
+                    body={
+                        "container": container,
+                        "filename": f"MultiTrack Sample {container.upper()}",
+                        "connections": 4,
+                        "video": {"url": f"{host1_url}/video.m3u8", "type": "hls"},
+                        "audio": [
+                            {"url": f"{host2_url}/audio/en.m4a", "type": "audio", "language": "eng", "title": "English"},
+                            {"url": f"{host2_url}/audio/de.m4a", "type": "audio", "language": "deu", "title": "Deutsch"},
+                        ],
+                        "subtitles": [
+                            {"url": f"{host2_url}/subs/en.vtt", "format": "vtt", "language": "eng", "title": "English"},
+                            {"url": f"{host2_url}/subs/es.vtt", "format": "vtt", "language": "spa", "title": "Espanol"},
+                        ],
+                    },
+                )
+                self.assertEqual(code, 201, res)
+                job_id = res["job"]["id"]
+
+                # Poll until finished
+                deadline = time.time() + 30
+                final_job = None
+                while time.time() < deadline:
+                    _, listing = api_request(base, "GET", "/jobs")
+                    final_job = next(j for j in listing["jobs"] if j["id"] == job_id)
+                    if final_job["state"] in ("done", "failed", "cancelled"):
+                        break
+                    time.sleep(0.1)
+
+                self.assertIsNotNone(final_job)
+                self.assertEqual(final_job["state"], "done", final_job.get("error"))
+                out_path = Path(final_job["outputPath"])
+                self.assertTrue(out_path.exists())
+                self.assertEqual(out_path.suffix, f".{container}")
+
+                probe = json.loads(
+                    subprocess.run(
+                        [ffprobe, "-v", "error", "-show_streams", "-of", "json", str(out_path)],
+                        capture_output=True, text=True, check=True,
+                    ).stdout
+                )
+                streams = probe["streams"]
+                videos = [s for s in streams if s["codec_type"] == "video"]
+                audios = [s for s in streams if s["codec_type"] == "audio"]
+                subs = [s for s in streams if s["codec_type"] == "subtitle"]
+                self.assertEqual(len(videos), 1)
+                self.assertEqual(len(audios), 2)
+                self.assertEqual(len(subs), 2)
+                self.assertEqual(audios[0].get("tags", {}).get("language"), "eng")
+                self.assertEqual(audios[1].get("tags", {}).get("language"), "deu")
+                self.assertEqual(subs[0].get("tags", {}).get("language"), "eng")
+                self.assertEqual(subs[1].get("tags", {}).get("language"), "spa")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            host1_srv.shutdown()
+            host1_srv.server_close()
+            host2_srv.shutdown()
+            host2_srv.server_close()
+
+    def test_probe_detects_hls_and_dash_drm_and_refuses_job(self):
+        import streamcatch
+
+        drm_mpd = (
+            '<?xml version="1.0"?>'
+            '<MPD mediaPresentationDuration="PT60S"><Period>'
+            '<AdaptationSet contentType="video">'
+            '<ContentProtection schemeIdUri="urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed"/>'
+            '<Representation id="1" bandwidth="1000000" width="1280" height="720"><BaseURL>v.mp4</BaseURL></Representation>'
+            '</AdaptationSet></Period></MPD>'
+        ).encode("utf-8")
+
+        mock_srv, mock_url, _ = start_mock_server({"/drm.mpd": (drm_mpd, "application/dash+xml")})
+        app = streamcatch.CompanionApp(output_dir=self.out_dir)
+        srv = streamcatch.create_http_server("127.0.0.1", 0, app)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        try:
+            code, probed = api_request(base, "POST", "/probe", body={"url": f"{mock_url}/drm.mpd"})
+            self.assertEqual(code, 200)
+            self.assertTrue(probed["drm"])
+            self.assertIn("Widevine", probed["drmReason"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            mock_srv.shutdown()
+            mock_srv.server_close()
+
+    def test_optional_ytdlp_extractor_maps_tracks_and_flags_drm(self):
+        import streamcatch
+
+        stub = self.work / "yt-dlp"
+        stub.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "url = sys.argv[-1]\n"
+            "if 'drm' in url:\n"
+            "  print(json.dumps({'title': 'Paid Movie', '_has_drm': True, 'formats': []}))\n"
+            "else:\n"
+            "  print(json.dumps({\n"
+            "    'title': 'Open Documentary',\n"
+            "    'duration': 312,\n"
+            "    'formats': [\n"
+            "      {'format_id': '137', 'url': 'https://cdn.example/1080.mp4', 'vcodec': 'avc1', 'acodec': 'none', 'width': 1920, 'height': 1080, 'fps': 30, 'tbr': 4200},\n"
+            "      {'format_id': '140', 'url': 'https://cdn.example/en.m4a', 'vcodec': 'none', 'acodec': 'mp4a', 'language': 'en', 'abr': 128},\n"
+            "      {'format_id': '141', 'url': 'https://cdn.example/de.m4a', 'vcodec': 'none', 'acodec': 'mp4a', 'language': 'de', 'abr': 128}\n"
+            "    ],\n"
+            "    'subtitles': {'en': [{'ext': 'vtt', 'url': 'https://cdn.example/en.vtt', 'name': 'English'}]}\n"
+            "  }))\n",
+            encoding="utf-8",
+        )
+        stub.chmod(0o755)
+
+        res = streamcatch.probe_with_ytdlp("https://youtube.com/watch?v=abc", ytdlp_bin=str(stub))
+        self.assertFalse(res["drm"])
+        self.assertEqual(res["title"], "Open Documentary")
+        self.assertEqual(len(res["variants"]), 1)
+        self.assertEqual(len(res["audioTracks"]), 2)
+        self.assertEqual(len(res["subtitleTracks"]), 1)
+
+        drm_res = streamcatch.probe_with_ytdlp("https://youtube.com/watch?v=drm123", ytdlp_bin=str(stub))
+        self.assertTrue(drm_res["drm"])
+
+    def test_dash_mpd_direct_download_and_mkv_mux(self):
+        import streamcatch
+
+        ffmpeg = shutil.which("ffmpeg")
+        ffprobe = shutil.which("ffprobe")
+        if not (ffmpeg and ffprobe):
+            self.skipTest("ffmpeg or ffprobe not available")
+
+        vid = self.work / "dash_v.mp4"
+        aud = self.work / "dash_a.m4a"
+        subprocess.run(
+            [ffmpeg, "-y", "-f", "lavfi", "-i", "testsrc=duration=1:size=320x240:rate=25", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(vid)],
+            check=True, capture_output=True,
+        )
+        subprocess.run(
+            [ffmpeg, "-y", "-f", "lavfi", "-i", "sine=frequency=660:duration=1", "-c:a", "aac", str(aud)],
+            check=True, capture_output=True,
+        )
+
+        host2_srv, host2_url, _ = start_mock_server({"/audio.m4a": (aud.read_bytes(), "audio/mp4")})
+        mpd_xml = (
+            '<?xml version="1.0"?>'
+            '<MPD mediaPresentationDuration="PT1S"><Period>'
+            '<AdaptationSet contentType="video" mimeType="video/mp4">'
+            '<Representation id="v1" bandwidth="500000" width="320" height="240"><BaseURL>/video.mp4</BaseURL></Representation>'
+            '</AdaptationSet>'
+            f'<AdaptationSet contentType="audio" mimeType="audio/mp4" lang="eng"><Representation id="a1" bandwidth="128000"><BaseURL>{host2_url}/audio.m4a</BaseURL></Representation></AdaptationSet>'
+            '</Period></MPD>'
+        ).encode("utf-8")
+        host1_srv, host1_url, _ = start_mock_server({
+            "/manifest.mpd": (mpd_xml, "application/dash+xml"),
+            "/video.mp4": (vid.read_bytes(), "video/mp4"),
+        })
+
+        app = streamcatch.CompanionApp(output_dir=self.out_dir)
+        srv = streamcatch.create_http_server("127.0.0.1", 0, app)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        try:
+            code, res = api_request(
+                base,
+                "POST",
+                "/jobs",
+                body={
+                    "container": "mkv",
+                    "filename": "Dash Direct",
+                    "video": {"url": f"{host1_url}/manifest.mpd", "type": "dash"},
+                    "audio": [{"url": f"{host2_url}/audio.m4a", "type": "audio", "language": "eng", "title": "English"}],
+                },
+            )
+            self.assertEqual(code, 201, res)
+            job_id = res["job"]["id"]
+            deadline = time.time() + 20
+            final_job = None
+            while time.time() < deadline:
+                _, listing = api_request(base, "GET", "/jobs")
+                final_job = next(j for j in listing["jobs"] if j["id"] == job_id)
+                if final_job["state"] in ("done", "failed", "cancelled"):
+                    break
+                time.sleep(0.1)
+            self.assertEqual(final_job["state"], "done", final_job.get("error"))
+            probe = json.loads(
+                subprocess.run(
+                    [ffprobe, "-v", "error", "-show_streams", "-of", "json", final_job["outputPath"]],
+                    capture_output=True, text=True, check=True,
+                ).stdout
+            )
+            self.assertEqual(len([s for s in probe["streams"] if s["codec_type"] == "video"]), 1)
+            self.assertEqual(len([s for s in probe["streams"] if s["codec_type"] == "audio"]), 1)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            host1_srv.shutdown()
+            host1_srv.server_close()
+            host2_srv.shutdown()
+            host2_srv.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()

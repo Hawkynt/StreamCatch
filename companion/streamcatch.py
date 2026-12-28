@@ -1,0 +1,1470 @@
+#!/usr/bin/env python3
+"""StreamCatch local companion — cross-platform multi-segment/multi-host downloader & FFmpeg muxer.
+
+Python 3.9+ standard library only. Runs on Linux, Windows and macOS.
+See docs/SPEC.md (§6, §7, §8) for the authoritative protocol and behaviour.
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import http.server
+import json
+import os
+import platform
+import re
+import shutil
+import socketserver
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+VERSION = "0.1.0"
+DEFAULT_PORT = 8770
+COMPANION_HEADER = "X-StreamCatch"
+CONTAINERS = ("mkv", "mp4")
+
+DRM_SYSTEM_IDS = {
+    "edef8ba9-79d6-4ace-a3c8-27dcd51d21ed": "Widevine",
+    "9a04f079-9840-4286-ab92-e65be0885f95": "PlayReady",
+    "94ce86fb-07ff-4f43-adb8-93d2fa968ca2": "FairPlay",
+    "5e629af5-38da-4063-8977-97ffbd9902d4": "Marlin",
+    "f239e769-efa3-4850-9c16-a903c6932efb": "Adobe Primetime",
+}
+
+# ---------------------------------------------------------------------------
+# NIST FIPS 197 AES-128-CBC (for standard RFC 8216 HLS METHOD=AES-128 segments)
+# ---------------------------------------------------------------------------
+
+_SBOX = (
+    0x63, 0x7C, 0x77, 0x7B, 0xF2, 0x6B, 0x6F, 0xC5, 0x30, 0x01, 0x67, 0x2B, 0xFE, 0xD7, 0xAB, 0x76,
+    0xCA, 0x82, 0xC9, 0x7D, 0xFA, 0x59, 0x47, 0xF0, 0xAD, 0xD4, 0xA2, 0xAF, 0x9C, 0xA4, 0x72, 0xC0,
+    0xB7, 0xFD, 0x93, 0x26, 0x36, 0x3F, 0xF7, 0xCC, 0x34, 0xA5, 0xE5, 0xF1, 0x71, 0xD8, 0x31, 0x15,
+    0x04, 0xC7, 0x23, 0xC3, 0x18, 0x96, 0x05, 0x9A, 0x07, 0x12, 0x80, 0xE2, 0xEB, 0x27, 0xB2, 0x75,
+    0x09, 0x83, 0x2C, 0x1A, 0x1B, 0x6E, 0x5A, 0xA0, 0x52, 0x3B, 0xD6, 0xB3, 0x29, 0xE3, 0x2F, 0x84,
+    0x53, 0xD1, 0x00, 0xED, 0x20, 0xFC, 0xB1, 0x5B, 0x6A, 0xCB, 0xBE, 0x39, 0x4A, 0x4C, 0x58, 0xCF,
+    0xD0, 0xEF, 0xAA, 0xFB, 0x43, 0x4D, 0x33, 0x85, 0x45, 0xF9, 0x02, 0x7F, 0x50, 0x3C, 0x9F, 0xA8,
+    0x51, 0xA3, 0x40, 0x8F, 0x92, 0x9D, 0x38, 0xF5, 0xBC, 0xB6, 0xDA, 0x21, 0x10, 0xFF, 0xF3, 0xD2,
+    0xCD, 0x0C, 0x13, 0xEC, 0x5F, 0x97, 0x44, 0x17, 0xC4, 0xA7, 0x7E, 0x3D, 0x64, 0x5D, 0x19, 0x73,
+    0x60, 0x81, 0x4F, 0xDC, 0x22, 0x2A, 0x90, 0x88, 0x46, 0xEE, 0xB8, 0x14, 0xDE, 0x5E, 0x0B, 0xDB,
+    0xE0, 0x32, 0x3A, 0x0A, 0x49, 0x06, 0x24, 0x5C, 0xC2, 0xD3, 0xAC, 0x62, 0x91, 0x95, 0xE4, 0x79,
+    0xE7, 0xC8, 0x37, 0x6D, 0x8D, 0xD5, 0x4E, 0xA9, 0x6C, 0x56, 0xF4, 0xEA, 0x65, 0x7A, 0xAE, 0x08,
+    0xBA, 0x78, 0x25, 0x2E, 0x1C, 0xA6, 0xB4, 0xC6, 0xE8, 0xDD, 0x74, 0x1F, 0x4B, 0xBD, 0x8B, 0x8A,
+    0x70, 0x3E, 0xB5, 0x66, 0x48, 0x03, 0xF6, 0x0E, 0x61, 0x35, 0x57, 0xB9, 0x86, 0xC1, 0x1D, 0x9E,
+    0xE1, 0xF8, 0x98, 0x11, 0x69, 0xD9, 0x8E, 0x94, 0x9B, 0x1E, 0x87, 0xE9, 0xCE, 0x55, 0x28, 0xDF,
+    0x8C, 0xA1, 0x89, 0x0D, 0xBF, 0xE6, 0x42, 0x68, 0x41, 0x99, 0x2D, 0x0F, 0xB0, 0x54, 0xBB, 0x16,
+)
+
+_INV_SBOX = [0] * 256
+for _i, _v in enumerate(_SBOX):
+    _INV_SBOX[_v] = _i
+_INV_SBOX = tuple(_INV_SBOX)
+
+_RCON = (0x00, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1B, 0x36)
+
+
+def _gmul(a: int, b: int) -> int:
+    p = 0
+    for _ in range(8):
+        if b & 1:
+            p ^= a
+        hi = a & 0x80
+        a = (a << 1) & 0xFF
+        if hi:
+            a ^= 0x1B
+        b >>= 1
+    return p
+
+
+_MUL9 = tuple(_gmul(i, 9) for i in range(256))
+_MUL11 = tuple(_gmul(i, 11) for i in range(256))
+_MUL13 = tuple(_gmul(i, 13) for i in range(256))
+_MUL14 = tuple(_gmul(i, 14) for i in range(256))
+
+
+def _expand_key_128(key: bytes) -> List[Tuple[int, ...]]:
+    if len(key) != 16:
+        raise ValueError(f"AES-128 key must be 16 bytes, got {len(key)}")
+    w = list(key)
+    for r in range(1, 11):
+        t0, t1, t2, t3 = w[-4], w[-3], w[-2], w[-1]
+        t0, t1, t2, t3 = _SBOX[t1] ^ _RCON[r], _SBOX[t2], _SBOX[t3], _SBOX[t0]
+        for j in range(4):
+            w.append(w[-16] ^ (t0, t1, t2, t3)[j])
+        for _ in range(3):
+            for _ in range(4):
+                w.append(w[-16] ^ w[-4])
+    return [tuple(w[i : i + 16]) for i in range(0, 176, 16)]
+
+
+def _decrypt_block_128(block: bytes, round_keys: List[Tuple[int, ...]]) -> bytes:
+    rk = round_keys[10]
+    s = [block[i] ^ rk[i] for i in range(16)]
+    for rnd in range(9, 0, -1):
+        # InvShiftRows + InvSubBytes
+        s = [
+            _INV_SBOX[s[0]], _INV_SBOX[s[13]], _INV_SBOX[s[10]], _INV_SBOX[s[7]],
+            _INV_SBOX[s[4]], _INV_SBOX[s[1]], _INV_SBOX[s[14]], _INV_SBOX[s[11]],
+            _INV_SBOX[s[8]], _INV_SBOX[s[5]], _INV_SBOX[s[2]], _INV_SBOX[s[15]],
+            _INV_SBOX[s[12]], _INV_SBOX[s[9]], _INV_SBOX[s[6]], _INV_SBOX[s[3]],
+        ]
+        rk = round_keys[rnd]
+        s = [s[i] ^ rk[i] for i in range(16)]
+        # InvMixColumns
+        out = [0] * 16
+        for c in range(0, 16, 4):
+            a0, a1, a2, a3 = s[c], s[c + 1], s[c + 2], s[c + 3]
+            out[c] = _MUL14[a0] ^ _MUL11[a1] ^ _MUL13[a2] ^ _MUL9[a3]
+            out[c + 1] = _MUL9[a0] ^ _MUL14[a1] ^ _MUL11[a2] ^ _MUL13[a3]
+            out[c + 2] = _MUL13[a0] ^ _MUL9[a1] ^ _MUL14[a2] ^ _MUL11[a3]
+            out[c + 3] = _MUL11[a0] ^ _MUL13[a1] ^ _MUL9[a2] ^ _MUL14[a3]
+        s = out
+    # Final round
+    rk = round_keys[0]
+    return bytes([
+        _INV_SBOX[s[0]] ^ rk[0], _INV_SBOX[s[13]] ^ rk[1], _INV_SBOX[s[10]] ^ rk[2], _INV_SBOX[s[7]] ^ rk[3],
+        _INV_SBOX[s[4]] ^ rk[4], _INV_SBOX[s[1]] ^ rk[5], _INV_SBOX[s[14]] ^ rk[6], _INV_SBOX[s[11]] ^ rk[7],
+        _INV_SBOX[s[8]] ^ rk[8], _INV_SBOX[s[5]] ^ rk[9], _INV_SBOX[s[2]] ^ rk[10], _INV_SBOX[s[15]] ^ rk[11],
+        _INV_SBOX[s[12]] ^ rk[12], _INV_SBOX[s[9]] ^ rk[13], _INV_SBOX[s[6]] ^ rk[14], _INV_SBOX[s[3]] ^ rk[15],
+    ])
+
+
+def hls_sequence_iv(sequence: int) -> bytes:
+    """RFC 8216 §5.2: 128-bit big-endian media sequence number as IV."""
+    return int(sequence).to_bytes(16, "big")
+
+
+def parse_hls_iv(iv_str: Optional[str], sequence: int) -> bytes:
+    if not iv_str:
+        return hls_sequence_iv(sequence)
+    raw = iv_str.strip()
+    if raw.lower().startswith("0x"):
+        raw = raw[2:]
+    raw = raw.zfill(32)[-32:]
+    return bytes.fromhex(raw)
+
+
+def aes128_cbc_decrypt(ciphertext: bytes, key: bytes, iv: bytes) -> bytes:
+    """Decrypt AES-128-CBC ciphertext and strip PKCS#7 padding."""
+    if len(iv) != 16:
+        raise ValueError(f"AES-128-CBC IV must be 16 bytes, got {len(iv)}")
+    if len(ciphertext) == 0 or len(ciphertext) % 16 != 0:
+        raise ValueError("AES-128-CBC ciphertext length must be a non-zero multiple of 16")
+    rks = _expand_key_128(key)
+    prev = iv
+    out = bytearray(len(ciphertext))
+    for off in range(0, len(ciphertext), 16):
+        blk = ciphertext[off : off + 16]
+        dec = _decrypt_block_128(blk, rks)
+        for i in range(16):
+            out[off + i] = dec[i] ^ prev[i]
+        prev = blk
+    pad = out[-1]
+    if 1 <= pad <= 16 and all(b == pad for b in out[-pad:]):
+        return bytes(out[:-pad])
+    return bytes(out)
+
+
+# ---------------------------------------------------------------------------
+# Manifest parsing (HLS RFC 8216 & MPEG-DASH ISO/IEC 23009-1) + DRM detection
+# ---------------------------------------------------------------------------
+
+_ATTR_RE = re.compile(r'([A-Z0-9-]+)=("([^"]*)"|[^,]*)')
+
+
+def _parse_attr_list(raw: str) -> Dict[str, str]:
+    attrs: Dict[str, str] = {}
+    for m in _ATTR_RE.finditer(raw):
+        attrs[m.group(1)] = m.group(3) if m.group(3) is not None else m.group(2).strip()
+    return attrs
+
+
+def _detect_hls_drm(attrs: Dict[str, str]) -> Optional[str]:
+    method = attrs.get("METHOD", "NONE").upper()
+    kf = attrs.get("KEYFORMAT", "").lower()
+    if "com.apple.streamingkeydelivery" in kf or "fairplay" in kf:
+        return "FairPlay DRM (SAMPLE-AES)"
+    if "com.microsoft.playready" in kf or "9a04f079-9840-4286-ab92-e65be0885f95" in kf:
+        return "PlayReady DRM"
+    if "edef8ba9-79d6-4ace-a3c8-27dcd51d21ed" in kf or "widevine" in kf:
+        return "Widevine DRM"
+    if method in ("SAMPLE-AES", "SAMPLE-AES-CTR", "SAMPLE-AES-CENC"):
+        return f"DRM-protected HLS ({method})"
+    if kf and kf != "identity":
+        return f"DRM-protected HLS ({attrs.get('KEYFORMAT')})"
+    return None
+
+
+def parse_hls_manifest(text: str, base_url: str) -> Dict[str, Any]:
+    lines = [l.strip() for l in text.replace("\r\n", "\n").replace("\r", "\n").split("\n") if l.strip()]
+    variants: List[Dict[str, Any]] = []
+    audio_tracks: List[Dict[str, Any]] = []
+    subtitle_tracks: List[Dict[str, Any]] = []
+    segments: List[Dict[str, Any]] = []
+    kind = "media"
+    media_seq = 0
+    seq_idx = 0
+    init_url: Optional[str] = None
+    current_key: Optional[Dict[str, Any]] = None
+    pending_inf: Optional[Dict[str, str]] = None
+    pending_extinf: Optional[float] = None
+    pending_byterange: Optional[str] = None
+    duration = 0.0
+    encrypted = "none"
+    drm = False
+    drm_reason: Optional[str] = None
+
+    for line in lines:
+        if line.startswith("#EXT-X-STREAM-INF:"):
+            kind = "master"
+            pending_inf = _parse_attr_list(line[len("#EXT-X-STREAM-INF:"):])
+            continue
+        if line.startswith("#EXT-X-MEDIA:"):
+            kind = "master"
+            a = _parse_attr_list(line[len("#EXT-X-MEDIA:"):])
+            mtype = a.get("TYPE", "").upper()
+            item = {
+                "groupId": a.get("GROUP-ID", ""),
+                "name": a.get("NAME") or a.get("LANGUAGE") or "Track",
+                "language": a.get("LANGUAGE", ""),
+                "default": a.get("DEFAULT") == "YES",
+                "autoselect": a.get("AUTOSELECT") == "YES",
+                "channels": a.get("CHANNELS", ""),
+                "url": urllib.parse.urljoin(base_url, a["URI"]) if a.get("URI") else "",
+                "type": "hls",
+            }
+            if mtype == "AUDIO":
+                audio_tracks.append(item)
+            elif mtype in ("SUBTITLES", "CLOSED-CAPTIONS"):
+                subtitle_tracks.append(item)
+            continue
+        if line.startswith("#EXT-X-KEY:") or line.startswith("#EXT-X-SESSION-KEY:"):
+            prefix = "#EXT-X-SESSION-KEY:" if line.startswith("#EXT-X-SESSION-KEY:") else "#EXT-X-KEY:"
+            a = _parse_attr_list(line[len(prefix):])
+            reason = _detect_hls_drm(a)
+            if reason:
+                drm = True
+                drm_reason = drm_reason or reason
+            else:
+                method = a.get("METHOD", "NONE").upper()
+                if method == "NONE":
+                    current_key = None
+                elif method == "AES-128":
+                    encrypted = "aes-128"
+                    current_key = {
+                        "method": "AES-128",
+                        "uri": urllib.parse.urljoin(base_url, a["URI"]) if a.get("URI") else "",
+                        "iv": a.get("IV"),
+                    }
+            continue
+        if line.startswith("#EXT-X-MEDIA-SEQUENCE:"):
+            try:
+                media_seq = int(line.split(":", 1)[1].strip())
+            except ValueError:
+                pass
+            continue
+        if line.startswith("#EXT-X-MAP:"):
+            a = _parse_attr_list(line[len("#EXT-X-MAP:"):])
+            if a.get("URI"):
+                init_url = urllib.parse.urljoin(base_url, a["URI"])
+            continue
+        if line.startswith("#EXTINF:"):
+            raw_d = line[len("#EXTINF:"):].split(",", 1)[0].strip()
+            try:
+                pending_extinf = float(raw_d)
+            except ValueError:
+                pending_extinf = 0.0
+            continue
+        if line.startswith("#EXT-X-BYTERANGE:"):
+            pending_byterange = line.split(":", 1)[1].strip()
+            continue
+        if line.startswith("#"):
+            continue
+
+        resolved = urllib.parse.urljoin(base_url, line)
+        if pending_inf is not None:
+            res_parts = pending_inf.get("RESOLUTION", "").split("x")
+            w = int(res_parts[0]) if len(res_parts) == 2 and res_parts[0].isdigit() else 0
+            h = int(res_parts[1]) if len(res_parts) == 2 and res_parts[1].isdigit() else 0
+            variants.append({
+                "id": f"hls_{len(variants)}",
+                "type": "hls",
+                "bandwidth": int(pending_inf.get("BANDWIDTH", "0") or 0),
+                "width": w,
+                "height": h,
+                "frameRate": float(pending_inf["FRAME-RATE"]) if pending_inf.get("FRAME-RATE") else 0.0,
+                "codecs": pending_inf.get("CODECS", ""),
+                "audioGroup": pending_inf.get("AUDIO", ""),
+                "subtitlesGroup": pending_inf.get("SUBTITLES", ""),
+                "url": resolved,
+            })
+            pending_inf = None
+            continue
+        if pending_extinf is not None:
+            duration += pending_extinf
+            segments.append({
+                "sequence": media_seq + seq_idx,
+                "duration": pending_extinf,
+                "url": resolved,
+                "byteRange": pending_byterange,
+                "key": dict(current_key) if current_key else None,
+            })
+            seq_idx += 1
+            pending_extinf = None
+            pending_byterange = None
+
+    variants.sort(key=lambda v: (v["height"], v["bandwidth"]), reverse=True)
+    return {
+        "streamType": "hls",
+        "kind": kind,
+        "drm": drm,
+        "drmReason": drm_reason,
+        "encrypted": encrypted,
+        "durationSeconds": round(duration, 3),
+        "mediaSequence": media_seq,
+        "initUrl": init_url,
+        "variants": variants,
+        "audioTracks": audio_tracks,
+        "subtitleTracks": subtitle_tracks,
+        "segments": segments,
+    }
+
+
+def _parse_iso8601_duration(val: str) -> float:
+    m = re.match(r"^P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?)?$", (val or "").strip(), re.I)
+    if not m:
+        return 0.0
+    days = float(m.group(1) or 0)
+    hours = float(m.group(2) or 0)
+    mins = float(m.group(3) or 0)
+    secs = float(m.group(4) or 0)
+    return round(days * 86400 + hours * 3600 + mins * 60 + secs, 3)
+
+
+def _local_tag(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1] if "}" in tag else tag
+
+
+def _direct_child(el: ET.Element, name: str) -> Optional[ET.Element]:
+    for c in el:
+        if _local_tag(c.tag) == name:
+            return c
+    return None
+
+
+def _direct_children(el: ET.Element, name: str) -> List[ET.Element]:
+    return [c for c in el if _local_tag(c.tag) == name]
+
+
+def _expand_dash_template(tmpl: str, vars_map: Dict[str, Any]) -> str:
+    def repl(m: re.Match) -> str:
+        tok = m.group(1)
+        if tok == "":
+            return "$"
+        if "%" in tok:
+            name, fmt = tok.split("%", 1)
+        else:
+            name, fmt = tok, ""
+        if name not in vars_map:
+            return m.group(0)
+        val = vars_map[name]
+        wm = re.match(r"^0?(\d+)d$", fmt)
+        if wm:
+            return str(val).zfill(int(wm.group(1)))
+        return str(val)
+    return re.sub(r"\$([^$]*)\$", repl, tmpl)
+
+
+def parse_dash_manifest(xml_text: str, base_url: str) -> Dict[str, Any]:
+    root = ET.fromstring(xml_text)
+    duration = _parse_iso8601_duration(root.attrib.get("mediaPresentationDuration", ""))
+    drm_reason: Optional[str] = None
+    for el in root.iter():
+        if _local_tag(el.tag) == "ContentProtection":
+            scheme = el.attrib.get("schemeIdUri", "").lower()
+            for uid, name in DRM_SYSTEM_IDS.items():
+                if uid in scheme:
+                    drm_reason = drm_reason or f"{name} DRM"
+            if scheme == "urn:mpeg:dash:mp4protection:2011":
+                val = el.attrib.get("value", "").lower()
+                if val in ("cenc", "cbcs", "cens", "cbc1"):
+                    drm_reason = drm_reason or f"MPEG-DASH CENC DRM ({val})"
+
+    mpd_base_el = _direct_child(root, "BaseURL")
+    root_base = urllib.parse.urljoin(base_url, mpd_base_el.text.strip()) if mpd_base_el is not None and mpd_base_el.text else base_url
+
+    variants: List[Dict[str, Any]] = []
+    audio_tracks: List[Dict[str, Any]] = []
+    subtitle_tracks: List[Dict[str, Any]] = []
+
+    for period in _direct_children(root, "Period"):
+        p_base_el = _direct_child(period, "BaseURL")
+        p_base = urllib.parse.urljoin(root_base, p_base_el.text.strip()) if p_base_el is not None and p_base_el.text else root_base
+        for aset in _direct_children(period, "AdaptationSet"):
+            as_base_el = _direct_child(aset, "BaseURL")
+            as_base = urllib.parse.urljoin(p_base, as_base_el.text.strip()) if as_base_el is not None and as_base_el.text else p_base
+            as_mime = aset.attrib.get("mimeType", "").lower()
+            as_ctype = aset.attrib.get("contentType", "").lower()
+            as_lang = aset.attrib.get("lang", "")
+            as_label = aset.attrib.get("label", "") or as_lang
+            as_tmpl = _direct_child(aset, "SegmentTemplate")
+
+            for rep in _direct_children(aset, "Representation"):
+                r_base_el = _direct_child(rep, "BaseURL")
+                r_base = urllib.parse.urljoin(as_base, r_base_el.text.strip()) if r_base_el is not None and r_base_el.text else as_base
+                mime = (rep.attrib.get("mimeType") or as_mime).lower()
+                ctype = as_ctype or ("video" if mime.startswith("video/") else "audio" if mime.startswith("audio/") else "text" if (mime.startswith("text/") or "vtt" in mime or "ttml" in mime) else "")
+                tmpl = _direct_child(rep, "SegmentTemplate") or as_tmpl
+                seg_list = _direct_child(rep, "SegmentList")
+
+                init_url: Optional[str] = None
+                segments: List[Dict[str, Any]] = []
+                direct_url = r_base if r_base_el is not None and r_base_el.text else ""
+
+                if tmpl is not None:
+                    vmap = {"RepresentationID": rep.attrib.get("id", ""), "Bandwidth": rep.attrib.get("bandwidth", "0")}
+                    if tmpl.attrib.get("initialization"):
+                        init_url = urllib.parse.urljoin(r_base, _expand_dash_template(tmpl.attrib["initialization"], vmap))
+                    timescale = int(tmpl.attrib.get("timescale", "1") or 1)
+                    start_num = int(tmpl.attrib.get("startNumber", "1") or 1)
+                    media_tmpl = tmpl.attrib.get("media", "")
+                    timeline = _direct_child(tmpl, "SegmentTimeline")
+                    if timeline is not None and media_tmpl:
+                        t_cur = 0
+                        num = start_num
+                        for s_el in _direct_children(timeline, "S"):
+                            if "t" in s_el.attrib:
+                                t_cur = int(s_el.attrib["t"])
+                            d_val = int(s_el.attrib.get("d", "0") or 0)
+                            r_val = int(s_el.attrib.get("r", "0") or 0)
+                            for _ in range(max(1, r_val + 1)):
+                                url = urllib.parse.urljoin(r_base, _expand_dash_template(media_tmpl, {**vmap, "Number": num, "Time": t_cur}))
+                                segments.append({"sequence": num, "duration": d_val / timescale, "url": url})
+                                t_cur += d_val
+                                num += 1
+                    elif media_tmpl and tmpl.attrib.get("duration") and duration > 0:
+                        seg_d = int(tmpl.attrib["duration"]) / timescale
+                        if seg_d > 0:
+                            import math
+                            count = math.ceil(duration / seg_d)
+                            for i in range(count):
+                                num = start_num + i
+                                url = urllib.parse.urljoin(r_base, _expand_dash_template(media_tmpl, {**vmap, "Number": num, "Time": i * int(tmpl.attrib["duration"])}))
+                                segments.append({"sequence": num, "duration": seg_d, "url": url})
+                elif seg_list is not None:
+                    init_el = _direct_child(seg_list, "Initialization")
+                    if init_el is not None and init_el.attrib.get("sourceURL"):
+                        init_url = urllib.parse.urljoin(r_base, init_el.attrib["sourceURL"])
+                    for idx, u_el in enumerate(_direct_children(seg_list, "SegmentURL"), 1):
+                        if u_el.attrib.get("media"):
+                            segments.append({"sequence": idx, "url": urllib.parse.urljoin(r_base, u_el.attrib["media"])})
+
+                common = {
+                    "id": rep.attrib.get("id") or f"{ctype}_{len(variants) + len(audio_tracks) + len(subtitle_tracks)}",
+                    "type": "dash" if segments else ("progressive" if ctype == "video" else ctype),
+                    "bandwidth": int(rep.attrib.get("bandwidth", "0") or 0),
+                    "codecs": rep.attrib.get("codecs") or aset.attrib.get("codecs", ""),
+                    "mimeType": mime,
+                    "url": direct_url or (segments[0]["url"] if segments else init_url or ""),
+                    "initUrl": init_url,
+                    "segments": segments,
+                }
+                if ctype == "video":
+                    variants.append({
+                        **common,
+                        "width": int(rep.attrib.get("width") or aset.attrib.get("width") or 0),
+                        "height": int(rep.attrib.get("height") or aset.attrib.get("height") or 0),
+                        "frameRate": float(rep.attrib["frameRate"]) if rep.attrib.get("frameRate", "").replace(".", "", 1).isdigit() else 0.0,
+                    })
+                elif ctype == "audio":
+                    audio_tracks.append({**common, "language": as_lang, "name": as_label or common["id"]})
+                elif ctype == "text":
+                    subtitle_tracks.append({
+                        **common,
+                        "language": as_lang,
+                        "name": as_label or common["id"],
+                        "format": "ttml" if "ttml" in mime else "vtt",
+                    })
+
+    variants.sort(key=lambda v: (v["height"], v["bandwidth"]), reverse=True)
+    return {
+        "streamType": "dash",
+        "drm": bool(drm_reason),
+        "drmReason": drm_reason,
+        "durationSeconds": duration,
+        "variants": variants,
+        "audioTracks": audio_tracks,
+        "subtitleTracks": subtitle_tracks,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Optional yt-dlp non-DRM site extractor (spec §3.4)
+# ---------------------------------------------------------------------------
+
+def probe_with_ytdlp(url: str, ytdlp_bin: Optional[str] = None) -> Dict[str, Any]:
+    exe = ytdlp_bin or shutil.which("yt-dlp")
+    if not exe:
+        return {"ok": False, "available": False, "reason": "yt-dlp not found"}
+    proc = subprocess.run(
+        [exe, "--dump-single-json", "--no-playlist", "--no-warnings", url],
+        capture_output=True,
+        text=True,
+        timeout=45,
+    )
+    if proc.returncode != 0:
+        return {"ok": False, "available": True, "error": (proc.stderr or proc.stdout).strip() or f"yt-dlp exited {proc.returncode}"}
+
+    info = json.loads(proc.stdout)
+    has_drm = bool(info.get("_has_drm") or info.get("has_drm"))
+    variants: List[Dict[str, Any]] = []
+    audio_tracks: List[Dict[str, Any]] = []
+    subtitle_tracks: List[Dict[str, Any]] = []
+
+    for fmt in info.get("formats") or []:
+        if fmt.get("has_drm"):
+            has_drm = True
+            continue
+        f_url = fmt.get("url")
+        if not f_url:
+            continue
+        vcodec = fmt.get("vcodec") or "none"
+        acodec = fmt.get("acodec") or "none"
+        proto = fmt.get("protocol") or ""
+        t_type = "hls" if "m3u8" in proto else ("dash" if "dash" in proto else "progressive")
+        if vcodec != "none":
+            variants.append({
+                "id": str(fmt.get("format_id", len(variants))),
+                "type": t_type,
+                "url": f_url,
+                "width": int(fmt.get("width") or 0),
+                "height": int(fmt.get("height") or 0),
+                "frameRate": float(fmt.get("fps") or 0),
+                "bandwidth": int((fmt.get("tbr") or 0) * 1000),
+                "codecs": vcodec if acodec == "none" else f"{vcodec},{acodec}",
+                "hasAudio": acodec != "none",
+                "headers": fmt.get("http_headers") or {},
+            })
+        elif acodec != "none":
+            audio_tracks.append({
+                "id": str(fmt.get("format_id", len(audio_tracks))),
+                "type": "audio" if t_type == "progressive" else t_type,
+                "url": f_url,
+                "language": fmt.get("language") or "",
+                "name": fmt.get("format_note") or fmt.get("language") or acodec,
+                "codec": acodec,
+                "bandwidth": int((fmt.get("abr") or fmt.get("tbr") or 0) * 1000),
+                "headers": fmt.get("http_headers") or {},
+            })
+
+    for lang, items in (info.get("subtitles") or {}).items():
+        preferred = next((s for s in items if s.get("ext") in ("vtt", "srt")), items[0] if items else None)
+        if preferred and preferred.get("url"):
+            subtitle_tracks.append({
+                "id": f"sub_{lang}",
+                "language": lang,
+                "name": preferred.get("name") or lang,
+                "format": preferred.get("ext") or "vtt",
+                "url": preferred["url"],
+            })
+
+    variants.sort(key=lambda v: (v["height"], v["bandwidth"]), reverse=True)
+    return {
+        "ok": True,
+        "available": True,
+        "streamType": "extractor",
+        "title": info.get("title") or "",
+        "durationSeconds": float(info.get("duration") or 0),
+        "drm": has_drm and len(variants) == 0 and len(audio_tracks) == 0,
+        "drmReason": "DRM-protected stream reported by extractor" if has_drm else None,
+        "variants": variants,
+        "audioTracks": audio_tracks,
+        "subtitleTracks": subtitle_tracks,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Multi-segment / multi-host concurrent download engine (spec §7)
+# ---------------------------------------------------------------------------
+
+class CancelledError(Exception):
+    pass
+
+
+class MultiHostDownloader:
+    def __init__(
+        self,
+        max_connections_per_job: int = 8,
+        max_connections_per_host: int = 6,
+        min_split_bytes: int = 1048576,
+        max_retries: int = 3,
+        timeout: float = 30.0,
+    ):
+        self.max_connections_per_job = max(1, min(32, int(max_connections_per_job)))
+        self.max_connections_per_host = max(1, min(16, int(max_connections_per_host)))
+        self.min_split_bytes = int(min_split_bytes)
+        self.max_retries = max(1, int(max_retries))
+        self.timeout = float(timeout)
+        self._lock = threading.Lock()
+        self._host_sems: Dict[str, threading.Semaphore] = {}
+
+    def _host_key(self, url: str) -> str:
+        p = urllib.parse.urlsplit(url)
+        return f"{p.scheme}://{p.netloc}".lower()
+
+    def _host_semaphore(self, url: str) -> threading.Semaphore:
+        key = self._host_key(url)
+        with self._lock:
+            sem = self._host_sems.get(key)
+            if sem is None:
+                sem = threading.Semaphore(self.max_connections_per_host)
+                self._host_sems[key] = sem
+            return sem
+
+    def fetch_bytes(
+        self,
+        url: str,
+        headers: Optional[Dict[str, str]] = None,
+        byte_range: Optional[Tuple[int, int]] = None,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> Tuple[bytes, Dict[str, str]]:
+        hdrs = {"User-Agent": "Mozilla/5.0 (StreamCatch Companion)"}
+        if headers:
+            hdrs.update(headers)
+        if byte_range is not None:
+            hdrs["Range"] = f"bytes={byte_range[0]}-{byte_range[1]}"
+
+        sem = self._host_semaphore(url)
+        last_err: Optional[Exception] = None
+        for attempt in range(self.max_retries):
+            if cancel_event and cancel_event.is_set():
+                raise CancelledError("download cancelled")
+            with sem:
+                if cancel_event and cancel_event.is_set():
+                    raise CancelledError("download cancelled")
+                req = urllib.request.Request(url, headers=hdrs, method="GET")
+                try:
+                    with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                        data = resp.read()
+                        resp_hdrs = {k.lower(): v for k, v in resp.headers.items()}
+                        return data, resp_hdrs
+                except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError) as exc:
+                    if isinstance(exc, urllib.error.HTTPError) and 400 <= exc.code < 500 and exc.code != 429:
+                        raise
+                    last_err = exc
+            time.sleep(min(4.0, 0.3 * (2 ** attempt)))
+        raise RuntimeError(f"failed fetching {url}: {last_err}")
+
+    def _probe_head(self, url: str, headers: Optional[Dict[str, str]]) -> Tuple[int, bool]:
+        hdrs = {"User-Agent": "Mozilla/5.0 (StreamCatch Companion)"}
+        if headers:
+            hdrs.update(headers)
+        req = urllib.request.Request(url, headers=hdrs, method="HEAD")
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                length = int(resp.headers.get("Content-Length") or 0)
+                accept_ranges = "bytes" in (resp.headers.get("Accept-Ranges") or "").lower()
+                return length, accept_ranges
+        except Exception:
+            return 0, False
+
+    def download_progressive(
+        self,
+        url: str,
+        dest: Path,
+        headers: Optional[Dict[str, str]] = None,
+        connections: Optional[int] = None,
+        cancel_event: Optional[threading.Event] = None,
+        on_progress: Optional[Callable[[int, int, int, int], None]] = None,
+    ) -> Path:
+        conns = max(1, min(32, connections or self.max_connections_per_job))
+        total_bytes, accepts_ranges = self._probe_head(url, headers)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+
+        if not accepts_ranges or total_bytes < self.min_split_bytes or conns == 1:
+            data, _ = self.fetch_bytes(url, headers=headers, cancel_event=cancel_event)
+            dest.write_bytes(data)
+            if on_progress:
+                on_progress(len(data), max(total_bytes, len(data)), 1, 1)
+            return dest
+
+        chunk_size = (total_bytes + conns - 1) // conns
+        ranges: List[Tuple[int, int, int]] = []
+        for idx in range(conns):
+            start = idx * chunk_size
+            if start >= total_bytes:
+                break
+            end = min(total_bytes - 1, start + chunk_size - 1)
+            ranges.append((idx, start, end))
+
+        chunk_paths: Dict[int, Path] = {}
+        done_bytes = 0
+        done_chunks = 0
+        prog_lock = threading.Lock()
+
+        def worker(item: Tuple[int, int, int]) -> None:
+            nonlocal done_bytes, done_chunks
+            idx, start, end = item
+            data, _ = self.fetch_bytes(url, headers=headers, byte_range=(start, end), cancel_event=cancel_event)
+            part = dest.parent / f"{dest.name}.chunk_{idx:04d}.part"
+            part.write_bytes(data)
+            with prog_lock:
+                chunk_paths[idx] = part
+                done_bytes += len(data)
+                done_chunks += 1
+                if on_progress:
+                    on_progress(done_bytes, total_bytes, done_chunks, len(ranges))
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(ranges)) as pool:
+            futs = [pool.submit(worker, r) for r in ranges]
+            for f in concurrent.futures.as_completed(futs):
+                f.result()
+
+        with dest.open("wb") as out_f:
+            for idx in range(len(ranges)):
+                part = chunk_paths[idx]
+                out_f.write(part.read_bytes())
+                part.unlink(missing_ok=True)
+        return dest
+
+    def download_segments(
+        self,
+        segments: List[Dict[str, Any]],
+        dest: Path,
+        init_url: Optional[str] = None,
+        headers: Optional[Dict[str, str]] = None,
+        connections: Optional[int] = None,
+        cancel_event: Optional[threading.Event] = None,
+        on_progress: Optional[Callable[[int, int, int, int], None]] = None,
+    ) -> Path:
+        conns = max(1, min(32, connections or self.max_connections_per_job))
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        key_cache: Dict[str, bytes] = {}
+        key_lock = threading.Lock()
+
+        def get_key(uri: str) -> bytes:
+            with key_lock:
+                if uri in key_cache:
+                    return key_cache[uri]
+            raw, _ = self.fetch_bytes(uri, headers=headers, cancel_event=cancel_event)
+            if len(raw) != 16:
+                raise ValueError(f"HLS AES-128 key at {uri} is {len(raw)} bytes (expected 16)")
+            with key_lock:
+                key_cache[uri] = raw
+            return raw
+
+        init_bytes = b""
+        if init_url:
+            init_bytes, _ = self.fetch_bytes(init_url, headers=headers, cancel_event=cancel_event)
+
+        part_paths: Dict[int, Path] = {}
+        done_bytes = len(init_bytes)
+        done_segs = 0
+        total_segs = len(segments)
+        prog_lock = threading.Lock()
+
+        def fetch_one(idx: int, seg: Dict[str, Any]) -> None:
+            nonlocal done_bytes, done_segs
+            byte_range: Optional[Tuple[int, int]] = None
+            if seg.get("byteRange"):
+                br = seg["byteRange"]
+                if "@" in br:
+                    length_s, off_s = br.split("@", 1)
+                    off = int(off_s)
+                    byte_range = (off, off + int(length_s) - 1)
+            raw, _ = self.fetch_bytes(seg["url"], headers=headers, byte_range=byte_range, cancel_event=cancel_event)
+            key_info = seg.get("key")
+            if key_info and key_info.get("method") == "AES-128" and key_info.get("uri"):
+                key_bytes = get_key(key_info["uri"])
+                iv_bytes = parse_hls_iv(key_info.get("iv"), seg.get("sequence", idx))
+                raw = aes128_cbc_decrypt(raw, key_bytes, iv_bytes)
+            part = dest.parent / f"{dest.name}.seg_{idx:06d}.part"
+            part.write_bytes(raw)
+            with prog_lock:
+                part_paths[idx] = part
+                done_bytes += len(raw)
+                done_segs += 1
+                if on_progress:
+                    on_progress(done_bytes, 0, done_segs, total_segs)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(conns, max(1, total_segs))) as pool:
+            futs = [pool.submit(fetch_one, idx, seg) for idx, seg in enumerate(segments)]
+            for f in concurrent.futures.as_completed(futs):
+                f.result()
+
+        with dest.open("wb") as out_f:
+            if init_bytes:
+                out_f.write(init_bytes)
+            for idx in range(total_segs):
+                part = part_paths[idx]
+                out_f.write(part.read_bytes())
+                part.unlink(missing_ok=True)
+        return dest
+
+
+# ---------------------------------------------------------------------------
+# FFmpeg MKV / MP4 multi-track muxer (spec §6)
+# ---------------------------------------------------------------------------
+
+def unique_output_path(output_dir: Path, filename: str, container: str, overwrite: bool = False) -> Path:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    candidate = output_dir / f"{filename}.{container}"
+    if overwrite or not candidate.exists():
+        return candidate
+    n = 2
+    while True:
+        alt = output_dir / f"{filename} ({n}).{container}"
+        if not alt.exists():
+            return alt
+        n += 1
+
+
+def build_mux_command(
+    ffmpeg_bin: str,
+    container: str,
+    out_file: Path,
+    video_file: Optional[Path] = None,
+    audio_files: Optional[List[Tuple[Path, Dict[str, Any]]]] = None,
+    subtitle_files: Optional[List[Tuple[Path, Dict[str, Any]]]] = None,
+    keep_video_audio: bool = False,
+) -> List[str]:
+    audio_files = audio_files or []
+    subtitle_files = subtitle_files or []
+    cmd: List[str] = [ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error"]
+    maps: List[str] = []
+    meta: List[str] = []
+    idx = 0
+
+    if video_file is not None:
+        cmd.extend(["-i", str(video_file)])
+        maps.extend(["-map", f"{idx}:v:0?"])
+        if keep_video_audio or not audio_files:
+            maps.extend(["-map", f"{idx}:a?"])
+        idx += 1
+
+    audio_out_idx = 0
+    for af, info in audio_files:
+        cmd.extend(["-i", str(af)])
+        maps.extend(["-map", f"{idx}:a:0"])
+        if info.get("language"):
+            meta.extend([f"-metadata:s:a:{audio_out_idx}", f"language={info['language']}"])
+        if info.get("title") or info.get("name"):
+            meta.extend([f"-metadata:s:a:{audio_out_idx}", f"title={info.get('title') or info.get('name')}"])
+        audio_out_idx += 1
+        idx += 1
+
+    sub_out_idx = 0
+    for sf, info in subtitle_files:
+        cmd.extend(["-i", str(sf)])
+        maps.extend(["-map", f"{idx}:s:0"])
+        if info.get("language"):
+            meta.extend([f"-metadata:s:s:{sub_out_idx}", f"language={info['language']}"])
+        if info.get("title") or info.get("name"):
+            meta.extend([f"-metadata:s:s:{sub_out_idx}", f"title={info.get('title') or info.get('name')}"])
+        sub_out_idx += 1
+        idx += 1
+
+    cmd.extend(maps)
+    cmd.extend(["-c:v", "copy", "-c:a", "copy"])
+    if subtitle_files:
+        cmd.extend(["-c:s", "mov_text" if container == "mp4" else "srt"])
+    cmd.extend(meta)
+    if container == "mp4":
+        cmd.extend(["-movflags", "+faststart"])
+    cmd.append(str(out_file))
+    return cmd
+
+
+# ---------------------------------------------------------------------------
+# Companion application & loopback HTTP server (spec §8)
+# ---------------------------------------------------------------------------
+
+def default_output_dir() -> Path:
+    env = os.environ.get("STREAMCATCH_OUTPUT_DIR")
+    if env:
+        return Path(env).expanduser()
+    return Path.home() / "Downloads" / "StreamCatch"
+
+
+def validate_job_payload(payload: Any) -> Optional[str]:
+    if not isinstance(payload, dict):
+        return "job payload must be a JSON object"
+    audio = payload.get("audio") or []
+    subs = payload.get("subtitles") or []
+    video = payload.get("video")
+    if (
+        payload.get("drm")
+        or (isinstance(video, dict) and video.get("drm"))
+        or any(isinstance(t, dict) and t.get("drm") for t in audio)
+        or any(isinstance(t, dict) and t.get("drm") for t in subs)
+    ):
+        return "DRM-protected streams cannot be downloaded"
+    container = payload.get("container", "mkv")
+    if container not in CONTAINERS:
+        return f"unsupported container: {container} (expected mkv or mp4)"
+    if not video and not audio and not subs:
+        return "select at least one video, audio, or subtitle track"
+    filename = str(payload.get("filename") or "").strip()
+    if not filename or ".." in filename or "/" in filename or "\\" in filename:
+        return "invalid filename: must not be empty or contain path separators"
+    if "connections" in payload:
+        try:
+            c = int(payload["connections"])
+            if c < 1 or c > 32:
+                return "connections must be between 1 and 32"
+        except (TypeError, ValueError):
+            return "connections must be an integer"
+    return None
+
+
+class CompanionApp:
+    def __init__(
+        self,
+        output_dir: Optional[Path] = None,
+        max_concurrent_jobs: int = 3,
+        max_connections_per_job: int = 8,
+        max_connections_per_host: int = 6,
+    ):
+        self.output_dir = Path(output_dir or default_output_dir())
+        self.settings = {
+            "outputDir": str(self.output_dir),
+            "maxConcurrentJobs": max_concurrent_jobs,
+            "maxConnectionsPerJob": max_connections_per_job,
+            "maxConnectionsPerHost": max_connections_per_host,
+        }
+        self.downloader = MultiHostDownloader(
+            max_connections_per_job=max_connections_per_job,
+            max_connections_per_host=max_connections_per_host,
+        )
+        self.ffmpeg = shutil.which("ffmpeg")
+        self.ffprobe = shutil.which("ffprobe")
+        self.ytdlp = shutil.which("yt-dlp")
+        self._lock = threading.Lock()
+        self._jobs: Dict[str, Dict[str, Any]] = {}
+        self._cancel_events: Dict[str, threading.Event] = {}
+        self._procs: Dict[str, subprocess.Popen] = {}
+        self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=max_concurrent_jobs)
+
+    def status(self) -> Dict[str, Any]:
+        with self._lock:
+            active = sum(1 for j in self._jobs.values() if j["state"] in ("queued", "probing", "downloading", "muxing"))
+        return {
+            "ok": True,
+            "version": VERSION,
+            "platform": platform.system().lower(),
+            "ffmpeg": bool(self.ffmpeg),
+            "ffprobe": bool(self.ffprobe),
+            "ytdlp": bool(self.ytdlp),
+            "outputDir": str(self.output_dir),
+            "settings": dict(self.settings),
+            "activeJobs": active,
+        }
+
+    def probe_url(self, url: str, headers: Optional[Dict[str, str]] = None, use_extractor: bool = False) -> Dict[str, Any]:
+        if use_extractor:
+            return probe_with_ytdlp(url, ytdlp_bin=self.ytdlp)
+        raw, resp_hdrs = self.downloader.fetch_bytes(url, headers=headers)
+        ctype = resp_hdrs.get("content-type", "").lower()
+        lower_url = url.lower().split("?", 1)[0]
+        if lower_url.endswith(".m3u8") or "mpegurl" in ctype or raw.lstrip().startswith(b"#EXTM3U"):
+            parsed = parse_hls_manifest(raw.decode("utf-8", errors="replace"), url)
+            return {"ok": True, **parsed}
+        if lower_url.endswith(".mpd") or "dash+xml" in ctype or b"<MPD" in raw[:512]:
+            parsed = parse_dash_manifest(raw.decode("utf-8", errors="replace"), url)
+            return {"ok": True, **parsed}
+        return {
+            "ok": True,
+            "streamType": "progressive",
+            "drm": False,
+            "drmReason": None,
+            "sizeBytes": len(raw),
+            "variants": [{"id": "prog_0", "type": "progressive", "url": url, "width": 0, "height": 0}],
+            "audioTracks": [],
+            "subtitleTracks": [],
+        }
+
+    def list_jobs(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            return sorted((dict(j) for j in self._jobs.values()), key=lambda x: x["createdAt"], reverse=True)
+
+    def enqueue_job(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        job_id = uuid.uuid4().hex[:12]
+        now = time.time()
+        job = {
+            "id": job_id,
+            "filename": payload["filename"],
+            "container": payload.get("container", "mkv"),
+            "state": "queued",
+            "bytesDownloaded": 0,
+            "totalBytes": 0,
+            "segmentsDone": 0,
+            "segmentsTotal": 0,
+            "speedBps": 0,
+            "etaSeconds": None,
+            "outputPath": None,
+            "error": None,
+            "createdAt": now,
+            "updatedAt": now,
+        }
+        cancel_ev = threading.Event()
+        with self._lock:
+            self._jobs[job_id] = job
+            self._cancel_events[job_id] = cancel_ev
+        self._executor.submit(self._run_job, job_id, payload, cancel_ev)
+        return dict(job)
+
+    def cancel_job(self, job_id: str) -> bool:
+        with self._lock:
+            if job_id not in self._jobs:
+                return False
+            ev = self._cancel_events.get(job_id)
+            if ev:
+                ev.set()
+            proc = self._procs.get(job_id)
+            if proc and proc.poll() is None:
+                proc.terminate()
+            self._jobs[job_id]["state"] = "cancelled"
+            self._jobs[job_id]["updatedAt"] = time.time()
+            return True
+
+    def delete_job(self, job_id: str) -> bool:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if not job:
+                return False
+            if job["state"] in ("queued", "probing", "downloading", "muxing"):
+                return False
+            del self._jobs[job_id]
+            self._cancel_events.pop(job_id, None)
+            return True
+
+    def _update_job(self, job_id: str, **fields: Any) -> None:
+        with self._lock:
+            j = self._jobs.get(job_id)
+            if j is not None:
+                j.update(fields)
+                j["updatedAt"] = time.time()
+
+    def _download_track(
+        self,
+        track: Dict[str, Any],
+        dest_stem: Path,
+        default_headers: Dict[str, str],
+        connections: int,
+        cancel_ev: threading.Event,
+        progress_cb: Callable[[int, int, int, int], None],
+    ) -> Path:
+        t_headers = {**default_headers, **(track.get("headers") or {})}
+        t_type = (track.get("type") or "progressive").lower()
+        url = track.get("url", "")
+
+        if t_type == "hls" or url.lower().split("?", 1)[0].endswith(".m3u8"):
+            raw, _ = self.downloader.fetch_bytes(url, headers=t_headers, cancel_event=cancel_ev)
+            parsed = parse_hls_manifest(raw.decode("utf-8", errors="replace"), url)
+            if parsed["drm"]:
+                raise ValueError(f"DRM-protected streams cannot be downloaded ({parsed['drmReason']})")
+            if parsed["kind"] == "master" and parsed["variants"]:
+                best = parsed["variants"][0]
+                raw, _ = self.downloader.fetch_bytes(best["url"], headers=t_headers, cancel_event=cancel_ev)
+                parsed = parse_hls_manifest(raw.decode("utf-8", errors="replace"), best["url"])
+                if parsed["drm"]:
+                    raise ValueError(f"DRM-protected streams cannot be downloaded ({parsed['drmReason']})")
+            first_seg_url = parsed["segments"][0]["url"].lower().split("?", 1)[0] if parsed["segments"] else ""
+            if first_seg_url.endswith(".vtt") or track.get("format") == "vtt":
+                dest = dest_stem.with_suffix(".vtt")
+                self.downloader.download_segments(
+                    parsed["segments"],
+                    dest,
+                    init_url=None,
+                    headers=t_headers,
+                    connections=connections,
+                    cancel_event=cancel_ev,
+                    on_progress=progress_cb,
+                )
+                # Remove repeated WEBVTT headers produced by concatenating WebVTT segments
+                text = dest.read_text(encoding="utf-8", errors="replace")
+                parts = re.split(r"(?m)^WEBVTT[^\n]*\n+", text)
+                cleaned = "WEBVTT\n\n" + "\n\n".join(p.strip() for p in parts if p.strip()) + "\n"
+                dest.write_text(cleaned, encoding="utf-8")
+                return dest
+            ext = ".mp4" if parsed.get("initUrl") else ".ts"
+            dest = dest_stem.with_suffix(ext)
+            return self.downloader.download_segments(
+                parsed["segments"],
+                dest,
+                init_url=parsed.get("initUrl"),
+                headers=t_headers,
+                connections=connections,
+                cancel_event=cancel_ev,
+                on_progress=progress_cb,
+            )
+
+        if (t_type == "dash" or url.lower().split("?", 1)[0].endswith(".mpd")) and not track.get("segments"):
+            raw, _ = self.downloader.fetch_bytes(url, headers=t_headers, cancel_event=cancel_ev)
+            parsed = parse_dash_manifest(raw.decode("utf-8", errors="replace"), url)
+            if parsed["drm"]:
+                raise ValueError(f"DRM-protected streams cannot be downloaded ({parsed['drmReason']})")
+            rep_id = track.get("representationId") or track.get("id")
+            pool = parsed["variants"] + parsed["audioTracks"] + parsed["subtitleTracks"]
+            chosen = next((r for r in pool if rep_id and r.get("id") == rep_id), None) or (parsed["variants"][0] if parsed["variants"] else None)
+            if not chosen:
+                raise RuntimeError("DASH manifest contains no downloadable representations")
+            if chosen.get("segments"):
+                dest = dest_stem.with_suffix(".mp4")
+                return self.downloader.download_segments(
+                    chosen["segments"],
+                    dest,
+                    init_url=chosen.get("initUrl"),
+                    headers=t_headers,
+                    connections=connections,
+                    cancel_event=cancel_ev,
+                    on_progress=progress_cb,
+                )
+            ext = Path(urllib.parse.urlsplit(chosen["url"]).path).suffix or ".mp4"
+            return self.downloader.download_progressive(
+                chosen["url"],
+                dest_stem.with_suffix(ext),
+                headers=t_headers,
+                connections=connections,
+                cancel_event=cancel_ev,
+                on_progress=progress_cb,
+            )
+
+        if track.get("segments"):
+            dest = dest_stem.with_suffix(".mp4")
+            return self.downloader.download_segments(
+                track["segments"],
+                dest,
+                init_url=track.get("initUrl"),
+                headers=t_headers,
+                connections=connections,
+                cancel_event=cancel_ev,
+                on_progress=progress_cb,
+            )
+
+        ext = Path(urllib.parse.urlsplit(url).path).suffix or (".vtt" if track.get("format") == "vtt" else ".bin")
+        dest = dest_stem.with_suffix(ext)
+        return self.downloader.download_progressive(
+            url,
+            dest,
+            headers=t_headers,
+            connections=connections,
+            cancel_event=cancel_ev,
+            on_progress=progress_cb,
+        )
+
+    def _run_job(self, job_id: str, payload: Dict[str, Any], cancel_ev: threading.Event) -> None:
+        staging = self.output_dir / ".streamcatch-tmp" / job_id
+        staging.mkdir(parents=True, exist_ok=True)
+        started = time.time()
+        default_headers = payload.get("headers") or {}
+        connections = int(payload.get("connections") or self.settings["maxConnectionsPerJob"])
+        container = payload.get("container", "mkv")
+
+        track_progress: Dict[str, Tuple[int, int, int, int]] = {}
+        prog_lock = threading.Lock()
+
+        def make_cb(key: str) -> Callable[[int, int, int, int], None]:
+            def cb(done_b: int, tot_b: int, done_s: int, tot_s: int) -> None:
+                with prog_lock:
+                    track_progress[key] = (done_b, tot_b, done_s, tot_s)
+                    sum_b = sum(v[0] for v in track_progress.values())
+                    sum_tot = sum(v[1] for v in track_progress.values())
+                    sum_ds = sum(v[2] for v in track_progress.values())
+                    sum_ts = sum(v[3] for v in track_progress.values())
+                elapsed = max(0.05, time.time() - started)
+                speed = int(sum_b / elapsed)
+                eta = int((sum_tot - sum_b) / speed) if (sum_tot > sum_b and speed > 0) else None
+                self._update_job(
+                    job_id,
+                    bytesDownloaded=sum_b,
+                    totalBytes=sum_tot,
+                    segmentsDone=sum_ds,
+                    segmentsTotal=sum_ts,
+                    speedBps=speed,
+                    etaSeconds=eta,
+                )
+            return cb
+
+        try:
+            self._update_job(job_id, state="downloading")
+            video_spec = payload.get("video")
+            audio_specs = payload.get("audio") or []
+            sub_specs = payload.get("subtitles") or []
+
+            # Download video, audio and subtitle tracks concurrently (across multiple hosts!)
+            tasks: List[Tuple[str, Dict[str, Any], Path]] = []
+            if video_spec:
+                tasks.append(("video", video_spec, staging / "video"))
+            for i, a in enumerate(audio_specs):
+                tasks.append((f"audio_{i}", a, staging / f"audio_{i}"))
+            for i, s in enumerate(sub_specs):
+                tasks.append((f"sub_{i}", s, staging / f"sub_{i}"))
+
+            results: Dict[str, Path] = {}
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, max(1, len(tasks)))) as track_pool:
+                fut_map = {
+                    track_pool.submit(
+                        self._download_track, spec, stem, default_headers, connections, cancel_ev, make_cb(key)
+                    ): key
+                    for key, spec, stem in tasks
+                }
+                for fut in concurrent.futures.as_completed(fut_map):
+                    key = fut_map[fut]
+                    results[key] = fut.result()
+
+            if cancel_ev.is_set():
+                raise CancelledError("download cancelled")
+
+            self._update_job(job_id, state="muxing")
+            if not self.ffmpeg:
+                raise RuntimeError("ffmpeg not found on PATH")
+
+            final_path = unique_output_path(self.output_dir, payload["filename"], container, bool(payload.get("overwrite")))
+            part_path = final_path.with_name(f"{final_path.stem}.part.{container}")
+
+            video_file = results.get("video")
+            audio_files = [(results[f"audio_{i}"], audio_specs[i]) for i in range(len(audio_specs))]
+            sub_files = [(results[f"sub_{i}"], sub_specs[i]) for i in range(len(sub_specs))]
+
+            cmd = build_mux_command(
+                self.ffmpeg,
+                container=container,
+                out_file=part_path,
+                video_file=video_file,
+                audio_files=audio_files,
+                subtitle_files=sub_files,
+                keep_video_audio=bool(payload.get("keepVideoAudio")),
+            )
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            with self._lock:
+                self._procs[job_id] = proc
+            _, stderr = proc.communicate()
+            with self._lock:
+                self._procs.pop(job_id, None)
+
+            if cancel_ev.is_set():
+                part_path.unlink(missing_ok=True)
+                raise CancelledError("download cancelled")
+            if proc.returncode != 0:
+                part_path.unlink(missing_ok=True)
+                raise RuntimeError(f"ffmpeg failed ({proc.returncode}): {stderr.strip()}")
+
+            os.replace(part_path, final_path)
+            self._update_job(job_id, state="done", outputPath=str(final_path), etaSeconds=0)
+        except CancelledError:
+            self._update_job(job_id, state="cancelled")
+        except Exception as exc:
+            self._update_job(job_id, state="failed", error=str(exc))
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
+
+
+class _ThreadedServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def create_http_server(host: str, port: int, app: CompanionApp) -> _ThreadedServer:
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def _send_json(self, status: int, body: Dict[str, Any]) -> None:
+            raw = json.dumps(body).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            origin = self.headers.get("Origin")
+            if origin and (origin.startswith("chrome-extension://") or origin.startswith("moz-extension://")):
+                self.send_header("Access-Control-Allow-Origin", origin)
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _authorized(self) -> bool:
+            if self.headers.get(COMPANION_HEADER) != "1":
+                self._send_json(403, {"error": f"missing {COMPANION_HEADER}: 1 header"})
+                return False
+            origin = self.headers.get("Origin")
+            if origin and not (origin.startswith("chrome-extension://") or origin.startswith("moz-extension://")):
+                self._send_json(403, {"error": "forbidden origin"})
+                return False
+            return True
+
+        def _read_json(self) -> Optional[Dict[str, Any]]:
+            length = int(self.headers.get("Content-Length") or 0)
+            if length <= 0:
+                return {}
+            try:
+                return json.loads(self.rfile.read(length).decode("utf-8"))
+            except Exception:
+                self._send_json(400, {"error": "invalid JSON body"})
+                return None
+
+        def do_OPTIONS(self):
+            # Never grant CORS preflight so web pages cannot probe or drive the companion.
+            self._send_json(403, {"error": "CORS preflight rejected"})
+
+        def do_GET(self):
+            if not self._authorized():
+                return
+            path = urllib.parse.urlsplit(self.path).path
+            if path == "/status":
+                self._send_json(200, app.status())
+            elif path == "/jobs":
+                self._send_json(200, {"jobs": app.list_jobs()})
+            else:
+                self._send_json(404, {"error": "not found"})
+
+        def do_POST(self):
+            if not self._authorized():
+                return
+            path = urllib.parse.urlsplit(self.path).path
+            body = self._read_json()
+            if body is None:
+                return
+
+            if path == "/probe":
+                url = body.get("url")
+                if not url:
+                    self._send_json(400, {"error": "url is required"})
+                    return
+                try:
+                    res = app.probe_url(url, headers=body.get("headers"), use_extractor=bool(body.get("useExtractor")))
+                    self._send_json(200, res)
+                except Exception as exc:
+                    self._send_json(502, {"ok": False, "error": str(exc)})
+                return
+
+            if path == "/jobs":
+                err = validate_job_payload(body)
+                if err:
+                    self._send_json(400, {"error": err})
+                    return
+                job = app.enqueue_job(body)
+                self._send_json(201, {"job": job})
+                return
+
+            m_cancel = re.match(r"^/jobs/([A-Za-z0-9_-]+)/cancel$", path)
+            if m_cancel:
+                if app.cancel_job(m_cancel.group(1)):
+                    self._send_json(200, {"ok": True})
+                else:
+                    self._send_json(404, {"error": "unknown job"})
+                return
+
+            if path == "/settings":
+                if "outputDir" in body and body["outputDir"]:
+                    app.output_dir = Path(str(body["outputDir"])).expanduser()
+                    app.settings["outputDir"] = str(app.output_dir)
+                for k, lo, hi in (("maxConnectionsPerJob", 1, 32), ("maxConnectionsPerHost", 1, 16)):
+                    if k in body:
+                        v = max(lo, min(hi, int(body[k])))
+                        app.settings[k] = v
+                app.downloader.max_connections_per_job = app.settings["maxConnectionsPerJob"]
+                app.downloader.max_connections_per_host = app.settings["maxConnectionsPerHost"]
+                self._send_json(200, {"ok": True, "settings": dict(app.settings)})
+                return
+
+            self._send_json(404, {"error": "not found"})
+
+        def do_DELETE(self):
+            if not self._authorized():
+                return
+            path = urllib.parse.urlsplit(self.path).path
+            m_del = re.match(r"^/jobs/([A-Za-z0-9_-]+)$", path)
+            if m_del:
+                if app.delete_job(m_del.group(1)):
+                    self._send_json(200, {"ok": True})
+                else:
+                    self._send_json(400, {"error": "job not found or still active"})
+                return
+            self._send_json(404, {"error": "not found"})
+
+    return _ThreadedServer((host, port), Handler)
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(prog="streamcatch", description="StreamCatch local companion")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_serve = sub.add_parser("serve", help="Start the loopback companion server")
+    p_serve.add_argument("--port", type=int, default=int(os.environ.get("STREAMCATCH_PORT", DEFAULT_PORT)))
+    p_serve.add_argument("--output-dir", type=Path, default=default_output_dir())
+
+    p_probe = sub.add_parser("probe", help="Probe a stream URL and print tracks as JSON")
+    p_probe.add_argument("url")
+    p_probe.add_argument("--extractor", action="store_true", help="Use installed yt-dlp binary")
+
+    p_dl = sub.add_parser("download", help="Download a stream URL directly to MKV or MP4")
+    p_dl.add_argument("--url", required=True)
+    p_dl.add_argument("--container", choices=CONTAINERS, default="mkv")
+    p_dl.add_argument("--output", default="stream")
+    p_dl.add_argument("--output-dir", type=Path, default=default_output_dir())
+    p_dl.add_argument("--connections", type=int, default=8)
+
+    p_status = sub.add_parser("status", help="Check a running companion server")
+    p_status.add_argument("--port", type=int, default=int(os.environ.get("STREAMCATCH_PORT", DEFAULT_PORT)))
+
+    args = parser.parse_args(argv)
+
+    if args.cmd == "serve":
+        app = CompanionApp(output_dir=args.output_dir)
+        srv = create_http_server("127.0.0.1", args.port, app)
+        print(f"StreamCatch companion v{VERSION} listening on http://127.0.0.1:{args.port} (output: {app.output_dir})", flush=True)
+        try:
+            srv.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            srv.server_close()
+        return 0
+
+    if args.cmd == "probe":
+        app = CompanionApp()
+        res = app.probe_url(args.url, use_extractor=args.extractor)
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+
+    if args.cmd == "download":
+        app = CompanionApp(output_dir=args.output_dir)
+        probed = app.probe_url(args.url)
+        if probed.get("drm"):
+            print(f"Refused: DRM-protected stream ({probed.get('drmReason')})", file=sys.stderr)
+            return 2
+        video = probed["variants"][0] if probed.get("variants") else {"url": args.url, "type": probed.get("streamType", "progressive")}
+        job = app.enqueue_job({
+            "container": args.container,
+            "filename": args.output,
+            "connections": args.connections,
+            "video": video,
+            "audio": probed.get("audioTracks", []),
+            "subtitles": probed.get("subtitleTracks", []),
+        })
+        while True:
+            cur = next(j for j in app.list_jobs() if j["id"] == job["id"])
+            if cur["state"] in ("done", "failed", "cancelled"):
+                print(json.dumps(cur, indent=2))
+                return 0 if cur["state"] == "done" else 1
+            time.sleep(0.2)
+
+    if args.cmd == "status":
+        req = urllib.request.Request(f"http://127.0.0.1:{args.port}/status", headers={COMPANION_HEADER: "1"})
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            print(resp.read().decode("utf-8"))
+        return 0
+
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
