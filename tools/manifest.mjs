@@ -19,7 +19,7 @@ export function manifest(target, version) {
       default_popup: 'src/ui/popup.html',
       default_icon: { 16: 'icons/icon-16.png', 32: 'icons/icon-32.png' },
     },
-    permissions: ['webRequest', 'tabs', 'scripting', 'storage', 'downloads', 'alarms'],
+    permissions: ['webRequest', 'tabs', 'scripting', 'storage', 'downloads', 'alarms', 'nativeMessaging'],
     host_permissions: ['<all_urls>'],
   };
   if (target === 'chromium') {

@@ -289,6 +289,8 @@ Implemented in `companion/streamcatch.py` (Python 3.9+ standard library only):
 | Subcommand | Behaviour |
 | --- | --- |
 | `serve` | Start the loopback companion server (`--port 8770`, `--output-dir <dir>`). |
+| `native-host` | WebExtension Native Messaging stdio host (`io.github.hawkynt.streamcatch`) that autostarts `serve` on demand when the browser extension connects. |
+| `install-host` | Cross-platform installer registering the Native Messaging host manifest for Vivaldi, Chrome, Chromium, Brave, Edge and Firefox (auto-detecting installed StreamCatch extension IDs from browser profiles). |
 | `probe <url>` | Inspect an HLS, DASH, progressive URL (or `yt-dlp` URL) and print JSON tracks. |
 | `download` | Submit or run a download job from CLI (`--url`, `--container mkv\|mp4`, `--output`, `--connections`). |
 | `status` | Query a running companion's version, FFmpeg/`yt-dlp` availability and active jobs. |
@@ -337,9 +339,12 @@ HTTP endpoints:
 
 - Single source tree (`extension/`); `tools/build.mjs` emits `dist/chromium/` and `dist/firefox/`
   with target-specific Manifest V3 `manifest.json`:
-  - Chromium (`minimum_chrome_version: "116"`): `background.service_worker`, `permissions: ["webRequest", "tabs", "scripting", "storage", "downloads", "alarms"]`, `host_permissions: ["<all_urls>"]`.
+  - Chromium (`minimum_chrome_version: "116"`): `background.service_worker`, `permissions: ["webRequest", "tabs", "scripting", "storage", "downloads", "alarms", "nativeMessaging"]`, `host_permissions: ["<all_urls>"]`.
   - Firefox (`strict_min_version: "128.0"`): `background.scripts`, `browser_specific_settings.gecko`
     with `id: "streamcatch@hawkynt.github.io"` and `data_collection_permissions: { required: ["none"] }`.
+- **Direct browser fallback:** When the companion is offline and cannot be autostarted, progressive
+  single-file streams (`progressive`, `audio`, `subtitle`) can still be downloaded directly through
+  the browser's own `downloads` API; HLS/DASH muxing and live recording require the companion.
 - Artifacts: `streamcatch-chromium-<v>.crx`, `streamcatch-chromium-<v>.zip`,
   `streamcatch-firefox-<v>.xpi`, `streamcatch-companion-<v>.py`.
 - `package.json` version `X.Y.Z+N` (stamped by CI) maps to extension version `X.Y.Z.N`.

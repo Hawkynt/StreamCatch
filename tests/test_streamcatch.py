@@ -808,6 +808,51 @@ class CompanionTests(unittest.TestCase):
             mock_srv.shutdown()
             mock_srv.server_close()
 
+    def test_native_messaging_framing_and_install_host_manifests(self):
+        import io
+        import struct
+        import streamcatch
+
+        # Verify Native Messaging 4-byte LE framing on ping
+        req_bytes = json.dumps({"cmd": "ping"}).encode("utf-8")
+        stdin_buf = io.BytesIO(struct.pack("<I", len(req_bytes)) + req_bytes)
+        stdout_buf = io.BytesIO()
+        streamcatch.handle_native_messaging_stdio(stdin_buf, stdout_buf)
+        stdout_buf.seek(0)
+        resp_len = struct.unpack("<I", stdout_buf.read(4))[0]
+        resp = json.loads(stdout_buf.read(resp_len).decode("utf-8"))
+        self.assertTrue(resp["ok"])
+        self.assertEqual(resp["host"], streamcatch.NATIVE_HOST_NAME)
+
+        # Verify install-host writes Chromium + Firefox Native Messaging manifests
+        fake_home = self.work / "fakehome"
+        vivaldi_dir = fake_home / ".config" / "vivaldi" / "Default"
+        vivaldi_dir.mkdir(parents=True)
+        (vivaldi_dir / "Preferences").write_text(
+            json.dumps({
+                "extensions": {
+                    "settings": {
+                        "kdajnjkjejpbjalpcjpoiecfdgkflmhn": {"manifest": {"name": "StreamCatch"}}
+                    }
+                }
+            }),
+            encoding="utf-8",
+        )
+        installed = streamcatch.install_native_host(
+            extension_ids=["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+            home_dir=fake_home,
+            force_platform="linux",
+        )
+        self.assertTrue(any("vivaldi" in str(p).lower() for p in installed["manifests"]))
+        self.assertTrue(any("mozilla" in str(p).lower() for p in installed["manifests"]))
+        viv_manifest = next(p for p in installed["manifests"] if "vivaldi" in str(p).lower())
+        data = json.loads(viv_manifest.read_text(encoding="utf-8"))
+        self.assertEqual(data["name"], streamcatch.NATIVE_HOST_NAME)
+        self.assertEqual(data["type"], "stdio")
+        self.assertIn("chrome-extension://kdajnjkjejpbjalpcjpoiecfdgkflmhn/", data["allowed_origins"])
+        self.assertIn("chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/", data["allowed_origins"])
+        self.assertTrue(Path(data["path"]).exists())
+
 
 if __name__ == "__main__":
     unittest.main()

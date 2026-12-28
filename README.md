@@ -67,11 +67,16 @@ nightly):
 
 ## 🚀 Quick start
 
-Start the local companion:
+Register the Native Messaging host once so Vivaldi, Chrome, Edge, Brave or Firefox **autostart** the
+companion automatically whenever you open StreamCatch:
 
 ```bash
-python3 streamcatch.py serve --output-dir ~/Downloads/StreamCatch
+python3 companion/streamcatch.py install-host
 ```
+
+(Or start it manually in a terminal with `python3 streamcatch.py serve --output-dir ~/Downloads/StreamCatch`.
+Simple progressive MP4/WebM/audio/subtitle files can also be downloaded straight in the browser even
+without the companion.)
 
 Open any page with a video stream, click the **StreamCatch** toolbar icon, and either click **MKV** /
 **MP4** for a one-click download or **Select tracks…** to pick resolution, audio languages,

@@ -104,7 +104,7 @@ function render(state) {
     label.textContent = `Companion v${state.companion.version}${state.companion.ffmpeg ? ' · FFmpeg' : ' · no FFmpeg'}`;
   } else {
     dot.className = 'dot off';
-    label.textContent = 'Companion offline (run streamcatch.py serve)';
+    label.textContent = 'Companion offline (run install-host to autostart)';
   }
   document.getElementById('port').value = state.settings?.port || 8770;
 
@@ -170,24 +170,56 @@ function render(state) {
     if (!s.drm && !s._isFiltered) {
       const actions = document.createElement('div');
       actions.className = 'actions';
-      const mkvBtn = document.createElement('button');
-      mkvBtn.className = 'btn sm';
-      mkvBtn.textContent = 'MKV';
-      mkvBtn.disabled = !state.companion?.ok;
-      mkvBtn.onclick = () => quickDownload(s, 'mkv');
+      const canDirect = s.streamType === 'progressive' || s.streamType === 'audio' || s.streamType === 'subtitle';
+      if (state.companion?.ok) {
+        const mkvBtn = document.createElement('button');
+        mkvBtn.className = 'btn sm';
+        mkvBtn.textContent = 'MKV';
+        mkvBtn.onclick = () => quickDownload(s, 'mkv');
 
-      const mp4Btn = document.createElement('button');
-      mp4Btn.className = 'btn sm secondary';
-      mp4Btn.textContent = 'MP4';
-      mp4Btn.disabled = !state.companion?.ok;
-      mp4Btn.onclick = () => quickDownload(s, 'mp4');
+        const mp4Btn = document.createElement('button');
+        mp4Btn.className = 'btn sm secondary';
+        mp4Btn.textContent = 'MP4';
+        mp4Btn.onclick = () => quickDownload(s, 'mp4');
 
-      const pickBtn = document.createElement('button');
-      pickBtn.className = 'btn sm secondary';
-      pickBtn.textContent = 'Select tracks…';
-      pickBtn.onclick = () => api?.runtime.sendMessage({ type: 'openManager', tabId: state.tab?.id, streamUrl: s.url });
+        const pickBtn = document.createElement('button');
+        pickBtn.className = 'btn sm secondary';
+        pickBtn.textContent = 'Select tracks…';
+        pickBtn.onclick = () => api?.runtime.sendMessage({ type: 'openManager', tabId: state.tab?.id, streamUrl: s.url });
 
-      actions.append(mkvBtn, mp4Btn, pickBtn);
+        actions.append(mkvBtn, mp4Btn, pickBtn);
+      } else if (canDirect) {
+        const saveBtn = document.createElement('button');
+        saveBtn.className = 'btn sm';
+        saveBtn.textContent = `Save .${s.extension || 'mp4'} (browser)`;
+        saveBtn.onclick = async () => {
+          if (!api) return;
+          setStatus('Starting direct browser download…');
+          const res = await api.runtime.sendMessage({
+            type: 'directDownload',
+            url: s.url,
+            filename: currentState?.suggestedFilename || 'stream',
+            extension: s.extension || 'mp4',
+            drm: s.drm,
+          });
+          setStatus(res?.ok ? 'Saved via browser downloads.' : `Error: ${res?.error || 'failed'}`);
+        };
+        actions.append(saveBtn);
+      } else {
+        const retryBtn = document.createElement('button');
+        retryBtn.className = 'btn sm secondary';
+        retryBtn.textContent = 'Start companion';
+        retryBtn.onclick = async () => {
+          if (!api) return;
+          setStatus('Starting companion via Native Messaging…');
+          const fresh = await api.runtime.sendMessage({ type: 'getTabState', tabId: state.tab?.id });
+          if (fresh?.ok) {
+            render(fresh);
+            setStatus(fresh.companion?.ok ? 'Companion connected.' : `Companion offline: ${fresh.companion?.error || 'run streamcatch.py install-host'}`);
+          }
+        };
+        actions.append(retryBtn);
+      }
       card.appendChild(actions);
     }
 

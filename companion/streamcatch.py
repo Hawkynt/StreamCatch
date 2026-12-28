@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import hashlib
 import http.server
 import json
 import os
@@ -16,6 +17,7 @@ import platform
 import re
 import shutil
 import socketserver
+import struct
 import subprocess
 import sys
 import threading
@@ -31,6 +33,8 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 VERSION = "0.1.0"
 DEFAULT_PORT = 8770
 COMPANION_HEADER = "X-StreamCatch"
+NATIVE_HOST_NAME = "io.github.hawkynt.streamcatch"
+GECKO_ID = "streamcatch@hawkynt.github.io"
 CONTAINERS = ("mkv", "mp4")
 
 DRM_SYSTEM_IDS = {
@@ -1600,6 +1604,229 @@ def create_http_server(host: str, port: int, app: CompanionApp) -> _ThreadedServ
     return _ThreadedServer((host, port), Handler)
 
 
+# ---------------------------------------------------------------------------
+# WebExtension Native Messaging host & cross-platform installer (spec §8, §10)
+# ---------------------------------------------------------------------------
+
+def _companion_alive(port: int, timeout: float = 0.6) -> bool:
+    req = urllib.request.Request(f"http://127.0.0.1:{port}/status", headers={COMPANION_HEADER: "1"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
+
+
+def ensure_companion_running(port: int = DEFAULT_PORT, output_dir: Optional[str] = None) -> Dict[str, Any]:
+    if _companion_alive(port):
+        return {"ok": True, "started": False, "port": port, "version": VERSION}
+    cmd = [sys.executable, str(Path(__file__).resolve()), "serve", "--port", str(port)]
+    if output_dir:
+        cmd.extend(["--output-dir", str(output_dir)])
+    popen_kwargs: Dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+    }
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    else:
+        popen_kwargs["start_new_session"] = True
+    subprocess.Popen(cmd, **popen_kwargs)
+    deadline = time.time() + 4.0
+    while time.time() < deadline:
+        if _companion_alive(port, timeout=0.4):
+            return {"ok": True, "started": True, "port": port, "version": VERSION}
+        time.sleep(0.1)
+    return {"ok": False, "error": f"companion did not respond on 127.0.0.1:{port}"}
+
+
+def handle_native_messaging_stdio(stdin_buf=None, stdout_buf=None) -> int:
+    in_b = stdin_buf or sys.stdin.buffer
+    out_b = stdout_buf or sys.stdout.buffer
+
+    def send(obj: Dict[str, Any]) -> None:
+        raw = json.dumps(obj).encode("utf-8")
+        out_b.write(struct.pack("<I", len(raw)))
+        out_b.write(raw)
+        out_b.flush()
+
+    while True:
+        hdr = in_b.read(4)
+        if not hdr or len(hdr) < 4:
+            return 0
+        msg_len = struct.unpack("<I", hdr)[0]
+        if msg_len == 0 or msg_len > 1024 * 1024:
+            send({"ok": False, "error": "invalid native message length"})
+            return 1
+        body = in_b.read(msg_len)
+        try:
+            req = json.loads(body.decode("utf-8"))
+        except Exception as exc:
+            send({"ok": False, "error": f"invalid JSON: {exc}"})
+            continue
+
+        cmd = req.get("cmd")
+        if cmd == "ping":
+            send({"ok": True, "host": NATIVE_HOST_NAME, "version": VERSION})
+        elif cmd == "ensure_running":
+            port = int(req.get("port") or DEFAULT_PORT)
+            send(ensure_companion_running(port=port, output_dir=req.get("outputDir")))
+        else:
+            send({"ok": False, "error": f"unknown native-host command: {cmd}"})
+
+
+def _chromium_path_extension_id(unpacked_dir: Path) -> str:
+    digest = hashlib.sha256(str(unpacked_dir.resolve()).encode("utf-8")).hexdigest()[:32]
+    return "".join(chr(ord("a") + int(c, 16)) for c in digest)
+
+
+def _chromium_browser_roots(home: Path, plat: str) -> List[Path]:
+    if plat == "darwin":
+        base = home / "Library" / "Application Support"
+        return [
+            base / "Vivaldi",
+            base / "Google" / "Chrome",
+            base / "Chromium",
+            base / "BraveSoftware" / "Brave-Browser",
+            base / "Microsoft Edge",
+        ]
+    if plat == "windows":
+        local = Path(os.environ.get("LOCALAPPDATA") or (home / "AppData" / "Local"))
+        return [
+            local / "Vivaldi" / "User Data",
+            local / "Google" / "Chrome" / "User Data",
+            local / "Chromium" / "User Data",
+            local / "BraveSoftware" / "Brave-Browser" / "User Data",
+            local / "Microsoft" / "Edge" / "User Data",
+        ]
+    cfg = home / ".config"
+    return [
+        cfg / "vivaldi",
+        cfg / "vivaldi-snapshot",
+        cfg / "google-chrome",
+        cfg / "chromium",
+        cfg / "BraveSoftware" / "Brave-Browser",
+        cfg / "microsoft-edge",
+    ]
+
+
+def discover_installed_extension_ids(home: Path, plat: str) -> List[str]:
+    found: set = set()
+    # Include deterministic unpacked ID for sibling dist/chromium if present
+    repo_unpacked = Path(__file__).resolve().parent.parent / "dist" / "chromium"
+    if repo_unpacked.is_dir():
+        found.add(_chromium_path_extension_id(repo_unpacked))
+
+    for browser_root in _chromium_browser_roots(home, plat):
+        if not browser_root.is_dir():
+            continue
+        for pref_name in ("Preferences", "Secure Preferences"):
+            for pref_path in browser_root.glob(f"*/{pref_name}"):
+                try:
+                    data = json.loads(pref_path.read_text(encoding="utf-8", errors="ignore"))
+                    settings = data.get("extensions", {}).get("settings", {})
+                    for ext_id, info in settings.items():
+                        if not isinstance(info, dict):
+                            continue
+                        m_name = (info.get("manifest") or {}).get("name", "")
+                        p_str = str(info.get("path") or "")
+                        if m_name == "StreamCatch" or "streamcatch" in p_str.lower():
+                            if re.fullmatch(r"[a-p]{32}", ext_id):
+                                found.add(ext_id)
+                except Exception:
+                    continue
+    return sorted(found)
+
+
+def install_native_host(
+    extension_ids: Optional[List[str]] = None,
+    home_dir: Optional[Path] = None,
+    force_platform: Optional[str] = None,
+) -> Dict[str, Any]:
+    plat = (force_platform or platform.system()).lower()
+    home = Path(home_dir or Path.home())
+    script_path = Path(__file__).resolve()
+
+    all_ids = set(discover_installed_extension_ids(home, plat))
+    for eid in (extension_ids or []):
+        eid = eid.strip().lower()
+        if re.fullmatch(r"[a-p]{32}", eid):
+            all_ids.add(eid)
+
+    if plat == "windows":
+        launcher_dir = Path(os.environ.get("LOCALAPPDATA") or (home / "AppData" / "Local")) / "StreamCatch"
+        launcher_dir.mkdir(parents=True, exist_ok=True)
+        launcher = launcher_dir / "streamcatch-host.bat"
+        launcher.write_text(f'@echo off\r\n"{sys.executable}" "{script_path}" native-host %*\r\n', encoding="utf-8")
+    else:
+        launcher_dir = home / ".local" / "share" / "streamcatch"
+        launcher_dir.mkdir(parents=True, exist_ok=True)
+        launcher = launcher_dir / "streamcatch-host.sh"
+        launcher.write_text(f'#!/usr/bin/env sh\nexec "{sys.executable}" "{script_path}" native-host "$@"\n', encoding="utf-8")
+        launcher.chmod(0o755)
+
+    chromium_manifest = {
+        "name": NATIVE_HOST_NAME,
+        "description": "StreamCatch local companion autostart host",
+        "path": str(launcher),
+        "type": "stdio",
+        "allowed_origins": [f"chrome-extension://{eid}/" for eid in sorted(all_ids)],
+    }
+    firefox_manifest = {
+        "name": NATIVE_HOST_NAME,
+        "description": "StreamCatch local companion autostart host",
+        "path": str(launcher),
+        "type": "stdio",
+        "allowed_extensions": [GECKO_ID],
+    }
+
+    written: List[Path] = []
+
+    if plat == "windows":
+        c_path = launcher_dir / f"{NATIVE_HOST_NAME}.chromium.json"
+        f_path = launcher_dir / f"{NATIVE_HOST_NAME}.firefox.json"
+        c_path.write_text(json.dumps(chromium_manifest, indent=2) + "\n", encoding="utf-8")
+        f_path.write_text(json.dumps(firefox_manifest, indent=2) + "\n", encoding="utf-8")
+        written.extend([c_path, f_path])
+        try:
+            import winreg  # type: ignore
+            for key_path, m_path in (
+                (rf"Software\Google\Chrome\NativeMessagingHosts\{NATIVE_HOST_NAME}", c_path),
+                (rf"Software\Vivaldi\NativeMessagingHosts\{NATIVE_HOST_NAME}", c_path),
+                (rf"Software\Chromium\NativeMessagingHosts\{NATIVE_HOST_NAME}", c_path),
+                (rf"Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\{NATIVE_HOST_NAME}", c_path),
+                (rf"Software\Microsoft\Edge\NativeMessagingHosts\{NATIVE_HOST_NAME}", c_path),
+                (rf"Software\Mozilla\NativeMessagingHosts\{NATIVE_HOST_NAME}", f_path),
+            ):
+                with winreg.CreateKey(winreg.HKEY_CURRENT_USER, key_path) as k:
+                    winreg.SetValueEx(k, "", 0, winreg.REG_SZ, str(m_path))
+        except Exception:
+            pass
+    else:
+        for browser_root in _chromium_browser_roots(home, plat):
+            if browser_root.exists() or "vivaldi" in browser_root.name.lower() or "chrome" in browser_root.name.lower():
+                nm_dir = browser_root / "NativeMessagingHosts"
+                nm_dir.mkdir(parents=True, exist_ok=True)
+                target = nm_dir / f"{NATIVE_HOST_NAME}.json"
+                target.write_text(json.dumps(chromium_manifest, indent=2) + "\n", encoding="utf-8")
+                written.append(target)
+        ff_dir = (home / "Library" / "Application Support" / "Mozilla" / "NativeMessagingHosts") if plat == "darwin" else (home / ".mozilla" / "native-messaging-hosts")
+        ff_dir.mkdir(parents=True, exist_ok=True)
+        ff_target = ff_dir / f"{NATIVE_HOST_NAME}.json"
+        ff_target.write_text(json.dumps(firefox_manifest, indent=2) + "\n", encoding="utf-8")
+        written.append(ff_target)
+
+    return {
+        "ok": True,
+        "host": NATIVE_HOST_NAME,
+        "launcher": str(launcher),
+        "extensionIds": sorted(all_ids),
+        "manifests": written,
+    }
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(prog="streamcatch", description="StreamCatch local companion")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -1607,6 +1834,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_serve = sub.add_parser("serve", help="Start the loopback companion server")
     p_serve.add_argument("--port", type=int, default=int(os.environ.get("STREAMCATCH_PORT", DEFAULT_PORT)))
     p_serve.add_argument("--output-dir", type=Path, default=default_output_dir())
+
+    sub.add_parser("native-host", help="Run as a WebExtension Native Messaging host (autostarts serve)")
+
+    p_inst = sub.add_parser("install-host", help="Register Native Messaging host for Vivaldi, Chrome, Edge, Brave and Firefox")
+    p_inst.add_argument("--extension-id", action="append", default=[], help="Additional Chromium extension ID (32 chars a-p)")
 
     p_probe = sub.add_parser("probe", help="Probe a stream URL and print tracks as JSON")
     p_probe.add_argument("url")
@@ -1634,6 +1866,15 @@ def main(argv: Optional[List[str]] = None) -> int:
             pass
         finally:
             srv.server_close()
+        return 0
+
+    if args.cmd == "native-host":
+        return handle_native_messaging_stdio()
+
+    if args.cmd == "install-host":
+        res = install_native_host(extension_ids=args.extension_id)
+        out = {**res, "manifests": [str(p) for p in res["manifests"]]}
+        print(json.dumps(out, indent=2))
         return 0
 
     if args.cmd == "probe":

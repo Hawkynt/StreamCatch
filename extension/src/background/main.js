@@ -6,6 +6,7 @@ import { deriveFilename } from '../domain/naming.js';
 import { COMPANION_HEADER, DEFAULT_PORT, validateDownloadJob } from '../domain/protocol.js';
 
 const api = globalThis.browser ?? globalThis.chrome;
+const NATIVE_HOST_NAME = 'io.github.hawkynt.streamcatch';
 
 const DEFAULT_SETTINGS = {
   port: DEFAULT_PORT,
@@ -17,6 +18,26 @@ const DEFAULT_SETTINGS = {
 
 const tabStreams = new Map(); // tabId -> Map<normalizedUrl, candidate>
 const pendingHeaders = new Map(); // requestId -> relevantHeaders
+let autostartPromise = null;
+
+async function ensureCompanionAutostart(port) {
+  if (!api.runtime?.sendNativeMessage) return { ok: false, error: 'nativeMessaging unavailable' };
+  if (autostartPromise) return autostartPromise;
+  autostartPromise = (async () => {
+    try {
+      const resp = await api.runtime.sendNativeMessage(NATIVE_HOST_NAME, {
+        cmd: 'ensure_running',
+        port: port || DEFAULT_PORT,
+      });
+      return resp || { ok: false };
+    } catch (err) {
+      return { ok: false, error: err?.message || String(err) };
+    } finally {
+      autostartPromise = null;
+    }
+  })();
+  return autostartPromise;
+}
 
 async function getSettings() {
   const res = await api.storage.local.get(['settings']);
@@ -40,10 +61,11 @@ function tabHost(url) {
   }
 }
 
-async function companionFetch(path, options = {}) {
+async function companionFetch(path, options = {}, allowAutostart = true) {
   const settings = await getSettings();
-  const base = `http://127.0.0.1:${settings.port || DEFAULT_PORT}`;
-  const resp = await fetch(`${base}${path}`, {
+  const port = settings.port || DEFAULT_PORT;
+  const base = `http://127.0.0.1:${port}`;
+  const doFetch = () => fetch(`${base}${path}`, {
     ...options,
     headers: {
       [COMPANION_HEADER]: '1',
@@ -51,6 +73,18 @@ async function companionFetch(path, options = {}) {
       ...(options.headers || {}),
     },
   });
+
+  let resp;
+  try {
+    resp = await doFetch();
+  } catch (networkErr) {
+    if (!allowAutostart) throw networkErr;
+    const started = await ensureCompanionAutostart(port);
+    if (!started?.ok) {
+      throw new Error(started?.error || networkErr.message);
+    }
+    resp = await doFetch();
+  }
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
     throw new Error(data.error || `companion HTTP ${resp.status}`);
@@ -397,6 +431,20 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           });
         }
         return res;
+      }
+
+      case 'directDownload': {
+        if (!msg.url || msg.drm) {
+          return { ok: false, error: msg.drm ? 'DRM-protected streams cannot be downloaded' : 'missing url' };
+        }
+        const safeName = String(msg.filename || 'stream').replace(/[<>:"/\\|?*]+/g, '-').replace(/^\.+/, '') || 'stream';
+        const ext = String(msg.extension || 'mp4').replace(/[^a-z0-9]/gi, '') || 'mp4';
+        const downloadId = await api.downloads.download({
+          url: msg.url,
+          filename: `${safeName}.${ext}`,
+          saveAs: false,
+        });
+        return { ok: true, downloadId };
       }
 
       case 'startDownload': {

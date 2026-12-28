@@ -40,6 +40,7 @@ test('manifest targets Chromium service worker and Firefox background scripts wi
     assert.equal(m.manifest_version, 3);
     assert.equal(m.version, '0.1.0.5');
     assert.ok(m.permissions.includes('webRequest'));
+    assert.ok(m.permissions.includes('nativeMessaging'));
     assert.ok(m.host_permissions.includes('<all_urls>'));
     assert.equal(m.action.default_popup, 'src/ui/popup.html');
   }
