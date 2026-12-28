@@ -3,6 +3,10 @@ import assert from 'node:assert/strict';
 import {
   isOpaqueStreamId,
   cleanTabTitle,
+  cleanReleaseClutter,
+  parseEpisodeInfo,
+  normalizeVideoCodec,
+  normalizeChannels,
   sanitizeFilename,
   deriveFilename,
 } from '../extension/src/domain/naming.js';
@@ -64,4 +68,50 @@ test('deriveFilename prefers page metadata and tab title over opaque stream IDs'
     now: new Date('2026-12-28T20:15:00Z'),
   });
   assert.equal(fallback, 'cdn.example-2026-12-28-2015');
+});
+
+test('cleanReleaseClutter strips release groups, format/codec tags and dot separators', () => {
+  assert.equal(
+    cleanReleaseClutter('[SubTeam] Example.Show.S04E01.1080p.WEB-DL.x265.DDP5.1-GROUP'),
+    'Example Show S04E01',
+  );
+  assert.equal(
+    cleanReleaseClutter('Alpine_Documentary_2160p_BluRay_10bit_HEVC_AAC-RLS'),
+    'Alpine Documentary',
+  );
+});
+
+test('parseEpisodeInfo extracts show, season and episode from standard title and URL patterns', () => {
+  assert.deepEqual(parseEpisodeInfo('Example Show S04E01 - Pilot', ''), {
+    show: 'Example Show',
+    season: 4,
+    episode: 1,
+  });
+  assert.deepEqual(parseEpisodeInfo('Example Show - 4x02', ''), {
+    show: 'Example Show',
+    season: 4,
+    episode: 2,
+  });
+  assert.deepEqual(
+    parseEpisodeInfo('Pilot Episode', 'https://videos.example/series/example-show/staffel-4/episode-1'),
+    { show: 'Example Show', season: 4, episode: 1 },
+  );
+});
+
+test('deriveFilename supports zero-padded episode templates, codec/channel tokens and trailing {ext}', () => {
+  assert.equal(normalizeVideoCodec('avc1.64002a'), 'h264');
+  assert.equal(normalizeVideoCodec('hvc1.1.6.L120'), 'hevc');
+  assert.equal(normalizeVideoCodec('av01.0.12M.08'), 'av1');
+  assert.equal(normalizeChannels('6'), '5.1');
+  assert.equal(normalizeChannels('2'), '2.0');
+
+  const name = deriveFilename({
+    tabTitle: '[Grp] Example.Show.S04E01.1080p.WEB-DL.x264-TEAM',
+    domain: 'videos.example',
+    vcodec: 'avc1.64002a',
+    channels: '6',
+    container: 'mkv',
+    template: '{show} - {season}x{episode:00} ({vcodec}).{channels}.{ext}',
+  });
+  assert.equal(name, 'Example Show - 4x01 (h264).5.1');
 });

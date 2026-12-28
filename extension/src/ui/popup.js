@@ -1,4 +1,6 @@
 // Toolbar popup controller (live extension mode + deterministic demo mode for screenshots).
+import { DEFAULT_PREFERENCES, pickPreferredVariant, pickPreferredTracks } from '../domain/preferences.js';
+
 const api = (globalThis.browser?.runtime?.id ? globalThis.browser : null)
   || (globalThis.chrome?.runtime?.id ? globalThis.chrome : null);
 
@@ -245,15 +247,22 @@ async function quickDownload(stream, container) {
     }
   }
   setStatus(`Starting ${container.toUpperCase()} download…`);
-  const best = target.variants?.[0];
+  const prefs = { ...DEFAULT_PREFERENCES, ...(currentState?.settings?.preferences || {}) };
+  const best = pickPreferredVariant(target.variants || [], prefs);
+  const pickedAudio = pickPreferredTracks(target.audioTracks || [], prefs.preferredAudioLanguages, {
+    selectAllMatching: prefs.selectAllPreferredAudio !== false,
+  });
+  const pickedSubs = pickPreferredTracks(target.subtitleTracks || [], prefs.preferredSubtitleLanguages, {
+    selectAllMatching: prefs.selectAllPreferredSubtitles !== false,
+  });
   const job = {
     container,
     filename: currentState?.suggestedFilename || 'stream',
     connections: currentState?.settings?.connections || 8,
     headers: target.headers || {},
     video: { url: best?.url || target.url, type: best?.type || target.streamType || 'progressive', initUrl: best?.initUrl, segments: best?.segments, drm: target.drm },
-    audio: target.audioTracks || [],
-    subtitles: target.subtitleTracks || [],
+    audio: pickedAudio,
+    subtitles: pickedSubs,
   };
   const res = await api.runtime.sendMessage({ type: 'startDownload', job });
   setStatus(res?.ok ? `Queued ${job.filename}.${container}` : `Error: ${res?.error || 'failed'}`);

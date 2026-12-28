@@ -1,6 +1,7 @@
 // Full track picker and concurrent download queue manager (live + demo mode).
 import { LANGUAGES, normalizeIso639, formatLanguageOption } from '../domain/languages.js';
 import { normalizeSegmentBars } from '../domain/progress.js';
+import { DEFAULT_PREFERENCES, pickPreferredVariant, pickPreferredTracks } from '../domain/preferences.js';
 
 const api = (globalThis.browser?.runtime?.id ? globalThis.browser : null)
   || (globalThis.chrome?.runtime?.id ? globalThis.chrome : null);
@@ -67,6 +68,7 @@ const DEMO_DATA = {
 };
 
 let activeStream = null;
+let userPreferences = DEFAULT_PREFERENCES;
 
 function fmtRate(bps) {
   if (!bps) return '0 B/s';
@@ -130,6 +132,14 @@ function renderTracks(stream) {
     ? stream.variants
     : (stream?.url ? [{ id: 'direct', width: 0, height: 0, bandwidth: 0, codecs: stream.streamType, url: stream.url }] : []);
 
+  const bestVariant = pickPreferredVariant(variants, userPreferences);
+  const preferredAudios = new Set(pickPreferredTracks(stream?.audioTracks || [], userPreferences.preferredAudioLanguages, {
+    selectAllMatching: userPreferences.selectAllPreferredAudio !== false,
+  }));
+  const preferredSubs = new Set(pickPreferredTracks(stream?.subtitleTracks || [], userPreferences.preferredSubtitleLanguages, {
+    selectAllMatching: userPreferences.selectAllPreferredSubtitles !== false,
+  }));
+
   variants.forEach((v, i) => {
     const lbl = document.createElement('label');
     lbl.className = 'track-opt';
@@ -137,7 +147,7 @@ function renderTracks(stream) {
     inp.type = 'radio';
     inp.name = 'video';
     inp.value = String(i);
-    inp.checked = i === 0;
+    inp.checked = bestVariant ? v === bestVariant : i === 0;
     const text = document.createElement('span');
     text.textContent = v.height ? `${v.width}×${v.height}${v.frameRate ? ` @ ${v.frameRate}fps` : ''}` : 'Direct stream';
     const meta = document.createElement('span');
@@ -153,7 +163,7 @@ function renderTracks(stream) {
     const inp = document.createElement('input');
     inp.type = 'checkbox';
     inp.dataset.audioIdx = String(i);
-    inp.checked = Boolean(a.default || i < 2);
+    inp.checked = preferredAudios.size > 0 ? preferredAudios.has(a) : Boolean(a.default || i === 0);
     const text = document.createElement('span');
     text.textContent = a.name || `Audio ${i + 1}`;
     const info = document.createElement('span');
@@ -179,7 +189,7 @@ function renderTracks(stream) {
     const inp = document.createElement('input');
     inp.type = 'checkbox';
     inp.dataset.subIdx = String(i);
-    inp.checked = Boolean(s.default || i === 0);
+    inp.checked = preferredSubs.size > 0 ? preferredSubs.has(s) : Boolean(s.default || i === 0);
     const text = document.createElement('span');
     text.textContent = s.name || `Subtitle ${i + 1}`;
     const info = document.createElement('span');
@@ -281,6 +291,9 @@ async function initLive() {
   const streamUrl = qs.get('stream');
 
   const state = await api.runtime.sendMessage({ type: 'getTabState', tabId });
+  if (state?.settings?.preferences) {
+    userPreferences = { ...DEFAULT_PREFERENCES, ...state.settings.preferences };
+  }
   document.getElementById('filename').value = state?.suggestedFilename || 'stream';
   document.getElementById('container').value = state?.settings?.defaultContainer || 'mkv';
   document.getElementById('connections').value = state?.settings?.connections || 8;

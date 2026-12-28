@@ -27,10 +27,40 @@
         <label for="g-patterns">Blocked URL patterns (one regex per line)</label>
         <textarea id="g-patterns" rows="3"></textarea>
       </div>
-      <div style="display:flex; gap:14px; align-items:center;">
+      <div style="display:flex; gap:14px; align-items:center; flex-wrap:wrap;">
         <label><input type="checkbox" id="g-hide-segs" checked> Hide raw segments when manifest present</label>
+        <label><input type="checkbox" id="g-req-video"> Require video</label>
+        <label><input type="checkbox" id="g-req-audio"> Require ≥ 1 audio stream</label>
         <label><input type="checkbox" id="g-hide-drm"> Hide DRM-protected streams</label>
         <button class="btn" id="save-global" style="margin-left:auto;">Save global defaults</button>
+      </div>
+    </div>
+
+    <div class="panel">
+      <h2>Filename Template &amp; Ordered Track Preferences</h2>
+      <div class="grid-2">
+        <div class="field">
+          <label for="pref-template">Filename template (tokens: {show}, {season}, {episode:00}, {title}, {resolution}, {vcodec}, {channels}, {ext})</label>
+          <input id="pref-template" type="text" placeholder="{show} - {season}x{episode:00} ({vcodec}).{channels}.{ext}">
+        </div>
+        <div class="field">
+          <label for="pref-res">Preferred resolutions (priority order, comma-separated)</label>
+          <input id="pref-res" type="text" placeholder="2160p, 1080p, 720p, 480p">
+        </div>
+      </div>
+      <div class="grid-2">
+        <div class="field">
+          <label for="pref-audio">Preferred audio languages (3-letter ISO 639-2 order)</label>
+          <input id="pref-audio" type="text" placeholder="deu, eng, jpn">
+        </div>
+        <div class="field">
+          <label for="pref-subs">Preferred subtitle languages (3-letter ISO 639-2 order)</label>
+          <input id="pref-subs" type="text" placeholder="deu, eng">
+        </div>
+      </div>
+      <div style="display:flex; gap:14px; align-items:center;">
+        <label><input type="checkbox" id="pref-clean" checked> Auto-clean release tags &amp; format clutter from filenames</label>
+        <button class="btn" id="save-prefs" style="margin-left:auto;">Save template &amp; preferences</button>
       </div>
     </div>
 

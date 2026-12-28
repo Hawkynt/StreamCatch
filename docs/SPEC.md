@@ -156,6 +156,8 @@ map of per-domain rules (`domains`), keyed by lowercase hostname or wildcard (`e
 | `blockedExtensions` | `string[]` | `["gif", "webp", "png", "jpg", "jpeg", "svg", "ico", "woff2"]` | Reject URLs ending in these extensions. |
 | `blockedUrlPatterns` | `string[]` | `["doubleclick\\.net", "googlesyndication", "/ads/", "adserver", "beacon", "pixel", "preroll"]` | Case-insensitive regular expressions (invalid regexes fall back to literal substring match); matching URLs are rejected. |
 | `hideSegmentsWhenManifestPresent` | `boolean` | `true` | Hide raw `segment` entries when the tab has at least one `hls` or `dash` manifest. |
+| `requireVideo` | `boolean` | `false` | When `true`, reject audio-only and subtitle-only candidates. |
+| `requireAudio` | `boolean` | `false` | When `true`, reject streams known to have no audio track (neither muxed audio nor separate audio renditions). |
 | `hideDrm` | `boolean` | `false` | When `false` (default), DRM streams stay visible with a `DRM (unsupported)` badge so the owner knows why a stream cannot be saved; when `true`, they are hidden. |
 
 ### 4.2 Domain matching and inheritance
@@ -200,11 +202,33 @@ priority titles or fallback) if, case-insensitively:
 - it is purely numeric (`^\d+$`), or a hex/alphanumeric token of length ≥ 12 with no spaces and high
   digit/hex ratio (e.g. `seg_00042`, `a9f4c28e11b0d7e3`, `v1_720p_93847123`).
 
-### 5.3 Cross-platform sanitization and templates
+### 5.3 Cross-platform sanitization, title cleaning and templates
 
-- Template tokens: `{title}`, `{domain}`, `{resolution}` (e.g. `1080p`), `{date}` (`YYYY-MM-DD`).
-  Empty optional tokens collapse surrounding brackets/spaces cleanly (e.g. `"{title} [{resolution}]"`
-  with no resolution becomes `"{title}"`).
+- Optional **title cleaning** (`cleanTitle`, enabled by default): strips common release/format clutter
+  such as bracketed tags (`[1080p]`, `[SubGroup]`), technical tokens (`x264`, `x265`, `HEVC`, `AV1`,
+  `WEB-DL`, `WEBRip`, `BluRay`, `HDTV`, `DDP5.1`, `AAC`, `10bit`), trailing `-GroupName` suffixes,
+  and dot/underscore word separators.
+- Generic episode metadata parser extracts `{show}`, `{season}` and `{episode}` from standard
+  patterns in titles or URLs (`S04E01`, `4x01`, `Season 4 Episode 1`, `Staffel 4 Episode 1`,
+  `/season-4/episode-1`).
+- Template tokens: `{title}`, `{show}`, `{season}`, `{episode}`, `{domain}`, `{resolution}` (e.g.
+  `1080p`), `{vcodec}` (normalized e.g. `h264`, `hevc`, `av1`, `vp9`), `{acodec}` (`aac`, `opus`,
+  `ac3`, `eac3`), `{channels}` (e.g. `5.1`, `2.0`), `{lang}` (3-letter ISO 639-2), `{date}`
+  (`YYYY-MM-DD`), and optional trailing `{ext}` (container extension, stripped from basename before
+  muxing so extensions are never doubled).
+- Numeric zero-padding specifiers (`{episode:00}` -> `01`, `{season:00}` -> `04`) are supported.
+  Empty optional tokens collapse surrounding brackets/parentheses/dots cleanly (e.g.
+  `"{title} [{resolution}]"` with no resolution becomes `"{title}"`).
+
+### 5.4 Ordered track preferences
+
+- Stored in `storage.local` (`settings.preferences`):
+  - `preferredResolutions`: ordered list (default `["2160p", "1080p", "720p", "480p"]`); selects the
+    first matching video variant height, falling back to the highest available variant.
+  - `preferredAudioLanguages`: ordered 3-letter ISO 639-2 list (default `["deu", "eng"]`); auto-selects
+    matching audio tracks in priority order (or all matching tracks when `selectAllPreferredAudio` is
+    enabled).
+  - `preferredSubtitleLanguages`: ordered 3-letter ISO 639-2 list (default `["deu", "eng"]`).
 - Illegal filesystem characters (`< > : " / \ | ? *` and ASCII control chars `0x00–0x1F`) are
   replaced with a single space or `-`; consecutive whitespace collapses to one space; leading/trailing
   dots and spaces are stripped (Windows requirement).

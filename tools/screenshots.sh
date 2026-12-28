@@ -21,4 +21,4 @@ shoot() { # name width height
 mkdir -p "$root/screenshots"
 shoot popup 380 430
 shoot manager 960 520
-shoot filters 960 630
+shoot filters 960 800

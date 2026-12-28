@@ -18,6 +18,8 @@ export const DEFAULT_GLOBAL_FILTER = Object.freeze({
     'preroll',
   ],
   hideSegmentsWhenManifestPresent: true,
+  requireVideo: false,
+  requireAudio: false,
   hideDrm: false,
 });
 
@@ -125,6 +127,26 @@ export function evaluateFilter(candidate, rule, context = {}) {
       accepted: false,
       reason: `below minimum duration (${Math.round(candidate.durationSeconds)}s < ${r.minDurationSeconds}s)`,
     };
+  }
+
+  if (r.requireVideo) {
+    if (streamType === 'audio' || streamType === 'subtitle' || candidate.hasVideo === false) {
+      return { accepted: false, reason: 'requires a video stream' };
+    }
+  }
+
+  if (r.requireAudio) {
+    const audioList = Array.isArray(candidate.audioTracks) ? candidate.audioTracks : [];
+    const variants = Array.isArray(candidate.variants) ? candidate.variants : [];
+    const hasAudioCodec = (codecs) => /(?:mp4a|aac|opus|ac-?3|ec-?3|vorbis|flac|mp3)/i.test(String(codecs || ''));
+    const hasSeparateAudio = audioList.length > 0;
+    const hasMuxedAudio = variants.some((v) => v.hasAudio === true || hasAudioCodec(v.codecs));
+    const explicitlyNoAudio = candidate.hasAudio === false
+      || (variants.length > 0 && !hasSeparateAudio && !hasMuxedAudio && variants.every((v) => v.hasAudio === false || Boolean(v.codecs)));
+
+    if (streamType === 'subtitle' || explicitlyNoAudio) {
+      return { accepted: false, reason: 'requires at least one audio stream alongside video' };
+    }
   }
 
   return { accepted: true, reason: null };

@@ -110,3 +110,65 @@ test('evaluateFilter does not block disguised extensions when stream was confirm
   };
   assert.equal(evaluateFilter(realPng, DEFAULT_GLOBAL_FILTER, {}).accepted, false);
 });
+
+test('evaluateFilter enforces compound rules like only HLS video with at least one audio stream', () => {
+  const hlsWithAudioRule = {
+    ...DEFAULT_GLOBAL_FILTER,
+    allowedTypes: ['hls'],
+    requireVideo: true,
+    requireAudio: true,
+  };
+
+  // HLS video with separate audio track -> accepted
+  assert.equal(
+    evaluateFilter(
+      {
+        url: 'https://cdn.example/master.m3u8',
+        streamType: 'hls',
+        variants: [{ width: 1920, height: 1080, codecs: 'avc1.64002a' }],
+        audioTracks: [{ language: 'deu', url: 'https://cdn.example/de.m3u8' }],
+      },
+      hlsWithAudioRule,
+      {},
+    ).accepted,
+    true,
+  );
+
+  // HLS video with muxed audio codec -> accepted
+  assert.equal(
+    evaluateFilter(
+      {
+        url: 'https://cdn.example/muxed.m3u8',
+        streamType: 'hls',
+        variants: [{ width: 1920, height: 1080, codecs: 'avc1.64002a,mp4a.40.2' }],
+        audioTracks: [],
+      },
+      hlsWithAudioRule,
+      {},
+    ).accepted,
+    true,
+  );
+
+  // Video-only HLS (no separate audio, no audio codec, hasAudio=false) -> rejected
+  const mutedHls = evaluateFilter(
+    {
+      url: 'https://cdn.example/video-only.m3u8',
+      streamType: 'hls',
+      variants: [{ width: 1920, height: 1080, codecs: 'avc1.64002a', hasAudio: false }],
+      audioTracks: [],
+    },
+    hlsWithAudioRule,
+    {},
+  );
+  assert.equal(mutedHls.accepted, false);
+  assert.match(mutedHls.reason, /audio/i);
+
+  // Audio-only stream -> rejected by requireVideo / allowedTypes
+  const audioOnly = evaluateFilter(
+    { url: 'https://cdn.example/a.m4a', streamType: 'audio', sizeBytes: 5_000_000 },
+    { ...DEFAULT_GLOBAL_FILTER, requireVideo: true },
+    {},
+  );
+  assert.equal(audioOnly.accepted, false);
+  assert.match(audioOnly.reason, /video/i);
+});

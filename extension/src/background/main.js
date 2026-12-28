@@ -13,8 +13,16 @@ const DEFAULT_SETTINGS = {
   port: DEFAULT_PORT,
   defaultContainer: 'mkv',
   filenameTemplate: '{title}',
+  cleanTitle: true,
   connections: 8,
   useExtractor: true,
+  preferences: {
+    preferredResolutions: ['2160p', '1080p', '720p', '480p'],
+    preferredAudioLanguages: ['deu', 'eng'],
+    preferredSubtitleLanguages: ['deu', 'eng'],
+    selectAllPreferredAudio: true,
+    selectAllPreferredSubtitles: true,
+  },
 };
 
 const tabStreams = new Map(); // tabId -> Map<normalizedUrl, candidate>
@@ -514,10 +522,21 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         }
 
         const evalRes = await evaluateTabStreams(tab.id, tab.url || '');
+        const primary = evalRes.accepted[0];
+        const primaryVar = primary?.variants?.[0];
+        const primaryAud = primary?.audioTracks?.[0];
         const suggestedFilename = deriveFilename({
           pageMeta,
           tabTitle: tab.title || '',
-          url: evalRes.accepted[0]?.url || tab.url || '',
+          pageUrl: tab.url || '',
+          url: primary?.url || tab.url || '',
+          resolution: primaryVar?.height ? `${primaryVar.height}p` : '',
+          vcodec: primaryVar?.codecs || '',
+          acodec: primaryAud?.codec || primaryVar?.codecs || '',
+          channels: primaryAud?.channels || '',
+          lang: primaryAud?.language || '',
+          container: settings.defaultContainer || 'mkv',
+          cleanTitle: settings.cleanTitle !== false,
           domain: evalRes.host,
           template: settings.filenameTemplate,
         });

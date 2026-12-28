@@ -14,6 +14,13 @@ const DEMO_CONFIG = {
 };
 
 let config = structuredClone(DEMO_CONFIG);
+let prefs = {
+  filenameTemplate: '{show} - {season}x{episode:00} ({vcodec}).{channels}.{ext}',
+  cleanTitle: true,
+  preferredResolutions: ['2160p', '1080p', '720p', '480p'],
+  preferredAudioLanguages: ['deu', 'eng'],
+  preferredSubtitleLanguages: ['deu', 'eng'],
+};
 
 function render() {
   const g = config.global;
@@ -21,7 +28,15 @@ function render() {
   document.getElementById('g-min-dur').value = g.minDurationSeconds || 0;
   document.getElementById('g-patterns').value = (g.blockedUrlPatterns || []).join('\n');
   document.getElementById('g-hide-segs').checked = g.hideSegmentsWhenManifestPresent !== false;
+  document.getElementById('g-req-video').checked = Boolean(g.requireVideo);
+  document.getElementById('g-req-audio').checked = Boolean(g.requireAudio);
   document.getElementById('g-hide-drm').checked = Boolean(g.hideDrm);
+
+  document.getElementById('pref-template').value = prefs.filenameTemplate || '{title}';
+  document.getElementById('pref-clean').checked = prefs.cleanTitle !== false;
+  document.getElementById('pref-res').value = (prefs.preferredResolutions || []).join(', ');
+  document.getElementById('pref-audio').value = (prefs.preferredAudioLanguages || []).join(', ');
+  document.getElementById('pref-subs').value = (prefs.preferredSubtitleLanguages || []).join(', ');
 
   const tbody = document.getElementById('domain-rows');
   tbody.innerHTML = '';
@@ -63,9 +78,39 @@ document.getElementById('save-global').addEventListener('click', async () => {
     minDurationSeconds: Math.max(0, parseInt(document.getElementById('g-min-dur').value, 10) || 0),
     blockedUrlPatterns: document.getElementById('g-patterns').value.split('\n').map((s) => s.trim()).filter(Boolean),
     hideSegmentsWhenManifestPresent: document.getElementById('g-hide-segs').checked,
+    requireVideo: document.getElementById('g-req-video').checked,
+    requireAudio: document.getElementById('g-req-audio').checked,
     hideDrm: document.getElementById('g-hide-drm').checked,
   };
   await persist('Saved global filter defaults.');
+});
+
+document.getElementById('save-prefs').addEventListener('click', async () => {
+  const splitList = (id) => document.getElementById(id).value.split(',').map((s) => s.trim()).filter(Boolean);
+  prefs = {
+    filenameTemplate: document.getElementById('pref-template').value.trim() || '{title}',
+    cleanTitle: document.getElementById('pref-clean').checked,
+    preferredResolutions: splitList('pref-res'),
+    preferredAudioLanguages: splitList('pref-audio'),
+    preferredSubtitleLanguages: splitList('pref-subs'),
+  };
+  if (api) {
+    await api.runtime.sendMessage({
+      type: 'saveSettings',
+      settings: {
+        filenameTemplate: prefs.filenameTemplate,
+        cleanTitle: prefs.cleanTitle,
+        preferences: {
+          preferredResolutions: prefs.preferredResolutions,
+          preferredAudioLanguages: prefs.preferredAudioLanguages,
+          preferredSubtitleLanguages: prefs.preferredSubtitleLanguages,
+          selectAllPreferredAudio: true,
+          selectAllPreferredSubtitles: true,
+        },
+      },
+    });
+  }
+  document.getElementById('status').textContent = 'Saved filename template & ordered track preferences.';
 });
 
 document.getElementById('add-domain').addEventListener('click', async () => {
@@ -82,8 +127,20 @@ document.getElementById('add-domain').addEventListener('click', async () => {
 });
 
 if (api) {
-  api.runtime.sendMessage({ type: 'getFilterConfig' }).then((res) => {
-    if (res?.ok && res.filterConfig) config = res.filterConfig;
+  Promise.all([
+    api.runtime.sendMessage({ type: 'getFilterConfig' }),
+    api.runtime.sendMessage({ type: 'getTabState' }),
+  ]).then(([fRes, tRes]) => {
+    if (fRes?.ok && fRes.filterConfig) config = fRes.filterConfig;
+    if (tRes?.settings) {
+      prefs = {
+        filenameTemplate: tRes.settings.filenameTemplate || '{title}',
+        cleanTitle: tRes.settings.cleanTitle !== false,
+        preferredResolutions: tRes.settings.preferences?.preferredResolutions || ['2160p', '1080p', '720p', '480p'],
+        preferredAudioLanguages: tRes.settings.preferences?.preferredAudioLanguages || ['deu', 'eng'],
+        preferredSubtitleLanguages: tRes.settings.preferences?.preferredSubtitleLanguages || ['deu', 'eng'],
+      };
+    }
     render();
   });
 } else {
