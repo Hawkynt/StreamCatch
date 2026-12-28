@@ -3,6 +3,7 @@ import { classifyStream, extractRelevantHeaders, parseContentRangeTotal, normali
 import { sniffManifestText } from '../domain/manifests.js';
 import { DEFAULT_GLOBAL_FILTER, resolveEffectiveFilter, evaluateFilter } from '../domain/filters.js';
 import { deriveFilename } from '../domain/naming.js';
+import { computeBadgeState, isDocumentNavigation } from '../domain/badge.js';
 import { COMPANION_HEADER, DEFAULT_PORT, validateDownloadJob } from '../domain/protocol.js';
 
 const api = globalThis.browser ?? globalThis.chrome;
@@ -17,8 +18,66 @@ const DEFAULT_SETTINGS = {
 };
 
 const tabStreams = new Map(); // tabId -> Map<normalizedUrl, candidate>
+const tabUrls = new Map(); // tabId -> last known URL
 const pendingHeaders = new Map(); // requestId -> relevantHeaders
 let autostartPromise = null;
+let hydratePromise = null;
+
+function sessionKey(tabId) {
+  return `tabStreams_${tabId}`;
+}
+
+async function persistTab(tabId) {
+  if (!api.storage?.session) return;
+  try {
+    await ensureHydrated();
+    const bucket = tabStreams.get(tabId);
+    if (!bucket || bucket.size === 0) {
+      await api.storage.session.remove(sessionKey(tabId));
+    } else {
+      await api.storage.session.set({
+        [sessionKey(tabId)]: {
+          url: tabUrls.get(tabId) || '',
+          items: [...bucket.entries()],
+        },
+      });
+    }
+  } catch {
+    // ignore storage quota/unavailable errors
+  }
+}
+
+async function ensureHydrated() {
+  if (!api.storage?.session) return;
+  if (!hydratePromise) {
+    hydratePromise = (async () => {
+      try {
+        const all = await api.storage.session.get(null);
+        for (const [k, v] of Object.entries(all || {})) {
+          if (!k.startsWith('tabStreams_') || !v || !Array.isArray(v.items)) continue;
+          const tabId = parseInt(k.slice('tabStreams_'.length), 10);
+          if (!Number.isInteger(tabId) || tabId < 0) continue;
+          let bucket = tabStreams.get(tabId);
+          if (!bucket) {
+            bucket = new Map();
+            tabStreams.set(tabId, bucket);
+          }
+          for (const [urlKey, item] of v.items) {
+            if (!bucket.has(urlKey)) bucket.set(urlKey, item);
+          }
+          if (v.url && !tabUrls.has(tabId)) {
+            tabUrls.set(tabId, v.url);
+          }
+        }
+      } catch {
+        // ignore
+      }
+    })();
+  }
+  await hydratePromise;
+}
+
+void ensureHydrated();
 
 async function ensureCompanionAutostart(port) {
   if (!api.runtime?.sendNativeMessage) return { ok: false, error: 'nativeMessaging unavailable' };
@@ -125,10 +184,12 @@ function recordCandidate(tabId, entry) {
       lastSeen: now,
     });
   }
+  void persistTab(tabId);
   void updateTabBadge(tabId);
 }
 
 async function evaluateTabStreams(tabId, tabUrl) {
+  await ensureHydrated();
   const bucket = tabStreams.get(tabId);
   const all = bucket ? [...bucket.values()] : [];
   const cfg = await getFilterConfig();
@@ -150,15 +211,48 @@ async function evaluateTabStreams(tabId, tabUrl) {
 
 async function updateTabBadge(tabId) {
   try {
+    await ensureHydrated();
     const tab = await api.tabs.get(tabId);
     if (!tab?.url) return;
+    tabUrls.set(tabId, tab.url);
     const { accepted } = await evaluateTabStreams(tabId, tab.url);
-    const count = accepted.filter((c) => !c.drm).length;
-    await api.action.setBadgeText({ tabId, text: count > 0 ? String(count) : '' });
-    await api.action.setBadgeBackgroundColor({ tabId, color: '#0EA5E9' });
+    const badge = computeBadgeState(accepted);
+    await api.action.setBadgeText({ tabId, text: badge.text });
+    await api.action.setBadgeBackgroundColor({ tabId, color: badge.color });
+    if (api.action.setBadgeTextColor) {
+      await api.action.setBadgeTextColor({ tabId, color: badge.textColor }).catch(() => {});
+    }
+    if (api.action.setTitle) {
+      await api.action.setTitle({ tabId, title: badge.title }).catch(() => {});
+    }
   } catch {
     // tab closed or restricted
   }
+}
+
+async function scanTabDomAndBadge(tabId, url) {
+  if (!url || !/^https?:\/\//i.test(url)) return;
+  const pageMeta = await probePageDom(tabId);
+  if (pageMeta?.media) {
+    for (const m of pageMeta.media) {
+      const cls = classifyStream(m.url, m.contentType || '');
+      if (cls) recordCandidate(tabId, { url: m.url, ...cls, durationSeconds: m.durationSeconds || 0 });
+    }
+  }
+  if (pageMeta?.tracks) {
+    for (const t of pageMeta.tracks) {
+      if (t.url) {
+        recordCandidate(tabId, {
+          url: t.url,
+          streamType: 'subtitle',
+          extension: 'vtt',
+          language: t.language || '',
+          title: t.label || t.language || 'Subtitles',
+        });
+      }
+    }
+  }
+  await updateTabBadge(tabId);
 }
 
 // Passive webRequest sniffing
@@ -239,13 +333,44 @@ if (api.webRequest) {
 
 api.tabs.onRemoved.addListener((tabId) => {
   tabStreams.delete(tabId);
+  tabUrls.delete(tabId);
+  void persistTab(tabId);
 });
 
-api.tabs.onUpdated.addListener((tabId, changeInfo) => {
+api.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   if (changeInfo.url) {
-    tabStreams.delete(tabId);
-    void api.action.setBadgeText({ tabId, text: '' }).catch(() => {});
+    const prev = tabUrls.get(tabId);
+    tabUrls.set(tabId, changeInfo.url);
+    if (isDocumentNavigation(prev, changeInfo.url)) {
+      tabStreams.delete(tabId);
+      void persistTab(tabId);
+      void api.action.setBadgeText({ tabId, text: '' }).catch(() => {});
+    } else {
+      void updateTabBadge(tabId);
+    }
   }
+  if (changeInfo.status === 'complete' && tab?.url) {
+    tabUrls.set(tabId, tab.url);
+    void scanTabDomAndBadge(tabId, tab.url);
+  }
+});
+
+api.tabs.onActivated.addListener(({ tabId }) => {
+  void (async () => {
+    await ensureHydrated();
+    try {
+      const tab = await api.tabs.get(tabId);
+      if (!tab?.url) return;
+      const bucket = tabStreams.get(tabId);
+      if (!bucket || bucket.size === 0) {
+        await scanTabDomAndBadge(tabId, tab.url);
+      } else {
+        await updateTabBadge(tabId);
+      }
+    } catch {
+      // ignore
+    }
+  })();
 });
 
 async function registerManifestSniffers() {
@@ -472,9 +597,16 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       case 'getFilterConfig':
         return { ok: true, filterConfig: await getFilterConfig() };
 
-      case 'saveFilterConfig':
+      case 'saveFilterConfig': {
         await api.storage.local.set({ filterConfig: msg.filterConfig });
+        try {
+          const allTabs = await api.tabs.query({});
+          await Promise.all(allTabs.map((t) => updateTabBadge(t.id)));
+        } catch {
+          // ignore
+        }
         return { ok: true };
+      }
 
       case 'saveSettings': {
         const cur = await getSettings();
