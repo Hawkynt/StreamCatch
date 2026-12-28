@@ -869,70 +869,79 @@ class MultiHostDownloader:
         done_bytes = len(init_bytes)
         done_segs = 0
         total_segs = len(segments)
-        seg_states = ["pending"] * total_segs
+        num_parts = min(conns, max(1, total_segs))
+        partitions: List[Tuple[int, int]] = []
+        for p in range(num_parts):
+            lo = (p * total_segs) // num_parts
+            hi = ((p + 1) * total_segs) // num_parts
+            if hi > lo:
+                partitions.append((lo, hi))
+
+        part_done = [0] * len(partitions)
+        part_state = ["pending"] * len(partitions)
         prog_lock = threading.Lock()
 
-        def emit_seg_bins_locked() -> None:
+        def emit_part_states_locked() -> None:
             if not on_segments or total_segs == 0:
                 return
-            bins = min(64, total_segs)
             out = []
-            for b in range(bins):
-                lo = (b * total_segs) // bins
-                hi = max(lo + 1, ((b + 1) * total_segs) // bins)
-                sl = seg_states[lo:hi]
-                d_cnt = sum(1 for st in sl if st == "done")
-                has_err = any(st == "error" for st in sl)
-                has_act = any(st == "active" for st in sl)
-                state = "error" if has_err else ("done" if d_cnt == len(sl) else ("active" if has_act or d_cnt > 0 else "pending"))
+            for p_idx, (lo, hi) in enumerate(partitions):
+                count = max(1, hi - lo)
                 out.append({
-                    "start": round(b / bins, 6),
-                    "span": round(1.0 / bins, 6),
-                    "done": round(d_cnt / len(sl), 4),
-                    "state": state,
+                    "start": round(lo / total_segs, 6),
+                    "span": round(count / total_segs, 6),
+                    "done": round(min(1.0, part_done[p_idx] / count), 4),
+                    "state": part_state[p_idx],
                 })
             on_segments(out)
 
         with prog_lock:
-            emit_seg_bins_locked()
+            emit_part_states_locked()
 
-        def fetch_one(idx: int, seg: Dict[str, Any]) -> None:
+        def run_partition(p_idx: int, lo: int, hi: int) -> None:
             nonlocal done_bytes, done_segs
             with prog_lock:
-                seg_states[idx] = "active"
-                emit_seg_bins_locked()
-            byte_range: Optional[Tuple[int, int]] = None
-            if seg.get("byteRange"):
-                br = seg["byteRange"]
-                if "@" in br:
-                    length_s, off_s = br.split("@", 1)
-                    off = int(off_s)
-                    byte_range = (off, off + int(length_s) - 1)
-            try:
-                raw, _ = self.fetch_bytes(seg["url"], headers=headers, byte_range=byte_range, cancel_event=cancel_event)
-                key_info = seg.get("key")
-                if key_info and key_info.get("method") == "AES-128" and key_info.get("uri"):
-                    key_bytes = get_key(key_info["uri"])
-                    iv_bytes = parse_hls_iv(key_info.get("iv"), seg.get("sequence", idx))
-                    raw = aes128_cbc_decrypt(raw, key_bytes, iv_bytes)
-            except Exception:
+                part_state[p_idx] = "active"
+                emit_part_states_locked()
+            for idx in range(lo, hi):
+                if cancel_event and cancel_event.is_set():
+                    raise CancelledError("download cancelled")
+                seg = segments[idx]
+                byte_range: Optional[Tuple[int, int]] = None
+                if seg.get("byteRange"):
+                    br = seg["byteRange"]
+                    if "@" in br:
+                        length_s, off_s = br.split("@", 1)
+                        off = int(off_s)
+                        byte_range = (off, off + int(length_s) - 1)
+                try:
+                    raw, _ = self.fetch_bytes(seg["url"], headers=headers, byte_range=byte_range, cancel_event=cancel_event)
+                    key_info = seg.get("key")
+                    if key_info and key_info.get("method") == "AES-128" and key_info.get("uri"):
+                        key_bytes = get_key(key_info["uri"])
+                        iv_bytes = parse_hls_iv(key_info.get("iv"), seg.get("sequence", idx))
+                        raw = aes128_cbc_decrypt(raw, key_bytes, iv_bytes)
+                except Exception:
+                    with prog_lock:
+                        part_state[p_idx] = "error"
+                        emit_part_states_locked()
+                    raise
+                part = dest.parent / f"{dest.name}.seg_{idx:06d}.part"
+                part.write_bytes(raw)
                 with prog_lock:
-                    seg_states[idx] = "error"
-                    emit_seg_bins_locked()
-                raise
-            part = dest.parent / f"{dest.name}.seg_{idx:06d}.part"
-            part.write_bytes(raw)
+                    part_paths[idx] = part
+                    part_done[p_idx] += 1
+                    done_bytes += len(raw)
+                    done_segs += 1
+                    if on_progress:
+                        on_progress(done_bytes, 0, done_segs, total_segs)
+                    emit_part_states_locked()
             with prog_lock:
-                part_paths[idx] = part
-                seg_states[idx] = "done"
-                done_bytes += len(raw)
-                done_segs += 1
-                if on_progress:
-                    on_progress(done_bytes, 0, done_segs, total_segs)
-                emit_seg_bins_locked()
+                part_state[p_idx] = "done"
+                emit_part_states_locked()
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(conns, max(1, total_segs))) as pool:
-            futs = [pool.submit(fetch_one, idx, seg) for idx, seg in enumerate(segments)]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(partitions))) as pool:
+            futs = [pool.submit(run_partition, p_idx, lo, hi) for p_idx, (lo, hi) in enumerate(partitions)]
             for f in concurrent.futures.as_completed(futs):
                 f.result()
 

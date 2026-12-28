@@ -71,6 +71,7 @@ let activeStream = null;
 let userPreferences = DEFAULT_PREFERENCES;
 let allOpenTabs = [];
 let lastJobs = [];
+const selectedJobIds = new Set();
 
 function switchPane(paneId) {
   for (const btn of document.querySelectorAll('.tabs button')) {
@@ -219,7 +220,7 @@ function renderTracks(stream) {
   }
 }
 
-function renderJobsInto(box, jobs) {
+function renderJobsInto(box, jobs, withCheckboxes = false) {
   if (!box) return;
   box.innerHTML = '';
   if (!jobs?.length) {
@@ -233,9 +234,21 @@ function renderJobsInto(box, jobs) {
       ? 100
       : (j.totalBytes > 0 ? Math.min(100, Math.round((j.bytesDownloaded / j.totalBytes) * 100))
         : (j.segmentsTotal > 0 ? Math.min(100, Math.round((j.segmentsDone / j.segmentsTotal) * 100)) : 0));
+    const isActive = ['queued', 'probing', 'downloading', 'recording', 'muxing'].includes(j.state);
 
     const top = document.createElement('div');
     top.className = 'top';
+    if (withCheckboxes) {
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.dataset.jobSelectId = j.id;
+      cb.checked = selectedJobIds.has(j.id);
+      cb.onchange = () => {
+        if (cb.checked) selectedJobIds.add(j.id);
+        else selectedJobIds.delete(j.id);
+      };
+      top.appendChild(cb);
+    }
     const name = document.createElement('span');
     name.className = 'name';
     name.textContent = `${j.filename}.${j.container}`;
@@ -255,10 +268,10 @@ function renderJobsInto(box, jobs) {
       };
       top.appendChild(stopBtn);
     }
-    if (j.state === 'queued' || j.state === 'downloading' || j.state === 'recording') {
+    if (isActive) {
       const cancelBtn = document.createElement('button');
       cancelBtn.className = 'btn sm danger';
-      cancelBtn.textContent = 'Cancel';
+      cancelBtn.textContent = 'Abort';
       cancelBtn.onclick = async () => {
         if (!api) return;
         await api.runtime.sendMessage({ type: 'cancelJob', jobId: j.id });
@@ -266,6 +279,18 @@ function renderJobsInto(box, jobs) {
         if (r?.ok) renderJobs(r.jobs);
       };
       top.appendChild(cancelBtn);
+    } else {
+      const remBtn = document.createElement('button');
+      remBtn.className = 'btn sm secondary';
+      remBtn.textContent = 'Remove';
+      remBtn.onclick = async () => {
+        if (!api) return;
+        selectedJobIds.delete(j.id);
+        await api.runtime.sendMessage({ type: 'deleteJob', jobId: j.id });
+        const r = await api.runtime.sendMessage({ type: 'getJobs' });
+        if (r?.ok) renderJobs(r.jobs);
+      };
+      top.appendChild(remBtn);
     }
     row.appendChild(top);
 
@@ -277,7 +302,7 @@ function renderJobsInto(box, jobs) {
       slot.className = 'seg-slot';
       slot.style.left = `${sb.leftPct}%`;
       slot.style.width = `${sb.widthPct}%`;
-      slot.title = `Segment ${sb.index + 1}: ${Math.round(sb.fillPct)}% (${sb.state})`;
+      slot.title = `Part ${sb.index + 1}: ${Math.round(sb.fillPct)}% (${sb.state})`;
       const fill = document.createElement('span');
       fill.className = `seg-fill ${sb.state}`;
       fill.style.width = `${sb.fillPct}%`;
@@ -302,10 +327,14 @@ function renderJobsInto(box, jobs) {
 
 function renderJobs(jobs) {
   lastJobs = jobs || [];
+  const validIds = new Set(lastJobs.map((j) => j.id));
+  for (const id of [...selectedJobIds]) {
+    if (!validIds.has(id)) selectedJobIds.delete(id);
+  }
   const cnt = document.getElementById('jobs-count');
   if (cnt) cnt.textContent = String(lastJobs.length);
-  renderJobsInto(document.getElementById('jobs'), lastJobs);
-  renderJobsInto(document.getElementById('jobs-full'), lastJobs);
+  renderJobsInto(document.getElementById('jobs'), lastJobs, false);
+  renderJobsInto(document.getElementById('jobs-full'), lastJobs, true);
 }
 
 function renderAllTabs(tabs) {
@@ -436,6 +465,51 @@ document.getElementById('batch-download')?.addEventListener('click', async () =>
   statusEl.textContent = `Queued ${queued} download(s) from selected tabs.`;
   const jobsRes = await api.runtime.sendMessage({ type: 'getJobs' });
   if (jobsRes?.ok) renderJobs(jobsRes.jobs);
+});
+
+document.getElementById('dl-select-all')?.addEventListener('click', () => {
+  if (selectedJobIds.size === lastJobs.length && lastJobs.length > 0) {
+    selectedJobIds.clear();
+  } else {
+    for (const j of lastJobs) selectedJobIds.add(j.id);
+  }
+  renderJobs(lastJobs);
+});
+
+document.getElementById('dl-abort-selected')?.addEventListener('click', async () => {
+  if (!api) return;
+  for (const j of lastJobs) {
+    if (selectedJobIds.has(j.id) && ['queued', 'probing', 'downloading', 'recording', 'muxing'].includes(j.state)) {
+      await api.runtime.sendMessage({ type: 'cancelJob', jobId: j.id });
+    }
+  }
+  const r = await api.runtime.sendMessage({ type: 'getJobs' });
+  if (r?.ok) renderJobs(r.jobs);
+});
+
+document.getElementById('dl-remove-selected')?.addEventListener('click', async () => {
+  if (!api) return;
+  for (const j of lastJobs) {
+    if (!selectedJobIds.has(j.id)) continue;
+    if (['queued', 'probing', 'downloading', 'recording', 'muxing'].includes(j.state)) {
+      await api.runtime.sendMessage({ type: 'cancelJob', jobId: j.id });
+    }
+    await api.runtime.sendMessage({ type: 'deleteJob', jobId: j.id });
+    selectedJobIds.delete(j.id);
+  }
+  const r = await api.runtime.sendMessage({ type: 'getJobs' });
+  if (r?.ok) renderJobs(r.jobs);
+});
+
+document.getElementById('dl-abort-all')?.addEventListener('click', async () => {
+  if (!api) return;
+  for (const j of lastJobs) {
+    if (['queued', 'probing', 'downloading', 'recording', 'muxing'].includes(j.state)) {
+      await api.runtime.sendMessage({ type: 'cancelJob', jobId: j.id });
+    }
+  }
+  const r = await api.runtime.sendMessage({ type: 'getJobs' });
+  if (r?.ok) renderJobs(r.jobs);
 });
 
 document.getElementById('clear-finished')?.addEventListener('click', async () => {

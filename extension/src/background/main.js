@@ -31,8 +31,13 @@ const tabUrls = new Map(); // tabId -> last known URL
 const pendingHeaders = new Map(); // requestId -> relevantHeaders
 const autoQueuedUrls = new Set(); // normalized stream URLs already auto-queued
 const autoInFlight = new Set(); // normalized stream URLs currently being probed for auto-download
+const autoEvents = new Map(); // tabId -> { kind: 'queued'|'skipped'|'error', text, at }
 let autostartPromise = null;
 let hydratePromise = null;
+
+function setAutoEvent(tabId, kind, text) {
+  autoEvents.set(tabId, { kind, text, at: Date.now() });
+}
 
 function sessionKey(tabId) {
   return `tabStreams_${tabId}`;
@@ -234,7 +239,12 @@ async function maybeAutoDownload(tabId, normUrl) {
     hasManifest: evalPre.hasManifest,
     masterChildUrls: evalPre.masterChildUrls,
   }, autoQueuedUrls);
-  if (!preVerdict.auto) return;
+  if (!preVerdict.auto) {
+    if (preVerdict.reason && preVerdict.reason !== 'already queued' && preVerdict.reason !== 'auto-download disabled') {
+      setAutoEvent(tabId, 'skipped', `Auto skipped: ${preVerdict.reason}`);
+    }
+    return;
+  }
 
   autoInFlight.add(normUrl);
   try {
@@ -265,7 +275,10 @@ async function maybeAutoDownload(tabId, normUrl) {
       hasManifest: evalPost.hasManifest,
       masterChildUrls: evalPost.masterChildUrls,
     }, autoQueuedUrls);
-    if (!postVerdict.auto) return;
+    if (!postVerdict.auto) {
+      setAutoEvent(tabId, 'skipped', `Auto skipped: ${postVerdict.reason}`);
+      return;
+    }
 
     const settings = await getSettings();
     const prefs = {
@@ -315,18 +328,31 @@ async function maybeAutoDownload(tabId, normUrl) {
       subtitles: pickedSubs,
     };
     const check = validateDownloadJob(job);
-    if (!check.valid) return;
+    if (!check.valid) {
+      setAutoEvent(tabId, 'error', `Auto refused: ${check.error}`);
+      return;
+    }
 
     autoQueuedUrls.add(normUrl);
     await persistAutoQueued();
     await companionFetch('/jobs', { method: 'POST', body: JSON.stringify(job) });
     bucket.set(normUrl, mergeCandidate(candidate, { autoQueued: true }));
+    setAutoEvent(tabId, 'queued', `Auto-queued ${filename}.${container}`);
     void persistTab(tabId);
     void updateTabBadge(tabId);
-  } catch {
-    // companion offline or transient probe error — allow manual download
+  } catch (err) {
+    setAutoEvent(tabId, 'error', `Auto error: ${err?.message || String(err)}`);
   } finally {
     autoInFlight.delete(normUrl);
+  }
+}
+
+async function triggerAutoForTab(tabId) {
+  await ensureHydrated();
+  const bucket = tabStreams.get(tabId);
+  if (!bucket || bucket.size === 0) return;
+  for (const normUrl of bucket.keys()) {
+    await maybeAutoDownload(tabId, normUrl);
   }
 }
 
@@ -697,6 +723,7 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           tab: { id: tab.id, url: tab.url, title: tab.title },
           pageMeta,
           suggestedFilename,
+          autoEvent: autoEvents.get(tab.id) || null,
           ...evalRes,
           companion,
           settings,
@@ -799,6 +826,9 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         existing.autoDownload = Boolean(msg.enabled);
         cfg.domains[key] = existing;
         await api.storage.local.set({ filterConfig: cfg });
+        if (existing.autoDownload && Number.isInteger(msg.tabId)) {
+          void triggerAutoForTab(msg.tabId);
+        }
         return { ok: true, key, autoDownload: existing.autoDownload };
       }
 
@@ -822,6 +852,12 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         try {
           const allTabs = await api.tabs.query({});
           await Promise.all(allTabs.map((t) => updateTabBadge(t.id)));
+          for (const t of allTabs) {
+            if (t?.url && /^https?:\/\//i.test(t.url)) {
+              const eff = resolveEffectiveFilter(tabHost(t.url), msg.filterConfig);
+              if (eff.autoDownload) void triggerAutoForTab(t.id);
+            }
+          }
         } catch {
           // ignore
         }

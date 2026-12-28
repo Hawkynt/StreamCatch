@@ -224,6 +224,38 @@ table.rules th { color: var(--muted); font-weight: 600; }
   font-size: 11px;
 }
 .mini-queue:empty { display: none; }
+.popup-downloads {
+  border-top: 1px solid var(--line);
+  padding: 6px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 170px;
+  overflow: auto;
+  background: var(--card);
+}
+.popup-downloads:empty { display: none; }
+.popup-dl-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+.popup-dl-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--bg);
+}
+.popup-dl-card .top { display: flex; align-items: center; gap: 6px; font-size: 12px; }
+.popup-dl-card .name { flex: 1; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .tab-list { display: flex; flex-direction: column; gap: 8px; }
 .tab-row {
   display: flex;

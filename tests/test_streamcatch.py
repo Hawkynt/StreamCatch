@@ -939,6 +939,38 @@ class CompanionTests(unittest.TestCase):
             mock_srv.shutdown()
             mock_srv.server_close()
 
+    def test_hls_partitioned_segments_download_from_start_and_middle_concurrently(self):
+        import streamcatch
+
+        # 16 segments split across 4 workers -> partitions [0..4), [4..8), [8..12), [12..16)
+        routes = {}
+        expected = bytearray()
+        for i in range(16):
+            chunk = f"SEG-{i:02d}-".encode("utf-8") * 64
+            routes[f"/s{i:02d}.ts"] = (chunk, "video/mp2t")
+            expected.extend(chunk)
+
+        mock_srv, mock_url, _ = start_mock_server(routes)
+        snapshots = []
+        try:
+            segs = [{"sequence": i, "url": f"{mock_url}/s{i:02d}.ts"} for i in range(16)]
+            dest = self.work / "partitioned.ts"
+            dl = streamcatch.MultiHostDownloader(max_connections_per_job=4, max_connections_per_host=4)
+            dl.download_segments(segs, dest, connections=4, on_segments=lambda st: snapshots.append(st))
+            self.assertEqual(dest.read_bytes(), bytes(expected))
+            self.assertTrue(len(snapshots) >= 4)
+            # Final snapshot has 4 contiguous partitions starting at 0.0, 0.25, 0.5, 0.75
+            last = snapshots[-1]
+            self.assertEqual(len(last), 4)
+            self.assertEqual([s["start"] for s in last], [0.0, 0.25, 0.5, 0.75])
+            self.assertTrue(all(s["done"] == 1.0 and s["state"] == "done" for s in last))
+            # During execution, multiple partitions (start and middle/later) ran concurrently
+            had_concurrent = any(sum(1 for s in snap if s["state"] == "active") >= 2 for snap in snapshots)
+            self.assertTrue(had_concurrent, "expected start and middle partitions active simultaneously")
+        finally:
+            mock_srv.shutdown()
+            mock_srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

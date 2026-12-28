@@ -1,6 +1,7 @@
 // Toolbar popup controller (live extension mode + deterministic demo mode for screenshots).
 import { DEFAULT_PREFERENCES, pickPreferredVariant, pickPreferredTracks } from '../domain/preferences.js';
 import { deriveSimilarDomainRule } from '../domain/filters.js';
+import { normalizeSegmentBars } from '../domain/progress.js';
 
 const api = (globalThis.browser?.runtime?.id ? globalThis.browser : null)
   || (globalThis.chrome?.runtime?.id ? globalThis.chrome : null);
@@ -12,8 +13,23 @@ const DEMO_STATE = {
   effective: { matchedPattern: '*.example.org', minSizeBytes: 524288, minDurationSeconds: 15, minHeight: 240, autoDownload: true },
   companion: { ok: true, version: '0.1.0', ffmpeg: true, ytdlp: true, activeJobs: 2 },
   demoJobs: [
-    { id: 'j1', filename: 'Alpine Winter Documentary', state: 'downloading', speedBps: 18_400_000 },
-    { id: 'j2', filename: 'Episode 02', state: 'queued', speedBps: 0 },
+    {
+      id: 'j1',
+      filename: 'Alpine Winter Documentary',
+      container: 'mkv',
+      state: 'downloading',
+      bytesDownloaded: 312_000_000,
+      totalBytes: 480_000_000,
+      segmentsDone: 142,
+      segmentsTotal: 220,
+      speedBps: 18_400_000,
+      segmentStates: [
+        { start: 0.0, span: 0.25, done: 1.0, state: 'done' },
+        { start: 0.25, span: 0.25, done: 0.72, state: 'active' },
+        { start: 0.5, span: 0.25, done: 0.45, state: 'active' },
+        { start: 0.75, span: 0.25, done: 0.0, state: 'pending' },
+      ],
+    },
   ],
   settings: { port: 8770, defaultContainer: 'mkv', connections: 8 },
   accepted: [
@@ -163,23 +179,138 @@ function setStatus(msg) {
   document.getElementById('status').textContent = msg || '';
 }
 
-function renderMiniQueue(jobs) {
-  const el = document.getElementById('mini-queue');
-  if (!el) return;
+function fmtRate(bps) {
+  if (!bps) return '0 B/s';
+  if (bps >= 1048576) return `${(bps / 1048576).toFixed(1)} MiB/s`;
+  return `${Math.round(bps / 1024)} KiB/s`;
+}
+
+function renderPopupDownloads(jobs) {
+  const el = document.getElementById('popup-downloads');
+  const hdrCnt = document.getElementById('hdr-dl-count');
   const list = Array.isArray(jobs) ? jobs : [];
   const active = list.filter((j) => ['queued', 'probing', 'downloading', 'recording', 'muxing'].includes(j.state));
-  if (active.length === 0) {
+  if (hdrCnt) hdrCnt.textContent = String(active.length > 0 ? active.length : list.length);
+  if (!el) return;
+
+  const shown = active.length > 0 ? active.slice(0, 3) : list.slice(0, 2);
+  if (shown.length === 0) {
     el.innerHTML = '';
     return;
   }
-  const bps = active.reduce((acc, j) => acc + (j.speedBps || 0), 0);
-  const rate = bps >= 1048576 ? `${(bps / 1048576).toFixed(1)} MiB/s` : (bps > 0 ? `${Math.round(bps / 1024)} KiB/s` : 'starting…');
-  el.innerHTML = `<span class="badge">QUEUE</span><span>${active.length} active · ${rate}</span><span class="spacer"></span>`;
-  const btn = document.createElement('button');
-  btn.className = 'btn sm secondary';
-  btn.textContent = 'Open queue →';
-  btn.onclick = () => api?.runtime.sendMessage({ type: 'openManager', tabId: currentState?.tab?.id, view: 'downloads' });
-  el.appendChild(btn);
+
+  el.innerHTML = '';
+  const head = document.createElement('div');
+  head.className = 'popup-dl-head';
+  head.innerHTML = `<span>${active.length > 0 ? `Downloading (${active.length})` : 'Recent Downloads'}</span><span class="spacer"></span>`;
+  const finished = list.filter((j) => j.state === 'done' || j.state === 'failed' || j.state === 'cancelled');
+  if (finished.length > 0) {
+    const clearBtn = document.createElement('button');
+    clearBtn.className = 'btn sm secondary';
+    clearBtn.textContent = 'Clear';
+    clearBtn.title = 'Clear finished, failed and cancelled downloads';
+    clearBtn.onclick = async () => {
+      if (!api) return;
+      for (const fj of finished) {
+        await api.runtime.sendMessage({ type: 'deleteJob', jobId: fj.id });
+      }
+      pollPopupJobs();
+    };
+    head.appendChild(clearBtn);
+  }
+  const openBtn = document.createElement('button');
+  openBtn.className = 'btn sm secondary';
+  openBtn.textContent = 'Full queue →';
+  openBtn.onclick = () => api?.runtime.sendMessage({ type: 'openManager', tabId: currentState?.tab?.id, view: 'downloads' });
+  head.appendChild(openBtn);
+  el.appendChild(head);
+
+  for (const j of shown) {
+    const card = document.createElement('div');
+    card.className = 'popup-dl-card';
+    const pct = j.state === 'done'
+      ? 100
+      : (j.totalBytes > 0 ? Math.min(100, Math.round((j.bytesDownloaded / j.totalBytes) * 100))
+        : (j.segmentsTotal > 0 ? Math.min(100, Math.round((j.segmentsDone / j.segmentsTotal) * 100)) : 0));
+
+    const top = document.createElement('div');
+    top.className = 'top';
+    const name = document.createElement('span');
+    name.className = 'name';
+    name.textContent = `${j.filename}.${j.container || 'mkv'}`;
+    const b = document.createElement('span');
+    b.className = `badge ${j.state === 'done' ? 'mp4' : j.state === 'failed' ? 'drm' : j.state === 'recording' ? 'live' : ''}`;
+    b.textContent = j.state === 'recording' ? 'LIVE' : j.state;
+    top.append(name, b);
+
+    if (j.state === 'recording') {
+      const stopBtn = document.createElement('button');
+      stopBtn.className = 'btn sm';
+      stopBtn.textContent = 'Stop';
+      stopBtn.onclick = async () => {
+        if (!api) return;
+        await api.runtime.sendMessage({ type: 'stopJob', jobId: j.id });
+        pollPopupJobs();
+      };
+      top.appendChild(stopBtn);
+    }
+    if (j.state === 'queued' || j.state === 'downloading' || j.state === 'recording') {
+      const cancelBtn = document.createElement('button');
+      cancelBtn.className = 'btn sm danger';
+      cancelBtn.textContent = '×';
+      cancelBtn.title = 'Abort download';
+      cancelBtn.onclick = async () => {
+        if (!api) return;
+        await api.runtime.sendMessage({ type: 'cancelJob', jobId: j.id });
+        pollPopupJobs();
+      };
+      top.appendChild(cancelBtn);
+    } else {
+      const remBtn = document.createElement('button');
+      remBtn.className = 'btn sm secondary';
+      remBtn.textContent = '×';
+      remBtn.title = 'Remove from list';
+      remBtn.onclick = async () => {
+        if (!api) return;
+        await api.runtime.sendMessage({ type: 'deleteJob', jobId: j.id });
+        pollPopupJobs();
+      };
+      top.appendChild(remBtn);
+    }
+    card.appendChild(top);
+
+    const bar = document.createElement('div');
+    bar.className = 'progress-bar segmented';
+    for (const sb of normalizeSegmentBars(j.segmentStates, pct, j.state)) {
+      const slot = document.createElement('div');
+      slot.className = 'seg-slot';
+      slot.style.left = `${sb.leftPct}%`;
+      slot.style.width = `${sb.widthPct}%`;
+      const fill = document.createElement('span');
+      fill.className = `seg-fill ${sb.state}`;
+      fill.style.width = `${sb.fillPct}%`;
+      slot.appendChild(fill);
+      bar.appendChild(slot);
+    }
+    card.appendChild(bar);
+
+    const meta = document.createElement('div');
+    meta.className = 'muted';
+    meta.textContent = j.state === 'done'
+      ? `Done · ${fmtSize(j.bytesDownloaded)}`
+      : j.state === 'failed'
+        ? `Failed: ${j.error || 'error'}`
+        : `${pct}% · ${j.segmentsDone || 0}/${j.segmentsTotal || '?'} segs · ${fmtSize(j.bytesDownloaded)} · ${fmtRate(j.speedBps)}`;
+    card.appendChild(meta);
+    el.appendChild(card);
+  }
+}
+
+function pollPopupJobs() {
+  if (!api) return;
+  api.runtime.sendMessage({ type: 'getJobs' }).then((jr) => {
+    if (jr?.ok) renderPopupDownloads(jr.jobs);
+  }).catch(() => {});
 }
 
 function render(state) {
@@ -200,7 +331,10 @@ function render(state) {
     autoBtn.className = `btn sm ${isAuto ? 'auto-on' : 'secondary'}`;
     autoBtn.disabled = !state.host;
   }
-  if (state.demoJobs) renderMiniQueue(state.demoJobs);
+  if (state.autoEvent?.text && !document.getElementById('status').textContent) {
+    setStatus(state.autoEvent.text);
+  }
+  if (state.demoJobs) renderPopupDownloads(state.demoJobs);
 
   const dot = document.getElementById('dot');
   const label = document.getElementById('companion-label');
@@ -386,6 +520,9 @@ async function quickDownload(stream, container) {
 }
 
 document.getElementById('show-filtered').addEventListener('change', () => currentState && render(currentState));
+document.getElementById('open-downloads').addEventListener('click', () => {
+  api?.runtime.sendMessage({ type: 'openManager', tabId: currentState?.tab?.id, view: 'downloads' });
+});
 document.getElementById('open-manager').addEventListener('click', () => {
   api?.runtime.sendMessage({ type: 'openManager', tabId: currentState?.tab?.id, view: 'manager' });
 });
@@ -411,12 +548,14 @@ document.getElementById('auto-domain').addEventListener('click', async () => {
   const res = await api.runtime.sendMessage({
     type: 'toggleDomainAutoDownload',
     domain: currentState.host,
+    tabId: currentState.tab?.id,
     enabled: next,
   });
   if (res?.ok) {
-    setStatus(next ? `Auto-download enabled for ${res.key}` : `Auto-download disabled for ${res.key}`);
+    setStatus(next ? `Auto-download enabled for ${res.key} — checking detected streams…` : `Auto-download disabled for ${res.key}`);
     const fresh = await api.runtime.sendMessage({ type: 'getTabState', tabId: currentState.tab?.id });
     if (fresh?.ok) render(fresh);
+    setTimeout(pollPopupJobs, 800);
   }
 });
 document.getElementById('probe-page').addEventListener('click', async () => {
@@ -448,11 +587,10 @@ if (api) {
   api.runtime.sendMessage({ type: 'getTabState' }).then((res) => {
     if (res?.ok) {
       render(res);
-      if (res.companion?.ok) {
-        api.runtime.sendMessage({ type: 'getJobs' }).then((jr) => jr?.ok && renderMiniQueue(jr.jobs)).catch(() => {});
-      }
+      if (res.companion?.ok) pollPopupJobs();
     }
   });
+  setInterval(pollPopupJobs, 1000);
 } else {
   render(DEMO_STATE);
 }
