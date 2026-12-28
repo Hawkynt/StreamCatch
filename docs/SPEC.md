@@ -193,6 +193,11 @@ StreamCatch never defaults to opaque stream IDs (`index.m3u8`, `master.mpd`, `pl
 4. **URL path basename** (extension stripped), unless it is classified as an opaque stream ID.
 5. **Fallback**: `<domain>-<yyyy-mm-dd-hhmm>`.
 
+- **Originating-page snapshot:** Each detected candidate snapshots its originating tab's URL, title
+  and DOM metadata at detection time (`selectFilenameContext`). During async auto-download probing,
+  fast navigation to another page never replaces the originating page's filename; live DOM metadata
+  is merged only when the tab is still on the same URL.
+
 ### 5.2 Stream-ID detector
 
 A candidate basename is classified as an **opaque stream ID** (and rejected in favour of higher
@@ -347,7 +352,10 @@ HTTP endpoints:
 ## 9. User interface
 
 - **Toolbar popup (`src/ui/popup.html`):**
-  - Toolbar badge shows count of accepted non-DRM streams on the active tab.
+  - Toolbar badge shows count of accepted non-DRM streams on the active tab (excluding streams
+    already queued, downloading, or finished; cancelled streams return to the list and count).
+    When auto-download queues a stream, the toolbar badge briefly flashes green (`↓`) and a
+    non-intrusive Shadow-DOM toast displays the queued filename on the page.
   - Lists detected streams for the active tab (title, type badge `HLS`/`DASH`/`MP4`/`YT`, resolution,
     duration, audio/subtitle counts, `DRM (unsupported)` badge when DRM-marked).
   - Quick actions per stream: **Download MKV**, **Download MP4**, **Select tracks…** (opens full

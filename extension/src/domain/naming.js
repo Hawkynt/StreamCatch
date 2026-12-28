@@ -258,6 +258,42 @@ function formatUtcDate(date) {
   return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`;
 }
 
+export function samePageUrl(a, b) {
+  if (!a || !b) return false;
+  try {
+    const ua = new URL(a);
+    const ub = new URL(b);
+    return ua.origin === ub.origin && ua.pathname === ub.pathname && ua.search === ub.search;
+  } catch {
+    return a === b;
+  }
+}
+
+export function selectFilenameContext(snapshot = null, live = null) {
+  if (!snapshot || (!snapshot.pageUrl && !snapshot.tabTitle)) {
+    return {
+      tabTitle: live?.tabTitle || '',
+      pageUrl: live?.pageUrl || '',
+      domain: live?.domain || '',
+      pageMeta: live?.pageMeta || null,
+    };
+  }
+  if (!live || !samePageUrl(snapshot.pageUrl, live.pageUrl)) {
+    return {
+      tabTitle: snapshot.tabTitle || '',
+      pageUrl: snapshot.pageUrl || '',
+      domain: snapshot.domain || '',
+      pageMeta: snapshot.pageMeta || null,
+    };
+  }
+  return {
+    tabTitle: live.tabTitle || snapshot.tabTitle || '',
+    pageUrl: snapshot.pageUrl || live.pageUrl || '',
+    domain: snapshot.domain || live.domain || '',
+    pageMeta: live.pageMeta || snapshot.pageMeta || null,
+  };
+}
+
 export function deriveFilename({
   pageMeta = null,
   tabTitle = '',

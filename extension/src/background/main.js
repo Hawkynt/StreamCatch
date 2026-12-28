@@ -2,7 +2,7 @@
 import { classifyStream, extractRelevantHeaders, parseContentRangeTotal, normalizeStreamUrl, mergeCandidate } from '../domain/streams.js';
 import { sniffManifestText } from '../domain/manifests.js';
 import { DEFAULT_GLOBAL_FILTER, resolveEffectiveFilter, evaluateFilter, shouldAutoDownload } from '../domain/filters.js';
-import { deriveFilename } from '../domain/naming.js';
+import { deriveFilename, selectFilenameContext, samePageUrl } from '../domain/naming.js';
 import { DEFAULT_PREFERENCES, pickPreferredVariant, pickPreferredTracks } from '../domain/preferences.js';
 import { computeBadgeState, isDocumentNavigation, claimedUrlSetFromJobs, excludeClaimedStreams } from '../domain/badge.js';
 import { COMPANION_HEADER, DEFAULT_PORT, validateDownloadJob } from '../domain/protocol.js';
@@ -28,6 +28,8 @@ const DEFAULT_SETTINGS = {
 
 const tabStreams = new Map(); // tabId -> Map<normalizedUrl, candidate>
 const tabUrls = new Map(); // tabId -> last known URL
+const tabContextCache = new Map(); // tabId -> { tabTitle, pageUrl, domain, pageMeta }
+const badgeFlashUntil = new Map(); // tabId -> epoch ms until green auto-flash ends
 const pendingHeaders = new Map(); // requestId -> relevantHeaders
 const autoQueuedUrls = new Set(); // normalized stream URLs already auto-queued
 const autoInFlight = new Set(); // normalized stream URLs currently being probed for auto-download
@@ -190,6 +192,7 @@ function recordCandidate(tabId, entry) {
   if (existing) {
     bucket.set(key, mergeCandidate(existing, { ...entry, lastSeen: now }));
   } else {
+    const cachedCtx = tabContextCache.get(tabId);
     bucket.set(key, {
       id: `s_${now.toString(36)}_${bucket.size}`,
       url: entry.url,
@@ -206,6 +209,7 @@ function recordCandidate(tabId, entry) {
       variants: entry.variants || [],
       audioTracks: entry.audioTracks || [],
       subtitleTracks: entry.subtitleTracks || [],
+      detectedContext: cachedCtx ? { ...cachedCtx } : null,
       firstSeen: now,
       lastSeen: now,
     });
@@ -291,24 +295,110 @@ async function refreshAllTabBadges() {
   }
 }
 
+async function showAutoDownloadToast(tabId, text) {
+  try {
+    await api.scripting.executeScript({
+      target: { tabId },
+      func: (message) => {
+        try {
+          let host = document.getElementById('__streamcatch_toast_host');
+          if (!host) {
+            host = document.createElement('div');
+            host.id = '__streamcatch_toast_host';
+            host.style.cssText = 'position:fixed;right:16px;bottom:16px;z-index:2147483647;pointer-events:none;';
+            document.documentElement.appendChild(host);
+          }
+          const shadow = host.shadowRoot || host.attachShadow({ mode: 'open' });
+          const box = document.createElement('div');
+          box.style.cssText = [
+            'margin-top:8px',
+            'padding:10px 14px',
+            'border-radius:10px',
+            'border-left:4px solid #16A34A',
+            'background:rgba(15,23,42,0.94)',
+            'color:#F8FAFC',
+            'font:600 13px/1.35 system-ui,-apple-system,sans-serif',
+            'box-shadow:0 10px 28px rgba(0,0,0,0.35)',
+            'max-width:360px',
+            'word-break:break-word',
+            'opacity:0',
+            'transform:translateY(8px)',
+            'transition:opacity .18s ease, transform .18s ease',
+          ].join(';');
+          box.textContent = message;
+          shadow.appendChild(box);
+          requestAnimationFrame(() => {
+            box.style.opacity = '1';
+            box.style.transform = 'translateY(0)';
+          });
+          setTimeout(() => {
+            box.style.opacity = '0';
+            box.style.transform = 'translateY(8px)';
+            setTimeout(() => box.remove(), 220);
+          }, 4200);
+        } catch {
+          // ignore restricted DOM
+        }
+      },
+      args: [text],
+    });
+  } catch {
+    // ignore restricted pages
+  }
+}
+
+async function flashAutoDownloadFeedback(tabId, label) {
+  badgeFlashUntil.set(tabId, Date.now() + 4000);
+  try {
+    await api.action.setBadgeText({ tabId, text: '↓' });
+    await api.action.setBadgeBackgroundColor({ tabId, color: '#16A34A' });
+    if (api.action.setBadgeTextColor) {
+      await api.action.setBadgeTextColor({ tabId, color: '#FFFFFF' }).catch(() => {});
+    }
+    if (api.action.setTitle) {
+      await api.action.setTitle({ tabId, title: `StreamCatch — Auto-queued: ${label}` }).catch(() => {});
+    }
+  } catch {
+    // tab closed
+  }
+  void showAutoDownloadToast(tabId, `⬇ StreamCatch auto-queued: ${label}`);
+  setTimeout(() => {
+    badgeFlashUntil.delete(tabId);
+    void updateTabBadge(tabId);
+  }, 4100);
+}
+
 async function maybeAutoDownload(tabId, normUrl) {
   if (autoQueuedUrls.has(normUrl) || autoInFlight.has(normUrl)) return;
+  // Capture originating bucket, candidate, and tab context SYNCHRONOUSLY before any await so
+  // fast clicks to the next page cannot overwrite the originating page's filename or stream.
+  const initialBucket = tabStreams.get(tabId);
+  let candidate = initialBucket?.get(normUrl);
+  const initialCachedCtx = tabContextCache.get(tabId) ? { ...tabContextCache.get(tabId) } : null;
+
   await ensureHydrated();
-  let tab;
-  try { tab = await api.tabs.get(tabId); } catch { return; }
-  if (!tab?.url || !/^https?:\/\//i.test(tab.url)) return;
+  const bucket = initialBucket || tabStreams.get(tabId);
+  if (!candidate) candidate = bucket?.get(normUrl);
+  if (!candidate || candidate.drm || candidate.isLive) return;
+
+  let tab = null;
+  try { tab = await api.tabs.get(tabId); } catch { /* tab may have closed */ }
+
+  const originSnapshot = selectFilenameContext(
+    candidate.detectedContext || initialCachedCtx,
+    tab?.url && /^https?:\/\//i.test(tab.url)
+      ? { tabTitle: tab.title || '', pageUrl: tab.url, domain: tabHost(tab.url), pageMeta: null }
+      : null,
+  );
+  if (!originSnapshot.pageUrl || !/^https?:\/\//i.test(originSnapshot.pageUrl)) return;
 
   const cfg = await getFilterConfig();
-  const host = tabHost(tab.url);
+  const host = originSnapshot.domain || tabHost(originSnapshot.pageUrl);
   const effective = resolveEffectiveFilter(host, cfg);
   if (!effective.autoDownload) return;
 
-  const bucket = tabStreams.get(tabId);
-  let candidate = bucket?.get(normUrl);
-  if (!candidate || candidate.drm || candidate.isLive) return;
-
   // Pre-filter before spending a companion probe call
-  const evalPre = await evaluateTabStreams(tabId, tab.url);
+  const evalPre = await evaluateTabStreams(tabId, originSnapshot.pageUrl, bucket);
   const preVerdict = shouldAutoDownload(candidate, effective, {
     hasManifest: evalPre.hasManifest,
     masterChildUrls: evalPre.masterChildUrls,
@@ -339,12 +429,15 @@ async function maybeAutoDownload(tabId, normUrl) {
           audioTracks: probed.audioTracks || [],
           subtitleTracks: probed.subtitleTracks || [],
         });
-        bucket.set(normUrl, candidate);
-        void persistTab(tabId);
+        // Only update the tab's current bucket if it hasn't navigated away
+        if (tabStreams.get(tabId) === bucket) {
+          bucket.set(normUrl, candidate);
+          void persistTab(tabId);
+        }
       }
     }
 
-    const evalPost = await evaluateTabStreams(tabId, tab.url);
+    const evalPost = await evaluateTabStreams(tabId, originSnapshot.pageUrl, bucket);
     const postVerdict = shouldAutoDownload(candidate, effective, {
       hasManifest: evalPost.hasManifest,
       masterChildUrls: evalPost.masterChildUrls,
@@ -368,12 +461,30 @@ async function maybeAutoDownload(tabId, normUrl) {
     const pickedSubs = pickPreferredTracks(candidate.subtitleTracks || [], prefs.preferredSubtitleLanguages, {
       selectAllMatching: prefs.selectAllPreferredSubtitles !== false,
     });
-    const pageMeta = await probePageDom(tabId);
+
+    // Only query live DOM if the tab is STILL on the exact originating page URL
+    let liveCtx = null;
+    try {
+      const liveTab = await api.tabs.get(tabId);
+      if (liveTab?.url) {
+        if (samePageUrl(originSnapshot.pageUrl, liveTab.url)) {
+          const domMeta = originSnapshot.pageMeta || await probePageDom(tabId);
+          // Re-verify URL didn't change while probePageDom was executing
+          if (!domMeta?.pageUrl || samePageUrl(domMeta.pageUrl, liveTab.url)) {
+            liveCtx = { tabTitle: liveTab.title || '', pageUrl: liveTab.url, domain: tabHost(liveTab.url), pageMeta: domMeta };
+          }
+        }
+      }
+    } catch {
+      // tab closed or navigated
+    }
+    const finalCtx = selectFilenameContext(originSnapshot, liveCtx);
+
     const container = settings.defaultContainer || 'mkv';
     const filename = deriveFilename({
-      pageMeta,
-      tabTitle: tab.title || '',
-      pageUrl: tab.url || '',
+      pageMeta: finalCtx.pageMeta,
+      tabTitle: finalCtx.tabTitle,
+      pageUrl: finalCtx.pageUrl,
       url: candidate.url,
       resolution: best?.height ? `${best.height}p` : '',
       vcodec: best?.codecs || '',
@@ -382,7 +493,7 @@ async function maybeAutoDownload(tabId, normUrl) {
       lang: pickedAudio[0]?.language || '',
       container,
       cleanTitle: settings.cleanTitle !== false,
-      domain: host,
+      domain: finalCtx.domain || host,
       template: settings.filenameTemplate,
     });
 
@@ -411,10 +522,12 @@ async function maybeAutoDownload(tabId, normUrl) {
     autoQueuedUrls.add(normUrl);
     const created = await companionFetch('/jobs', { method: 'POST', body: JSON.stringify(job) });
     await claimStreamUrls([candidate.url, best?.url], created?.job?.id, tabId);
-    bucket.set(normUrl, mergeCandidate(candidate, { autoQueued: true }));
+    if (tabStreams.get(tabId) === bucket) {
+      bucket.set(normUrl, mergeCandidate(candidate, { autoQueued: true }));
+      void persistTab(tabId);
+    }
     setAutoEvent(tabId, 'queued', `Auto-queued ${filename}.${container}`);
-    void persistTab(tabId);
-    void updateTabBadge(tabId);
+    void flashAutoDownloadFeedback(tabId, `${filename}.${container}`);
   } catch (err) {
     setAutoEvent(tabId, 'error', `Auto error: ${err?.message || String(err)}`);
   } finally {
@@ -431,9 +544,9 @@ async function triggerAutoForTab(tabId) {
   }
 }
 
-async function evaluateTabStreams(tabId, tabUrl) {
+async function evaluateTabStreams(tabId, tabUrl, explicitBucket = null) {
   await ensureHydrated();
-  const bucket = tabStreams.get(tabId);
+  const bucket = explicitBucket || tabStreams.get(tabId);
   const all = bucket ? [...bucket.values()] : [];
   const cfg = await getFilterConfig();
   const host = tabHost(tabUrl);
@@ -474,6 +587,7 @@ async function evaluateTabStreams(tabId, tabUrl) {
 async function updateTabBadge(tabId) {
   try {
     await ensureHydrated();
+    if ((badgeFlashUntil.get(tabId) || 0) > Date.now()) return;
     const tab = await api.tabs.get(tabId);
     if (!tab?.url) return;
     tabUrls.set(tabId, tab.url);
@@ -495,6 +609,16 @@ async function updateTabBadge(tabId) {
 async function scanTabDomAndBadge(tabId, url) {
   if (!url || !/^https?:\/\//i.test(url)) return;
   const pageMeta = await probePageDom(tabId);
+  // Guard against fast navigation while probePageDom was in flight
+  if (tabUrls.get(tabId) && !samePageUrl(tabUrls.get(tabId), url)) return;
+  if (pageMeta?.pageUrl && !samePageUrl(pageMeta.pageUrl, url)) return;
+  const existingCtx = tabContextCache.get(tabId);
+  tabContextCache.set(tabId, {
+    tabTitle: existingCtx?.pageUrl === url ? (existingCtx.tabTitle || '') : '',
+    pageUrl: url,
+    domain: tabHost(url),
+    pageMeta: pageMeta || (existingCtx?.pageUrl === url ? existingCtx.pageMeta : null),
+  });
   if (pageMeta?.media) {
     for (const m of pageMeta.media) {
       const cls = classifyStream(m.url, m.contentType || '');
@@ -596,6 +720,8 @@ if (api.webRequest) {
 api.tabs.onRemoved.addListener((tabId) => {
   tabStreams.delete(tabId);
   tabUrls.delete(tabId);
+  tabContextCache.delete(tabId);
+  badgeFlashUntil.delete(tabId);
   void persistTab(tabId);
 });
 
@@ -605,14 +731,37 @@ api.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
     tabUrls.set(tabId, changeInfo.url);
     if (isDocumentNavigation(prev, changeInfo.url)) {
       tabStreams.delete(tabId);
+      badgeFlashUntil.delete(tabId);
+      tabContextCache.set(tabId, {
+        tabTitle: changeInfo.title || '',
+        pageUrl: changeInfo.url,
+        domain: tabHost(changeInfo.url),
+        pageMeta: null,
+      });
       void persistTab(tabId);
       void api.action.setBadgeText({ tabId, text: '' }).catch(() => {});
     } else {
       void updateTabBadge(tabId);
     }
   }
+  if (changeInfo.title && tab?.url) {
+    const cur = tabContextCache.get(tabId);
+    tabContextCache.set(tabId, {
+      tabTitle: changeInfo.title,
+      pageUrl: tab.url,
+      domain: tabHost(tab.url),
+      pageMeta: cur?.pageUrl === tab.url ? cur.pageMeta : null,
+    });
+  }
   if (changeInfo.status === 'complete' && tab?.url) {
     tabUrls.set(tabId, tab.url);
+    const cur = tabContextCache.get(tabId);
+    tabContextCache.set(tabId, {
+      tabTitle: tab.title || cur?.tabTitle || '',
+      pageUrl: tab.url,
+      domain: tabHost(tab.url),
+      pageMeta: cur?.pageUrl === tab.url ? cur.pageMeta : null,
+    });
     void scanTabDomAndBadge(tabId, tab.url);
   }
 });
@@ -696,6 +845,7 @@ async function probePageDom(tabId) {
       }
     }
     return {
+      pageUrl: top.pageUrl || '',
       videoTitle: top.videoTitle || '',
       ogTitle: top.ogTitle || '',
       twitterTitle: top.twitterTitle || '',

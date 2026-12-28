@@ -47,5 +47,5 @@
     }
   }
 
-  return { videoTitle, ogTitle, twitterTitle, heading, media, tracks };
+  return { pageUrl: location.href, videoTitle, ogTitle, twitterTitle, heading, media, tracks };
 })();

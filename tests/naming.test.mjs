@@ -8,6 +8,7 @@ import {
   normalizeVideoCodec,
   normalizeChannels,
   sanitizeFilename,
+  selectFilenameContext,
   deriveFilename,
 } from '../extension/src/domain/naming.js';
 
@@ -114,4 +115,37 @@ test('deriveFilename supports zero-padded episode templates, codec/channel token
     template: '{show} - {season}x{episode:00} ({vcodec}).{channels}.{ext}',
   });
   assert.equal(name, 'Example Show - 4x01 (h264).5.1');
+});
+
+test('selectFilenameContext preserves originating page title/URL when tab navigates before probe completes', () => {
+  const snapshot = {
+    tabTitle: 'Example Show S04E01 - Watch',
+    pageUrl: 'https://videos.example/series/example-show/season-4/episode-1',
+    domain: 'videos.example',
+    pageMeta: { ogTitle: 'Example Show S04E01' },
+  };
+  const nextPage = {
+    tabTitle: 'Example Show S04E02 - Watch',
+    pageUrl: 'https://videos.example/series/example-show/season-4/episode-2',
+    domain: 'videos.example',
+    pageMeta: { ogTitle: 'Example Show S04E02' },
+  };
+  // Tab navigated to Episode 2 -> must keep Episode 1 snapshot, NOT Episode 2!
+  const chosen = selectFilenameContext(snapshot, nextPage);
+  assert.equal(chosen.tabTitle, snapshot.tabTitle);
+  assert.equal(chosen.pageUrl, snapshot.pageUrl);
+  assert.deepEqual(chosen.pageMeta, snapshot.pageMeta);
+
+  // If still on same page and live title/metadata hydrated later, enrich snapshot safely
+  const samePageEnriched = selectFilenameContext(
+    { tabTitle: '', pageUrl: snapshot.pageUrl, domain: 'videos.example', pageMeta: null },
+    { tabTitle: 'Example Show S04E01 - Watch', pageUrl: snapshot.pageUrl, domain: 'videos.example', pageMeta: { ogTitle: 'Example Show S04E01 HD' } },
+  );
+  assert.equal(samePageEnriched.tabTitle, 'Example Show S04E01 - Watch');
+  assert.equal(samePageEnriched.pageMeta.ogTitle, 'Example Show S04E01 HD');
+
+  // Empty/missing snapshot falls back cleanly to live context
+  const fallbackLive = selectFilenameContext(null, nextPage);
+  assert.equal(fallbackLive.tabTitle, nextPage.tabTitle);
+  assert.equal(fallbackLive.pageUrl, nextPage.pageUrl);
 });
