@@ -1963,6 +1963,131 @@ class CompanionTests(unittest.TestCase):
         self.assertEqual((s2, e2), (4, 1))
         self.assertEqual(ep2, "Living the Dream")
 
+    def test_temp_first_download_resolves_meta_and_ffprobe_in_parallel_respects_manual_edits_and_renames_on_done(self):
+        import streamcatch
+
+        src = self.work / "temp_first_src.mp4"
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "testsrc=duration=1.5:size=320x240:rate=15",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=1.5",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-movflags", "+faststart",
+                str(src),
+            ],
+            check=True,
+        )
+        mp4_bytes = src.read_bytes()
+        gate_release = threading.Event()
+        entered_download = threading.Event()
+
+        class GatedProgHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_HEAD(self):
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(mp4_bytes)))
+                self.end_headers()
+
+            def do_GET(self):
+                entered_download.set()
+                gate_release.wait(timeout=8)
+                self.send_response(200)
+                self.send_header("Content-Type", "video/mp4")
+                self.send_header("Content-Length", str(len(mp4_bytes)))
+                self.end_headers()
+                self.wfile.write(mp4_bytes)
+
+        m_srv = ThreadedHTTPServer(("127.0.0.1", 0), GatedProgHandler)
+        threading.Thread(target=m_srv.serve_forever, daemon=True).start()
+        m_url = f"http://127.0.0.1:{m_srv.server_address[1]}"
+
+        app = streamcatch.CompanionApp(output_dir=self.out_dir, max_concurrent_jobs=2)
+        srv = streamcatch.create_http_server("127.0.0.1", 0, app)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+
+        try:
+            # Start immediately with temporary placeholder name + metadataQuery (offline local) + templateSpec
+            st, created = api_request(base, "POST", "/jobs", body={
+                "container": "mkv",
+                "filename": "temp-download",
+                "connections": 1,
+                "video": {"url": f"{m_url}/ep1.mp4", "type": "progressive"},
+                "metadataQuery": {
+                    "title": "Dexter S04E01 - Living the Dream",
+                    "online": False,
+                },
+                "templateSpec": {
+                    "filenameTemplate": "{showname} - S{season:00}E{episode:00} ({vcodec}).{channels}.{ext}",
+                    "defaultVideoLanguage": "deu",
+                    "defaultAudioLanguages": ["deu"],
+                },
+                "metadata": {
+                    "stripExisting": True,
+                    "sourceUrl": "https://site.example/dexter/4/1",
+                    "embedSourceUrl": True,
+                },
+            })
+            self.assertEqual(st, 201)
+            job_id = created["job"]["id"]
+            self.assertTrue(entered_download.wait(timeout=5))
+
+            # Wait briefly for parallel metadataQuery to finish while download is still gated
+            deadline_meta = time.time() + 4
+            running = None
+            while time.time() < deadline_meta:
+                _, listing = api_request(base, "GET", "/jobs")
+                running = next(x for x in listing["jobs"] if x["id"] == job_id)
+                if running.get("metadataStatus") == "ready":
+                    break
+                time.sleep(0.05)
+            self.assertEqual(running.get("metadataStatus"), "ready")
+            self.assertTrue(running.get("tempFile", "").startswith(".streamcatch-"))
+            # Final file must NOT exist on disk while still downloading!
+            self.assertEqual(list(self.out_dir.glob("*.mkv")), [])
+            self.assertEqual(running["videoLanguage"], "deu")
+            self.assertEqual(running["videoAudioLanguage"], "deu")
+            self.assertEqual(running["videoAudioTitle"], "Living the Dream")
+
+            # Manually override videoAudioTitle while downloading — subsequent first-block ffprobe must NOT overwrite it!
+            st_e, _ = api_request(base, "POST", f"/jobs/{job_id}/metadata", body={
+                "videoAudioTitle": "Custom German Title",
+            })
+            self.assertEqual(st_e, 200)
+
+            gate_release.set()
+            deadline = time.time() + 15
+            done_job = None
+            while time.time() < deadline:
+                _, listing = api_request(base, "GET", "/jobs")
+                j = next(x for x in listing["jobs"] if x["id"] == job_id)
+                if j["state"] in ("done", "failed", "cancelled"):
+                    done_job = j
+                    break
+                time.sleep(0.1)
+            self.assertEqual(done_job["state"], "done", f"job failed: {done_job.get('error')}")
+            # Filename was re-rendered with first-block ffprobe {vcodec} (h264) & {channels} (1.0) and renamed only after completion!
+            out_path = Path(done_job["outputPath"])
+            self.assertTrue(out_path.exists())
+            self.assertIn("Dexter - S04E01 (h264).1.0.mkv", out_path.name)
+            # No leftover .part files
+            self.assertEqual(list(self.out_dir.glob(".streamcatch-*.part.*")), [])
+
+            probe = json.loads(subprocess.check_output([
+                "ffprobe", "-v", "error", "-show_streams", "-of", "json", str(out_path),
+            ], text=True))
+            a_tags = {k.lower(): v for k, v in next(s for s in probe["streams"] if s["codec_type"] == "audio").get("tags", {}).items()}
+            self.assertEqual(a_tags.get("language"), "deu")
+            self.assertEqual(a_tags.get("title"), "Custom German Title")
+        finally:
+            gate_release.set()
+            srv.shutdown()
+            srv.server_close()
+            m_srv.shutdown()
+            m_srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

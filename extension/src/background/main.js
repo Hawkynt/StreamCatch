@@ -666,29 +666,14 @@ async function maybeAutoDownload(tabId, normUrl) {
       template: effective.filenameTemplate || settings.filenameTemplate,
     });
 
-    let resolvedThumbUrl = finalCtx.pageMeta?.thumbnailUrl || '';
-    let resolvedMeta = null;
-
+    const resolvedThumbUrl = finalCtx.pageMeta?.thumbnailUrl || '';
     const activePresetId = effective.templatePresetId || settings.defaultPresetId || '';
-    if (activePresetId || settings.enableMetadataLookup !== false) {
-      try {
-        const metaRes = await companionFetch('/metadata/lookup', {
-          method: 'POST',
-          body: JSON.stringify({
-            title: finalCtx.pageMeta?.videoTitle || finalCtx.pageMeta?.ogTitle || finalCtx.tabTitle || filename,
-            pageUrl: finalCtx.pageUrl || '',
-            online: settings.enableMetadataLookup !== false,
-          }),
-        });
-        if (metaRes?.ok) resolvedMeta = metaRes;
-      } catch {
-        // fallback cleanly to local title
-      }
-    }
-
     const activePreset = activePresetId ? resolvePresetById(activePresetId, settings.userPresets || []) : null;
+
+    // Apply local default languages & initial template immediately so the download starts right away
+    // into a temporary staging file while companion resolves online metadata & first-block ffprobe in parallel.
     const plan = resolveStreamMetadataPlan({
-      resolvedMeta,
+      resolvedMeta: null,
       preset: activePreset,
       domainRule: effective,
       settings,
@@ -711,7 +696,26 @@ async function maybeAutoDownload(tabId, normUrl) {
     const videoAudioTitle = plan.videoAudioTitle;
     const finalAudio = plan.audioTracks;
     const finalSubs = plan.subtitleTracks;
-    if (resolvedMeta?.posterUrl && !resolvedThumbUrl) resolvedThumbUrl = resolvedMeta.posterUrl;
+
+    const templateSpec = {
+      domain: finalCtx.domain || host,
+      filenameTemplate: effective.filenameTemplate || '',
+      defaultVideoLanguage: effective.defaultVideoLanguage || settings.defaultVideoLanguage || '',
+      defaultAudioLanguages: (Array.isArray(effective.defaultAudioLanguages) && effective.defaultAudioLanguages.length > 0)
+        ? effective.defaultAudioLanguages
+        : (Array.isArray(settings.defaultAudioLanguages) ? settings.defaultAudioLanguages : []),
+      defaultSubtitleLanguages: (Array.isArray(effective.defaultSubtitleLanguages) && effective.defaultSubtitleLanguages.length > 0)
+        ? effective.defaultSubtitleLanguages
+        : (Array.isArray(settings.defaultSubtitleLanguages) ? settings.defaultSubtitleLanguages : []),
+      preferredAudioLanguages: prefs.preferredAudioLanguages || [],
+      ...(activePreset ? { movie: activePreset.movie, show: activePreset.show } : {}),
+    };
+
+    const metadataQuery = {
+      title: finalCtx.pageMeta?.videoTitle || finalCtx.pageMeta?.ogTitle || finalCtx.tabTitle || filename,
+      pageUrl: finalCtx.pageUrl || '',
+      online: settings.enableMetadataLookup !== false,
+    };
 
     const job = {
       sourceUrl: candidate.url,
@@ -732,7 +736,8 @@ async function maybeAutoDownload(tabId, normUrl) {
       ...(videoLanguage ? { videoLanguage } : {}),
       ...(videoAudioLanguage ? { videoAudioLanguage } : {}),
       ...(videoAudioTitle !== undefined ? { videoAudioTitle } : {}),
-      ...(resolvedMeta ? { resolvedMeta } : {}),
+      metadataQuery,
+      templateSpec,
       metadata: {
         stripExisting: settings.stripMetadata !== false,
         title: containerTitle,

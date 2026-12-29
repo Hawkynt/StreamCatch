@@ -930,10 +930,29 @@ function updateJobRowsInPlace(box, jobs) {
       ? 100
       : (j.totalBytes > 0 ? Math.min(100, Math.round((j.bytesDownloaded / j.totalBytes) * 100))
         : (j.segmentsTotal > 0 ? Math.min(100, Math.round((j.segmentsDone / j.segmentsTotal) * 100)) : 0));
+    const nameEl = row.querySelector('.name');
+    if (nameEl) nameEl.textContent = `${j.filename}.${j.container}`;
     const badge = row.querySelector('[data-job-state-badge]');
     if (badge) {
       badge.className = `badge ${j.state === 'done' ? 'mp4' : j.state === 'failed' ? 'drm' : j.state === 'recording' ? 'live' : ''}`;
       badge.textContent = j.state === 'recording' ? 'LIVE REC' : j.state;
+    }
+    const metaStBadge = row.querySelector('[data-job-meta-status]');
+    if (metaStBadge) {
+      if (j.metadataStatus === 'resolving') {
+        metaStBadge.textContent = 'resolving meta…';
+        metaStBadge.classList.remove('hidden');
+      } else if (j.metadataStatus === 'edited') {
+        metaStBadge.textContent = 'meta edited';
+        metaStBadge.classList.remove('hidden');
+      } else {
+        metaStBadge.classList.add('hidden');
+      }
+    }
+    const sumEl = row.querySelector('.job-meta-summary');
+    if (sumEl) {
+      const nextSum = formatStreamMetaSummary(j);
+      if (nextSum) sumEl.textContent = nextSum;
     }
     const bar = row.querySelector('.progress-bar.segmented');
     if (bar) {
@@ -954,13 +973,14 @@ function updateJobRowsInPlace(box, jobs) {
     const activeChunks = Array.isArray(j.segmentStates) ? j.segmentStates.filter((s) => s?.state === 'active').length : 0;
     const info = row.querySelector('[data-job-info-line]');
     if (info) {
+      const tempNote = j.tempFile ? ` · temp → ${j.filename}.${j.container}` : '';
       info.textContent = j.state === 'done'
         ? `${fmtSize(j.bytesDownloaded)} · saved to ${j.outputPath || 'Downloads'}`
         : j.state === 'failed'
           ? `Error: ${j.error}`
           : j.state === 'recording'
-            ? `Recording live · ${fmtSize(j.bytesDownloaded)} · ${j.segmentsDone} segs · ${fmtRate(j.speedBps)}`
-            : `${pct}% · ${fmtSize(j.bytesDownloaded)} · ${j.segmentsDone}/${j.segmentsTotal || '?'} segs${activeChunks > 0 ? ` · ${activeChunks}/${j.effectiveConnections || activeChunks} active chunks` : ''} · ${fmtRate(j.speedBps)}${j.etaSeconds ? ` · ETA ${j.etaSeconds}s` : ''}`;
+            ? `Recording live · ${fmtSize(j.bytesDownloaded)} · ${j.segmentsDone} segs · ${fmtRate(j.speedBps)}${tempNote}`
+            : `${pct}% · ${fmtSize(j.bytesDownloaded)} · ${j.segmentsDone}/${j.segmentsTotal || '?'} segs${activeChunks > 0 ? ` · ${activeChunks}/${j.effectiveConnections || activeChunks} active chunks` : ''} · ${fmtRate(j.speedBps)}${j.etaSeconds ? ` · ETA ${j.etaSeconds}s` : ''}${tempNote}`;
     }
   }
 }
@@ -1016,6 +1036,12 @@ function renderJobsInto(box, jobs, withCheckboxes = false) {
     badge.dataset.jobStateBadge = '1';
     badge.textContent = j.state === 'recording' ? 'LIVE REC' : j.state;
     top.append(name, badge);
+
+    const metaSt = document.createElement('span');
+    metaSt.className = `badge muted${(isActive && (j.metadataStatus === 'resolving' || j.metadataStatus === 'edited')) ? '' : ' hidden'}`;
+    metaSt.dataset.jobMetaStatus = '1';
+    metaSt.textContent = j.metadataStatus === 'resolving' ? 'resolving meta…' : 'meta edited';
+    top.appendChild(metaSt);
 
     const miText = formatMediaPillText(j.mediaInfo);
     if (miText) {
@@ -1143,6 +1169,7 @@ function renderJobsInto(box, jobs, withCheckboxes = false) {
     row.appendChild(bar);
 
     const activeChunks = Array.isArray(j.segmentStates) ? j.segmentStates.filter((s) => s?.state === 'active').length : 0;
+    const tempNote = (isActive && j.tempFile) ? ` · temp → ${j.filename}.${j.container}` : '';
     const info = document.createElement('div');
     info.className = 'muted';
     info.dataset.jobInfoLine = '1';
@@ -1151,8 +1178,8 @@ function renderJobsInto(box, jobs, withCheckboxes = false) {
       : j.state === 'failed'
         ? `Error: ${j.error}`
         : j.state === 'recording'
-          ? `Recording live · ${fmtSize(j.bytesDownloaded)} · ${j.segmentsDone} segs · ${fmtRate(j.speedBps)}`
-          : `${pct}% · ${fmtSize(j.bytesDownloaded)} · ${j.segmentsDone}/${j.segmentsTotal || '?'} segs${activeChunks > 0 ? ` · ${activeChunks}/${j.effectiveConnections || activeChunks} active chunks` : ''} · ${fmtRate(j.speedBps)}${j.etaSeconds ? ` · ETA ${j.etaSeconds}s` : ''}`;
+          ? `Recording live · ${fmtSize(j.bytesDownloaded)} · ${j.segmentsDone} segs · ${fmtRate(j.speedBps)}${tempNote}`
+          : `${pct}% · ${fmtSize(j.bytesDownloaded)} · ${j.segmentsDone}/${j.segmentsTotal || '?'} segs${activeChunks > 0 ? ` · ${activeChunks}/${j.effectiveConnections || activeChunks} active chunks` : ''} · ${fmtRate(j.speedBps)}${j.etaSeconds ? ` · ETA ${j.etaSeconds}s` : ''}${tempNote}`;
     row.appendChild(info);
 
     const metaSummaryText = formatStreamMetaSummary(j);

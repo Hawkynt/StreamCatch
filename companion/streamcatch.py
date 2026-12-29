@@ -1919,6 +1919,160 @@ def lookup_media_metadata(payload: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+_NUMERIC_TPL_FIELDS = {"year", "season", "episode", "width", "height", "fps"}
+_LOCALIZABLE_TPL_FIELDS = {"name", "showname", "show", "episodename", "title"}
+_TPL_LANG_ALIAS = {
+    "de": "ger", "at": "ger", "ch": "ger", "deu": "ger", "ger": "ger",
+    "en": "eng", "us": "eng", "uk": "eng", "gb": "eng", "au": "eng", "ca": "eng", "eng": "eng",
+    "fr": "fra", "fre": "fra", "fra": "fra",
+    "es": "spa", "esp": "spa", "mx": "spa", "spa": "spa",
+    "ja": "jpn", "jp": "jpn", "jpn": "jpn",
+    "it": "ita", "ita": "ita",
+    "ko": "kor", "kr": "kor", "kor": "kor",
+    "pt": "por", "br": "por", "por": "por",
+    "ru": "rus", "rus": "rus",
+    "nl": "nld", "dut": "nld", "nld": "nld",
+    "pl": "pol", "pol": "pol",
+    "zh": "zho", "cn": "zho", "tw": "zho", "chi": "zho", "zho": "zho",
+}
+_WIN_RESERVED_RE = re.compile(r"^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$", flags=re.I)
+
+
+def _sanitize_filename_py(raw: str) -> str:
+    s = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', " ", str(raw or ""))
+    s = re.sub(r"\s+", " ", s).strip(" .")
+    if not s:
+        return "stream"
+    if _WIN_RESERVED_RE.match(s):
+        s = f"{s}_"
+    return s[:180].rstrip(" .") or "stream"
+
+
+def _truncate_ellipsis_py(text: str, max_len: int) -> str:
+    s = str(text or "")
+    if max_len <= 0 or len(s) <= max_len:
+        return s
+    if max_len == 1:
+        return s[:1]
+    return re.sub(r"[\s,]+$", "", s[:max_len - 1]) + "\u2026"
+
+
+def _lookup_localized_py(mapping: Any, raw_lang: str, fallback: str) -> str:
+    if not isinstance(mapping, dict):
+        return fallback
+    low = str(raw_lang or "").strip().lower()
+    canon = _TPL_LANG_ALIAS.get(low, low)
+    alt = "deu" if canon == "ger" else ("ger" if canon == "deu" else canon)
+    return str(mapping.get(low) or mapping.get(canon) or mapping.get(alt) or fallback)
+
+
+def _is_generic_track_title(raw: Any) -> bool:
+    s = str(raw or "").strip().lower()
+    return (not s) or bool(re.match(r"^(?:default|main|primary|sound|audio(?:\s*\d+)?|track(?:\s*\d+)?|stream(?:\s*\d+)?|subtitle(?:\s*\d+)?|sub(?:\s*\d+)?|und|unknown)$", s))
+
+
+def render_template_str(template: str, ctx: Dict[str, Any], for_filename: bool = False) -> str:
+    mi = ctx.get("mediaInfo") if isinstance(ctx.get("mediaInfo"), dict) else {}
+    name = str(ctx.get("name") or ctx.get("showname") or ctx.get("title") or "")
+    showname = str(ctx.get("showname") or ctx.get("show") or name)
+    episodename = str(ctx.get("episodename") or "")
+    height = int(ctx.get("height") or mi.get("height") or 0)
+    width = int(ctx.get("width") or mi.get("width") or 0)
+    resolution = str(ctx.get("resolution") or (f"{height}p" if height > 0 else ""))
+    br_kbps = int(ctx.get("bitrateKbps") or mi.get("bitrateKbps") or 0)
+    bitrate = str(ctx.get("bitrate") or (f"{br_kbps}k" if br_kbps > 0 else ""))
+    ext = str(ctx.get("ext") or ctx.get("container") or "mkv")
+    domain = re.sub(r"^www\.", "", str(ctx.get("domain") or ""), flags=re.I)
+
+    values: Dict[str, Any] = {
+        "name": name,
+        "title": str(ctx.get("title") or name),
+        "showname": showname,
+        "show": showname,
+        "season": "" if ctx.get("season") is None else ctx.get("season"),
+        "episode": "" if ctx.get("episode") is None else ctx.get("episode"),
+        "episodename": episodename,
+        "year": ctx.get("year") or "",
+        "domain": domain,
+        "date": time.strftime("%Y-%m-%d", time.gmtime()),
+        "resolution": resolution,
+        "width": width or "",
+        "height": height or "",
+        "vcodec": _normalize_vcodec(str(ctx.get("vcodec") or mi.get("vcodec") or "")),
+        "acodec": _normalize_acodec(str(ctx.get("acodec") or mi.get("acodec") or "")),
+        "channels": str(ctx.get("channels") or mi.get("channels") or ""),
+        "bitrate": bitrate,
+        "fps": ctx.get("fps") or mi.get("fps") or "",
+        "lang": str(ctx.get("lang") or ""),
+        "ext": ext,
+    }
+
+    def resolve_key(raw_key: str, raw_fmt: Optional[str]) -> str:
+        key = str(raw_key or "").lower()
+        fmt = str(raw_fmt or "").strip()
+        val = values.get(key)
+        lang_mod = ""
+        max_len = 0
+        pad_w = 0
+        if fmt:
+            if key in _NUMERIC_TPL_FIELDS and re.fullmatch(r"0+", fmt):
+                pad_w = len(fmt)
+            else:
+                for part in (p.strip() for p in fmt.split(",") if p.strip()):
+                    if re.fullmatch(r"[1-9]\d*", part):
+                        max_len = int(part)
+                    elif re.fullmatch(r"[a-z]{2,3}", part, flags=re.I):
+                        lang_mod = part.lower()
+        if val is None:
+            m_loc = re.match(r"^([a-z]{2,3})-(name|showname|episodename)$", key)
+            if m_loc:
+                lc, fld = m_loc.group(1), m_loc.group(2)
+                if fld == "episodename":
+                    val = _lookup_localized_py(ctx.get("episodeTitles"), lc, episodename or name)
+                elif fld == "showname":
+                    val = _lookup_localized_py(ctx.get("titles"), lc, showname)
+                else:
+                    val = _lookup_localized_py(ctx.get("titles"), lc, name)
+        elif lang_mod and key in _LOCALIZABLE_TPL_FIELDS:
+            if key == "episodename":
+                val = _lookup_localized_py(ctx.get("episodeTitles"), lang_mod, episodename or name)
+            else:
+                val = _lookup_localized_py(ctx.get("titles"), lang_mod, str(val))
+        if val is None or val == "":
+            return ""
+        if pad_w > 0:
+            try:
+                return str(int(float(val))).zfill(pad_w)
+            except (TypeError, ValueError):
+                pass
+        s_val = str(val)
+        if max_len > 0:
+            s_val = _truncate_ellipsis_py(s_val, max_len)
+        return s_val
+
+    base = str(template or "")
+    if for_filename:
+        base = re.sub(r"\.\{ext\}\s*$", "", base, flags=re.I)
+
+    def repl_bracket(m: re.Match) -> str:
+        v = resolve_key(m.group(1), m.group(2))
+        return re.sub(r"\{[^}]+\}", v, m.group(0)) if v else ""
+
+    def repl_dot(m: re.Match) -> str:
+        v = resolve_key(m.group(1), m.group(2))
+        return f".{v}" if v else ""
+
+    def repl_plain(m: re.Match) -> str:
+        return resolve_key(m.group(1), m.group(2))
+
+    rendered = re.sub(r"\s*[\[\(]\{([a-z0-9_-]+)(?::([^}]+))?\}[\]\)]", repl_bracket, base, flags=re.I)
+    rendered = re.sub(r"\.\{([a-z0-9_-]+)(?::([^}]+))?\}", repl_dot, rendered, flags=re.I)
+    rendered = re.sub(r"\{([a-z0-9_-]+)(?::([^}]+))?\}", repl_plain, rendered, flags=re.I)
+    rendered = re.sub(r"\s{2,}", " ", rendered)
+    rendered = re.sub(r"\s+-\s*$", "", rendered).strip()
+    return _sanitize_filename_py(rendered) if for_filename else rendered
+
+
 def build_mux_command(
     ffmpeg_bin: str,
     container: str,
@@ -2132,6 +2286,7 @@ class CompanionApp:
         self._lock = threading.Lock()
         self._jobs: Dict[str, Dict[str, Any]] = {}
         self._job_payloads: Dict[str, Dict[str, Any]] = {}
+        self._job_user_edited: Dict[str, set] = {}
         self._cancel_events: Dict[str, threading.Event] = {}
         self._stop_events: Dict[str, threading.Event] = {}
         self._job_ctrls: Dict[str, AdaptiveConcurrencyController] = {}
@@ -2373,6 +2528,8 @@ class CompanionApp:
         )
         snap = ctrl.snapshot()
         stored_payload = copy.deepcopy(payload)
+        has_async_meta = isinstance(stored_payload.get("metadataQuery"), dict) and not isinstance(stored_payload.get("resolvedMeta"), dict)
+        temp_file = f".streamcatch-{job_id}.part.{container}"
         job = {
             "id": job_id,
             "sourceUrl": source_url,
@@ -2380,6 +2537,8 @@ class CompanionApp:
             "host": host_name,
             "filename": filename,
             "container": container,
+            "tempFile": temp_file,
+            "metadataStatus": "resolving" if has_async_meta else "ready",
             "state": "queued",
             "bytesDownloaded": 0,
             "totalBytes": 0,
@@ -2422,11 +2581,180 @@ class CompanionApp:
                         return dict(existing), True, reason
             self._jobs[job_id] = job
             self._job_payloads[job_id] = stored_payload
+            self._job_user_edited[job_id] = set()
             self._cancel_events[job_id] = cancel_ev
             self._stop_events[job_id] = stop_ev
             self._job_ctrls[job_id] = ctrl
         self._executor.submit(self._run_job, job_id, stored_payload, cancel_ev, stop_ev, ctrl)
         return dict(job), False, None
+
+    def _recompute_job_metadata_locked(self, job_id: str) -> None:
+        job = self._jobs.get(job_id)
+        payload = self._job_payloads.get(job_id)
+        if job is None or payload is None:
+            return
+        if job.get("state") not in ("queued", "probing", "downloading", "recording"):
+            return
+        edited = self._job_user_edited.get(job_id, set())
+        resolved = payload.get("resolvedMeta") if isinstance(payload.get("resolvedMeta"), dict) else None
+        spec = payload.get("templateSpec") if isinstance(payload.get("templateSpec"), dict) else None
+        mi = job.get("mediaInfo") if isinstance(job.get("mediaInfo"), dict) else None
+        if not resolved and not spec:
+            return
+
+        container = str(payload.get("container") or "mkv").strip().lower() or "mkv"
+        base_fn = str(payload.get("filename") or "stream")
+        meta_ctx: Dict[str, Any] = {
+            **(resolved or {"name": base_fn, "showname": base_fn, "title": base_fn}),
+            "domain": (spec or {}).get("domain") or job.get("host") or "",
+            "container": container,
+            "mediaInfo": mi or {},
+        }
+        is_show = meta_ctx.get("kind") == "show" or (
+            meta_ctx.get("kind") != "movie"
+            and meta_ctx.get("season") not in (None, "")
+        )
+        kind = "show" if is_show else "movie"
+        branch = (spec.get(kind) if isinstance(spec, dict) and isinstance(spec.get(kind), dict) else None)
+        has_real_meta = bool(
+            resolved and (
+                resolved.get("episodename")
+                or resolved.get("showname")
+                or resolved.get("name")
+                or resolved.get("titles")
+                or resolved.get("episodeTitles")
+            )
+        )
+
+        dom_v_lang = str((spec or {}).get("defaultVideoLanguage") or "").strip().lower()
+        dom_a_langs = [str(x).strip().lower() for x in ((spec or {}).get("defaultAudioLanguages") or []) if str(x).strip()]
+        dom_s_langs = [str(x).strip().lower() for x in ((spec or {}).get("defaultSubtitleLanguages") or []) if str(x).strip()]
+        pref_a_langs = [str(x).strip().lower() for x in ((spec or {}).get("preferredAudioLanguages") or []) if str(x).strip()]
+
+        def clean_l(v: Any) -> str:
+            s = str(v or "").strip().lower()
+            return "" if (not s or s == "und") else s
+
+        def loc_title(lang_c: str) -> str:
+            lc = clean_l(lang_c)
+            if is_show:
+                ep = render_template_str(f"{{episodename:{lc}}}" if lc else "{episodename}", meta_ctx)
+                if ep:
+                    return ep
+                return render_template_str((f"{{showname:{lc}}}" if lc else "{showname}") + " - S{season:00}E{episode:00}", meta_ctx)
+            return render_template_str(f"{{name:{lc}}}" if lc else "{name}", meta_ctx)
+
+        if "filename" not in edited:
+            fn_tpl = (spec or {}).get("filenameTemplate") or (branch or {}).get("filename")
+            if fn_tpl:
+                new_fn = render_template_str(fn_tpl, meta_ctx, for_filename=True)
+                if new_fn:
+                    payload["filename"] = new_fn
+                    job["filename"] = new_fn
+
+        if "videoLanguage" not in edited:
+            v_lang = (
+                clean_l(dom_v_lang)
+                or clean_l((branch or {}).get("videoLanguage"))
+                or clean_l(dom_a_langs[0] if dom_a_langs else "")
+                or clean_l(payload.get("videoLanguage"))
+            )
+            if v_lang:
+                payload["videoLanguage"] = v_lang
+
+        cur_meta = dict(payload.get("metadata") or {})
+        v_lang_eff = clean_l(payload.get("videoLanguage"))
+        prim_lang = clean_l(dom_a_langs[0] if dom_a_langs else "") or v_lang_eff
+
+        if "meta:title" not in edited:
+            if (branch or {}).get("containerTitle"):
+                ct = render_template_str(branch["containerTitle"], meta_ctx)
+                if ct:
+                    cur_meta["title"] = ct
+            elif has_real_meta:
+                if is_show:
+                    sh = f"{{showname:{prim_lang}}}" if prim_lang else "{showname}"
+                    ep = f"{{episodename:{prim_lang}}}" if prim_lang else "{episodename}"
+                    ct = render_template_str(f"{sh} - S{{season:00}}E{{episode:00}} - {ep}", meta_ctx)
+                else:
+                    nm = f"{{name:{prim_lang}}}" if prim_lang else "{name}"
+                    ct = render_template_str(f"{nm} ({{year:0000}})", meta_ctx)
+                if ct:
+                    cur_meta["title"] = ct
+
+        if "meta:videoTitle" not in edited:
+            if (branch or {}).get("videoTitle"):
+                cur_meta["videoTitle"] = render_template_str(branch["videoTitle"], meta_ctx)
+            elif has_real_meta and not cur_meta.get("videoTitle"):
+                if is_show:
+                    sh = f"{{showname:{v_lang_eff}}}" if v_lang_eff else "{showname}"
+                    cur_meta["videoTitle"] = render_template_str(f"{sh} - S{{season:00}}E{{episode:00}}", meta_ctx)
+                else:
+                    cur_meta["videoTitle"] = loc_title(v_lang_eff)
+        payload["metadata"] = cur_meta
+
+        a_rules = list((branch or {}).get("audioRules") or [])
+        audio_list = payload.get("audio") if isinstance(payload.get("audio"), list) else []
+        if audio_list:
+            for idx, tr in enumerate(audio_list):
+                if not isinstance(tr, dict):
+                    continue
+                dom_l = clean_l(dom_a_langs[idx] if idx < len(dom_a_langs) else "")
+                p_rule = a_rules[idx] if idx < len(a_rules) and isinstance(a_rules[idx], dict) else None
+                p_l = clean_l(p_rule.get("language") if p_rule else "")
+                m_l = clean_l(tr.get("language"))
+                eff_l = clean_l(tr.get("language")) if f"audio:{idx}:language" in edited else (
+                    dom_l or p_l or m_l or clean_l(pref_a_langs[idx] if idx < len(pref_a_langs) else "")
+                )
+                if f"audio:{idx}:language" not in edited and eff_l:
+                    tr["language"] = eff_l
+                if f"audio:{idx}:title" not in edited:
+                    overrode = bool(dom_l and p_l and dom_l != p_l)
+                    if p_rule and p_rule.get("title") and not overrode:
+                        tr["title"] = render_template_str(p_rule["title"], meta_ctx)
+                    elif has_real_meta:
+                        tr["title"] = loc_title(eff_l)
+        else:
+            dom_l0 = clean_l(dom_a_langs[0] if dom_a_langs else "")
+            p_rule0 = a_rules[0] if a_rules and isinstance(a_rules[0], dict) else None
+            p_l0 = clean_l(p_rule0.get("language") if p_rule0 else "")
+            if "videoAudioLanguage" not in edited:
+                eff_l0 = dom_l0 or p_l0 or clean_l(pref_a_langs[0] if pref_a_langs else "") or v_lang_eff
+                if eff_l0:
+                    payload["videoAudioLanguage"] = eff_l0
+            eff_l0 = clean_l(payload.get("videoAudioLanguage"))
+            if "videoAudioTitle" not in edited:
+                overrode = bool(dom_l0 and p_l0 and dom_l0 != p_l0)
+                if p_rule0 and p_rule0.get("title") and not overrode:
+                    payload["videoAudioTitle"] = render_template_str(p_rule0["title"], meta_ctx)
+                elif has_real_meta:
+                    payload["videoAudioTitle"] = loc_title(eff_l0)
+
+        s_rules = list((branch or {}).get("subtitleRules") or [])
+        sub_list = payload.get("subtitles") if isinstance(payload.get("subtitles"), list) else []
+        for idx, tr in enumerate(sub_list):
+            if not isinstance(tr, dict):
+                continue
+            dom_l = clean_l(dom_s_langs[idx] if idx < len(dom_s_langs) else "")
+            p_rule = s_rules[idx] if idx < len(s_rules) and isinstance(s_rules[idx], dict) else None
+            p_l = clean_l(p_rule.get("language") if p_rule else "")
+            eff_l = clean_l(tr.get("language")) if f"sub:{idx}:language" in edited else (dom_l or p_l or clean_l(tr.get("language")))
+            if f"sub:{idx}:language" not in edited and eff_l:
+                tr["language"] = eff_l
+            if f"sub:{idx}:title" not in edited:
+                overrode = bool(dom_l and p_l and dom_l != p_l)
+                if p_rule and p_rule.get("title") and not overrode:
+                    tr["title"] = render_template_str(p_rule["title"], meta_ctx)
+                elif has_real_meta and _is_generic_track_title(tr.get("title") or tr.get("name")):
+                    tr["title"] = loc_title(eff_l)
+
+        thumb = payload.get("thumbnail")
+        if isinstance(thumb, dict) and thumb.get("mode") == "website" and not thumb.get("url") and resolved and resolved.get("posterUrl"):
+            thumb["url"] = resolved["posterUrl"]
+
+        job.update(self._job_meta_view(payload, job["state"]))
+        job["metadataStatus"] = "edited" if edited else "ready"
+        job["updatedAt"] = time.time()
 
     def update_job_metadata(self, job_id: str, updates: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], int, Optional[str]]:
         if not isinstance(updates, dict):
@@ -2438,6 +2766,7 @@ class CompanionApp:
                 return None, 404, "unknown job"
             if job.get("state") not in ("queued", "probing", "downloading", "recording"):
                 return None, 409, f"cannot edit metadata while job is {job.get('state')}"
+            edited = self._job_user_edited.setdefault(job_id, set())
 
             if "filename" in updates and updates["filename"] is not None:
                 fn = str(updates["filename"]).strip()
@@ -2445,6 +2774,7 @@ class CompanionApp:
                     return None, 400, "invalid filename"
                 payload["filename"] = fn
                 job["filename"] = fn
+                edited.add("filename")
 
             if "container" in updates and updates["container"] is not None:
                 cont = str(updates["container"]).strip().lower()
@@ -2452,19 +2782,25 @@ class CompanionApp:
                     return None, 400, f"unsupported container: {cont}"
                 payload["container"] = cont
                 job["container"] = cont
+                job["tempFile"] = f".streamcatch-{job_id}.part.{cont}"
+                edited.add("container")
 
             if "videoLanguage" in updates:
                 payload["videoLanguage"] = str(updates["videoLanguage"] or "").strip()
+                edited.add("videoLanguage")
             if "videoAudioLanguage" in updates:
                 payload["videoAudioLanguage"] = str(updates["videoAudioLanguage"] or "").strip()
+                edited.add("videoAudioLanguage")
             if "videoAudioTitle" in updates:
                 payload["videoAudioTitle"] = str(updates["videoAudioTitle"] or "")
+                edited.add("videoAudioTitle")
 
             if isinstance(updates.get("metadata"), dict):
                 cur_meta = dict(payload.get("metadata") or {})
                 for mk in ("title", "videoTitle", "sourceUrl", "comment"):
                     if mk in updates["metadata"] and updates["metadata"][mk] is not None:
                         cur_meta[mk] = str(updates["metadata"][mk])
+                        edited.add(f"meta:{mk}")
                 for bk in ("stripExisting", "embedSourceUrl"):
                     if bk in updates["metadata"] and updates["metadata"][bk] is not None:
                         cur_meta[bk] = bool(updates["metadata"][bk])
@@ -2481,8 +2817,10 @@ class CompanionApp:
                     if isinstance(idx, int) and 0 <= idx < len(payload["audio"]) and isinstance(payload["audio"][idx], dict):
                         if "language" in item:
                             payload["audio"][idx]["language"] = str(item["language"] or "").strip()
+                            edited.add(f"audio:{idx}:language")
                         if "title" in item:
                             payload["audio"][idx]["title"] = str(item["title"] or "")
+                            edited.add(f"audio:{idx}:title")
 
             if isinstance(updates.get("subtitleTracks"), list) and isinstance(payload.get("subtitles"), list):
                 for item in updates["subtitleTracks"]:
@@ -2492,10 +2830,13 @@ class CompanionApp:
                     if isinstance(idx, int) and 0 <= idx < len(payload["subtitles"]) and isinstance(payload["subtitles"][idx], dict):
                         if "language" in item:
                             payload["subtitles"][idx]["language"] = str(item["language"] or "").strip()
+                            edited.add(f"sub:{idx}:language")
                         if "title" in item:
                             payload["subtitles"][idx]["title"] = str(item["title"] or "")
+                            edited.add(f"sub:{idx}:title")
 
             job.update(self._job_meta_view(payload, job["state"]))
+            job["metadataStatus"] = "edited"
             job["updatedAt"] = time.time()
             return copy.deepcopy(job), 200, None
 
@@ -2559,6 +2900,7 @@ class CompanionApp:
                 return False
             del self._jobs[job_id]
             self._job_payloads.pop(job_id, None)
+            self._job_user_edited.pop(job_id, None)
             self._cancel_events.pop(job_id, None)
             self._stop_events.pop(job_id, None)
             self._job_ctrls.pop(job_id, None)
@@ -2814,6 +3156,7 @@ class CompanionApp:
                     on_progress=progress_cb,
                     on_segments=on_segments,
                     job_ctrl=job_ctrl,
+                    on_first_block=on_first_block,
                 )
             ext = Path(urllib.parse.urlsplit(chosen["url"]).path).suffix or ".mp4"
             return self.downloader.download_progressive(
@@ -2854,6 +3197,7 @@ class CompanionApp:
             on_progress=progress_cb,
             on_segments=on_segments,
             job_ctrl=job_ctrl,
+            on_first_block=on_first_block,
         )
 
     def _prepare_thumbnail(
@@ -2975,6 +3319,27 @@ class CompanionApp:
             audio_specs = payload.get("audio") or []
             sub_specs = payload.get("subtitles") or []
 
+            # Run online/local metadata lookup in parallel while segments download to temp staging
+            meta_thread: Optional[threading.Thread] = None
+            meta_query = payload.get("metadataQuery")
+            if isinstance(meta_query, dict) and not isinstance(payload.get("resolvedMeta"), dict):
+                def _resolve_meta_bg() -> None:
+                    try:
+                        res = lookup_media_metadata(meta_query)
+                        if isinstance(res, dict) and res.get("ok"):
+                            with self._lock:
+                                pl = self._job_payloads.get(job_id)
+                                if pl is not None and not cancel_ev.is_set():
+                                    pl["resolvedMeta"] = res
+                                    self._recompute_job_metadata_locked(job_id)
+                    except Exception:
+                        with self._lock:
+                            j_ref = self._jobs.get(job_id)
+                            if j_ref is not None and j_ref.get("metadataStatus") == "resolving":
+                                j_ref["metadataStatus"] = "ready"
+                meta_thread = threading.Thread(target=_resolve_meta_bg, daemon=True)
+                meta_thread.start()
+
             # Download video, audio and subtitle tracks concurrently (across multiple hosts!)
             tasks: List[Tuple[str, Dict[str, Any], Path]] = []
             if video_spec:
@@ -2996,7 +3361,12 @@ class CompanionApp:
                     return
                 mi = probe_media_file(self.ffprobe, sample_path)
                 if mi:
-                    self._update_job(job_id, mediaInfo=mi)
+                    with self._lock:
+                        j_ref = self._jobs.get(job_id)
+                        if j_ref is not None and j_ref.get("state") != "cancelled":
+                            j_ref["mediaInfo"] = mi
+                            j_ref["updatedAt"] = time.time()
+                            self._recompute_job_metadata_locked(job_id)
 
             with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, max(1, len(tasks)))) as track_pool:
                 fut_map = {
@@ -3024,6 +3394,15 @@ class CompanionApp:
             if cancel_ev.is_set():
                 raise CancelledError("download cancelled")
 
+            # Wait briefly for parallel metadata lookup to finish before locking metadata for muxing
+            if meta_thread is not None and meta_thread.is_alive():
+                wait_until = time.time() + 5.0
+                while meta_thread.is_alive() and time.time() < wait_until and not cancel_ev.is_set():
+                    meta_thread.join(timeout=0.1)
+
+            if cancel_ev.is_set():
+                raise CancelledError("download cancelled")
+
             # Atomically lock metadataEditable=False and snapshot any live edits made while downloading
             with self._lock:
                 live_payload = copy.deepcopy(self._job_payloads.get(job_id) or payload)
@@ -3036,8 +3415,8 @@ class CompanionApp:
                 raise RuntimeError("ffmpeg not found on PATH")
 
             container = str(live_payload.get("container") or container).strip().lower() or "mkv"
-            final_path = unique_output_path(self.output_dir, live_payload["filename"], container, bool(live_payload.get("overwrite")))
-            part_path = final_path.with_name(f"{final_path.stem}.part.{container}")
+            self.output_dir.mkdir(parents=True, exist_ok=True)
+            part_path = self.output_dir / f".streamcatch-{job_id}.part.{container}"
 
             live_audio_specs = live_payload.get("audio") if isinstance(live_payload.get("audio"), list) else audio_specs
             live_sub_specs = live_payload.get("subtitles") if isinstance(live_payload.get("subtitles"), list) else sub_specs
@@ -3088,6 +3467,8 @@ class CompanionApp:
                 part_path.unlink(missing_ok=True)
                 raise RuntimeError(f"ffmpeg failed ({rc}): {stderr.strip()}")
 
+            # Atomically rename temporary output file to final resolved filename only after everything is done
+            final_path = unique_output_path(self.output_dir, live_payload["filename"], container, bool(live_payload.get("overwrite")))
             os.replace(part_path, final_path)
             if thumb_file and thumb_file.exists():
                 want_sidecar = bool(thumb_cfg.get("saveSidecar")) or not bool(thumb_cfg.get("embed", True)) or (container not in COVER_ART_CONTAINERS)

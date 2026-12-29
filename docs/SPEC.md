@@ -211,6 +211,14 @@ StreamCatch never defaults to opaque stream IDs (`index.m3u8`, `master.mpd`, `pl
   and DOM metadata at detection time (`selectFilenameContext`). During async auto-download probing,
   fast navigation to another page never replaces the originating page's filename; live DOM metadata
   is merged only when the tab is still on the same URL.
+- **Temp-first download, parallel metadata resolution & atomic final rename:** Downloads begin
+  immediately into a per-job temporary staging directory (`.streamcatch-tmp/<job_id>/`) and mux
+  into a temporary output file (`.streamcatch-<job_id>.part.<container>`). Online metadata lookup
+  (`metadataQuery`) and first-block `ffprobe` telemetry (`mediaInfo`) run in parallel with chunk
+  downloading and automatically update the target filename and MKV/MP4 stream names/languages
+  (filling codec/channel/resolution and localized title tokens) without overwriting any field the
+  user manually edited via `POST /jobs/<id>/metadata`. Once downloading, metadata resolution, and
+  muxing succeed, the temporary file is atomically renamed to the final resolved output filename.
 
 ### 5.2 Stream-ID detector
 
