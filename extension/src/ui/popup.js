@@ -151,6 +151,10 @@ function renderCompanionStatus(state) {
 
   top.append(msg, actSel, shSel);
 
+  const guide = document.createElement('div');
+  guide.className = 'ch-guide';
+  guide.textContent = built.instruction;
+
   const row = document.createElement('div');
   row.className = 'ch-cmd-row';
   const inp = document.createElement('input');
@@ -160,19 +164,50 @@ function renderCompanionStatus(state) {
   inp.value = built.command;
   inp.onclick = () => inp.select();
 
+  const CLIPBOARD_SVG = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>';
+  const CHECK_SVG = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>';
+
+  const copyWrap = document.createElement('span');
+  copyWrap.className = 'copy-wrap';
+  const toast = document.createElement('span');
+  toast.className = 'copy-toast';
+  toast.setAttribute('role', 'status');
+  toast.textContent = `Copied! Paste & run in ${shell}`;
+
   const copyBtn = document.createElement('button');
-  copyBtn.className = 'btn sm';
-  copyBtn.textContent = 'Copy';
+  copyBtn.type = 'button';
+  copyBtn.className = 'btn icon-btn';
+  copyBtn.innerHTML = CLIPBOARD_SVG;
+  copyBtn.title = 'Copy command to clipboard';
+  copyBtn.setAttribute('aria-label', 'Copy command to clipboard');
+  let toastTimer = null;
   copyBtn.onclick = () => {
-    navigator.clipboard?.writeText(built.command).then(() => {
-      copyBtn.textContent = 'Copied!';
-      setTimeout(() => { copyBtn.textContent = 'Copy'; }, 1400);
-    }).catch(() => {
+    const showCopied = () => {
+      copyBtn.classList.add('copied');
+      copyBtn.innerHTML = CHECK_SVG;
+      toast.classList.add('show');
+      if (toastTimer) clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => {
+        copyBtn.classList.remove('copied');
+        copyBtn.innerHTML = CLIPBOARD_SVG;
+        toast.classList.remove('show');
+      }, 2200);
+    };
+    if (navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(built.command).then(showCopied).catch(() => {
+        inp.select();
+        document.execCommand?.('copy');
+        showCopied();
+      });
+    } else {
       inp.select();
-    });
+      document.execCommand?.('copy');
+      showCopied();
+    }
   };
-  row.append(inp, copyBtn);
-  box.append(top, row);
+  copyWrap.append(copyBtn, toast);
+  row.append(inp, copyWrap);
+  box.append(top, guide, row);
 }
 
 function closeContextMenu() {

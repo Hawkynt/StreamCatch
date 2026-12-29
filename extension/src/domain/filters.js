@@ -20,10 +20,132 @@ export const DEFAULT_GLOBAL_FILTER = Object.freeze({
   hideSegmentsWhenManifestPresent: true,
   requireVideo: false,
   requireAudio: false,
+  minAudioTracks: null,
+  maxAudioTracks: null,
   minHeight: 0,
   autoDownload: false,
   hideDrm: false,
 });
+
+const AUDIO_CODEC_RE = /(?:mp4a|aac|opus|ac-?3|ec-?3|vorbis|flac|mp3)/i;
+
+export function countCandidateAudioTracks(candidate) {
+  if (!candidate || typeof candidate !== 'object') return null;
+  const st = candidate.streamType || '';
+  if (st === 'subtitle') return 0;
+  if (st === 'audio') return 1;
+
+  const audioList = Array.isArray(candidate.audioTracks) ? candidate.audioTracks : [];
+  if (audioList.length > 0) return audioList.length;
+
+  if (candidate.hasAudio === false) return 0;
+
+  const variants = Array.isArray(candidate.variants) ? candidate.variants : [];
+  if (variants.length > 0) {
+    const hasMuxedAudio = variants.some((v) => v?.hasAudio === true || AUDIO_CODEC_RE.test(String(v?.codecs || '')));
+    if (hasMuxedAudio) return 1;
+    const allExplicitVideoOnly = variants.every((v) => v?.hasAudio === false || Boolean(v?.codecs));
+    if (allExplicitVideoOnly) return 0;
+  }
+
+  return null;
+}
+
+export function normalizeAudioConstraint(rule = {}, { inheritWhenUnset = false } = {}) {
+  const hasExplicit = rule && (
+    rule.minAudioTracks !== undefined
+    || rule.maxAudioTracks !== undefined
+    || rule.requireAudio !== undefined
+  );
+  if (inheritWhenUnset && !hasExplicit) {
+    return { mode: 'inherit', min: null, max: null, label: 'inherit' };
+  }
+
+  let min = null;
+  if (rule?.minAudioTracks !== undefined && rule?.minAudioTracks !== null && rule?.minAudioTracks !== '') {
+    const n = Number(rule.minAudioTracks);
+    if (Number.isInteger(n) && n >= 0) min = n;
+  } else if (rule?.requireAudio === true) {
+    min = 1;
+  }
+
+  let max = null;
+  if (rule?.maxAudioTracks !== undefined && rule?.maxAudioTracks !== null && rule?.maxAudioTracks !== '') {
+    const n = Number(rule.maxAudioTracks);
+    if (Number.isInteger(n) && n >= 0) max = n;
+  }
+
+  if (min === 0 && max === 0) {
+    return { mode: 'none', min: 0, max: 0, label: 'No audio (0)' };
+  }
+  if (min !== null && max !== null) {
+    if (min === max) {
+      return { mode: 'exact', min, max, label: `Exactly ${min} audio` };
+    }
+    const lo = Math.min(min, max);
+    const hi = Math.max(min, max);
+    return { mode: 'range', min: lo, max: hi, label: `${lo}–${hi} audio` };
+  }
+  if (min !== null) {
+    return { mode: 'at_least', min, max: null, label: `≥ ${min} audio` };
+  }
+  if (max !== null) {
+    return { mode: 'at_most', min: null, max, label: `≤ ${max} audio` };
+  }
+  return { mode: 'any', min: null, max: null, label: 'Any audio' };
+}
+
+export function buildAudioConstraintFields(mode, countA = 1, countB = null) {
+  const clamp = (v, fallback = 1) => {
+    const n = parseInt(v, 10);
+    return Number.isFinite(n) && n >= 0 ? n : fallback;
+  };
+  switch (mode) {
+    case 'inherit':
+      return {};
+    case 'none':
+      return { minAudioTracks: 0, maxAudioTracks: 0, requireAudio: false };
+    case 'exact': {
+      const n = clamp(countA, 1);
+      return { minAudioTracks: n, maxAudioTracks: n, requireAudio: n >= 1 };
+    }
+    case 'at_least': {
+      const n = clamp(countA, 1);
+      return { minAudioTracks: n, maxAudioTracks: null, requireAudio: n >= 1 };
+    }
+    case 'at_most': {
+      const n = clamp(countA, 1);
+      return { minAudioTracks: null, maxAudioTracks: n, requireAudio: false };
+    }
+    case 'range': {
+      const a = clamp(countA, 1);
+      const b = clamp(countB, Math.max(a, 2));
+      const lo = Math.min(a, b);
+      const hi = Math.max(a, b);
+      return { minAudioTracks: lo, maxAudioTracks: hi, requireAudio: lo >= 1 };
+    }
+    case 'any':
+    default:
+      return { minAudioTracks: null, maxAudioTracks: null, requireAudio: false };
+  }
+}
+
+export function cloneDomainRule(domains = {}, sourcePattern = '', targetPattern = '') {
+  const srcKey = Object.keys(domains || {}).find((k) => k === sourcePattern || normalizeHostPattern(k) === normalizeHostPattern(sourcePattern));
+  if (!srcKey || !domains[srcKey]) {
+    return { ok: false, error: 'select a source domain rule to clone' };
+  }
+  const target = normalizeHostPattern(targetPattern);
+  if (!target) {
+    return { ok: false, error: 'enter a target domain or wildcard (e.g. *.example.org)' };
+  }
+  if (normalizeHostPattern(srcKey) === target) {
+    return { ok: false, error: 'target domain must differ from the source domain' };
+  }
+  const cloned = JSON.parse(JSON.stringify(domains[srcKey]));
+  const nextDomains = { ...domains, [target]: cloned };
+  return { ok: true, pattern: target, domains: nextDomains, rule: cloned };
+}
 
 function formatBytes(bytes) {
   if (bytes >= 1048576) return `${(bytes / 1048576).toFixed(1)} MiB`;
@@ -151,17 +273,31 @@ export function evaluateFilter(candidate, rule, context = {}) {
     }
   }
 
-  if (r.requireAudio) {
-    const audioList = Array.isArray(candidate.audioTracks) ? candidate.audioTracks : [];
-    const variants = Array.isArray(candidate.variants) ? candidate.variants : [];
-    const hasAudioCodec = (codecs) => /(?:mp4a|aac|opus|ac-?3|ec-?3|vorbis|flac|mp3)/i.test(String(codecs || ''));
-    const hasSeparateAudio = audioList.length > 0;
-    const hasMuxedAudio = variants.some((v) => v.hasAudio === true || hasAudioCodec(v.codecs));
-    const explicitlyNoAudio = candidate.hasAudio === false
-      || (variants.length > 0 && !hasSeparateAudio && !hasMuxedAudio && variants.every((v) => v.hasAudio === false || Boolean(v.codecs)));
-
-    if (streamType === 'subtitle' || explicitlyNoAudio) {
-      return { accepted: false, reason: 'requires at least one audio stream alongside video' };
+  const audioRule = normalizeAudioConstraint(r);
+  if (audioRule.mode !== 'any') {
+    const audioCount = countCandidateAudioTracks(candidate);
+    if (audioCount !== null) {
+      if (audioRule.mode === 'none' && audioCount > 0) {
+        return { accepted: false, reason: `requires no audio streams (found ${audioCount})` };
+      }
+      if (audioRule.mode === 'exact' && audioCount !== audioRule.min) {
+        return {
+          accepted: false,
+          reason: `requires exactly ${audioRule.min} audio stream${audioRule.min === 1 ? '' : 's'} (found ${audioCount})`,
+        };
+      }
+      if (audioRule.min !== null && audioCount < audioRule.min) {
+        return {
+          accepted: false,
+          reason: `requires at least ${audioRule.min} audio stream${audioRule.min === 1 ? '' : 's'} (found ${audioCount})`,
+        };
+      }
+      if (audioRule.max !== null && audioCount > audioRule.max) {
+        return {
+          accepted: false,
+          reason: `allows at most ${audioRule.max} audio stream${audioRule.max === 1 ? '' : 's'} (found ${audioCount})`,
+        };
+      }
     }
   }
 
@@ -246,16 +382,20 @@ export function deriveSimilarDomainRule(candidate = {}) {
   const hasAudioCodec = (codecs) => /(?:mp4a|aac|opus|ac-?3|ec-?3|vorbis|flac|mp3)/i.test(String(codecs || ''));
 
   const isVideoType = st === 'hls' || st === 'dash' || st === 'progressive' || st === 'extractor';
-  const hasAudio = st === 'audio'
-    || audioList.length > 0
-    || variants.some((v) => v.hasAudio === true || hasAudioCodec(v.codecs))
-    || (st === 'progressive' && candidate.hasAudio !== false);
+  const audioCount = countCandidateAudioTracks(candidate);
+  const hasAudio = audioCount !== null
+    ? audioCount > 0
+    : (st === 'progressive' && candidate.hasAudio !== false);
+
+  const audioFields = audioCount !== null && audioCount > 0
+    ? buildAudioConstraintFields('at_least', audioCount)
+    : (hasAudio ? buildAudioConstraintFields('at_least', 1) : buildAudioConstraintFields('any'));
 
   const rule = {
     enabled: true,
     allowedTypes: [st],
     requireVideo: isVideoType,
-    requireAudio: hasAudio,
+    ...audioFields,
   };
 
   const dur = Number(candidate.durationSeconds || 0);

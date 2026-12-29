@@ -107,12 +107,19 @@ export function buildCompanionCommands({
   const act = action === 'restart' ? 'restart' : 'start';
   const sh = shell === 'pwsh' || shell === 'cmd' ? shell : 'sh';
 
+  const shellNames = {
+    sh: 'a terminal (sh/bash/zsh)',
+    pwsh: 'PowerShell (pwsh)',
+    cmd: 'Command Prompt (cmd)',
+  };
+  const instruction = `Open ${shellNames[sh]}, paste this command, and press Enter to ${act} the companion:`;
+
   if (sh === 'sh') {
     const q = quoteSh(path);
     const command = act === 'restart'
       ? `pkill -f 'streamcatch\\.py serve' 2>/dev/null || true; sleep 0.3; nohup python3 ${q} serve --port ${safePort} >/dev/null 2>&1 &`
       : `python3 ${q} serve --port ${safePort}`;
-    return { shell: 'sh', action: act, port: safePort, scriptPath: path, command };
+    return { shell: 'sh', action: act, port: safePort, scriptPath: path, command, instruction };
   }
 
   if (sh === 'pwsh') {
@@ -121,14 +128,14 @@ export function buildCompanionCommands({
     const command = act === 'restart'
       ? `Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*streamcatch.py*serve*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }; Start-Process -WindowStyle Hidden python -ArgumentList ${arg0},'serve','--port','${safePort}'`
       : `python ${q} serve --port ${safePort}`;
-    return { shell: 'pwsh', action: act, port: safePort, scriptPath: path, command };
+    return { shell: 'pwsh', action: act, port: safePort, scriptPath: path, command, instruction };
   }
 
   const q = quoteDouble(path);
   const command = act === 'restart'
     ? `powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*streamcatch.py*serve*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }" & start "" /b python ${q} serve --port ${safePort}`
     : `python ${q} serve --port ${safePort}`;
-  return { shell: 'cmd', action: act, port: safePort, scriptPath: path, command };
+  return { shell: 'cmd', action: act, port: safePort, scriptPath: path, command, instruction };
 }
 
 export function validateDownloadJob(job) {

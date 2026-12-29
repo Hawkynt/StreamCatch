@@ -7,6 +7,10 @@ import {
   deriveSimilarDomainRule,
   shouldAutoDownload,
   findDuplicateJob,
+  countCandidateAudioTracks,
+  normalizeAudioConstraint,
+  buildAudioConstraintFields,
+  cloneDomainRule,
 } from '../extension/src/domain/filters.js';
 
 test('resolveEffectiveFilter prioritizes exact host over specific wildcard over parent wildcard over global', () => {
@@ -347,4 +351,102 @@ test('findDuplicateJob detects duplicate active/done downloads by URL or filenam
     findDuplicateJob({ sourceUrl: 'https://cdn.example/ep1/master.m3u8', filename: 'Example Show S04E01', container: 'mkv' }, jobs, { includeDone: true }),
     null,
   );
+});
+
+test('audio track count rules support none (0), exact (1 or 2), at least, at most, range and legacy requireAudio', () => {
+  const noAudioStream = {
+    url: 'https://cdn.example/silent.m3u8',
+    streamType: 'hls',
+    variants: [{ width: 1920, height: 1080, codecs: 'avc1.64002a', hasAudio: false }],
+    audioTracks: [],
+  };
+  const oneAudioStream = {
+    url: 'https://cdn.example/one.m3u8',
+    streamType: 'hls',
+    variants: [{ width: 1920, height: 1080, codecs: 'avc1.64002a' }],
+    audioTracks: [{ language: 'deu', url: 'https://cdn.example/de.m3u8' }],
+  };
+  const twoAudioStream = {
+    url: 'https://cdn.example/two.m3u8',
+    streamType: 'hls',
+    variants: [{ width: 1920, height: 1080, codecs: 'avc1.64002a' }],
+    audioTracks: [
+      { language: 'deu', url: 'https://cdn.example/de.m3u8' },
+      { language: 'eng', url: 'https://cdn.example/en.m3u8' },
+    ],
+  };
+  const unprobedStream = {
+    url: 'https://cdn.example/unprobed.m3u8',
+    streamType: 'hls',
+    variants: [],
+    audioTracks: [],
+  };
+
+  assert.equal(countCandidateAudioTracks(noAudioStream), 0);
+  assert.equal(countCandidateAudioTracks(oneAudioStream), 1);
+  assert.equal(countCandidateAudioTracks(twoAudioStream), 2);
+  assert.equal(countCandidateAudioTracks(unprobedStream), null);
+
+  // Force no audio (0)
+  const noneRule = { ...DEFAULT_GLOBAL_FILTER, ...buildAudioConstraintFields('none') };
+  assert.equal(normalizeAudioConstraint(noneRule).mode, 'none');
+  assert.equal(evaluateFilter(noAudioStream, noneRule, {}).accepted, true);
+  assert.equal(evaluateFilter(oneAudioStream, noneRule, {}).accepted, false);
+  assert.equal(evaluateFilter(twoAudioStream, noneRule, {}).accepted, false);
+
+  // Force exactly 1 audio stream
+  const exact1Rule = { ...DEFAULT_GLOBAL_FILTER, ...buildAudioConstraintFields('exact', 1) };
+  assert.equal(normalizeAudioConstraint(exact1Rule).mode, 'exact');
+  assert.equal(evaluateFilter(noAudioStream, exact1Rule, {}).accepted, false);
+  assert.equal(evaluateFilter(oneAudioStream, exact1Rule, {}).accepted, true);
+  assert.equal(evaluateFilter(twoAudioStream, exact1Rule, {}).accepted, false);
+
+  // Force exactly 2 audio streams
+  const exact2Rule = { ...DEFAULT_GLOBAL_FILTER, ...buildAudioConstraintFields('exact', 2) };
+  assert.equal(evaluateFilter(oneAudioStream, exact2Rule, {}).accepted, false);
+  assert.equal(evaluateFilter(twoAudioStream, exact2Rule, {}).accepted, true);
+
+  // At least 2 audio streams
+  const atLeast2Rule = { ...DEFAULT_GLOBAL_FILTER, ...buildAudioConstraintFields('at_least', 2) };
+  assert.equal(evaluateFilter(oneAudioStream, atLeast2Rule, {}).accepted, false);
+  assert.equal(evaluateFilter(twoAudioStream, atLeast2Rule, {}).accepted, true);
+
+  // At most 1 audio stream
+  const atMost1Rule = { ...DEFAULT_GLOBAL_FILTER, ...buildAudioConstraintFields('at_most', 1) };
+  assert.equal(evaluateFilter(noAudioStream, atMost1Rule, {}).accepted, true);
+  assert.equal(evaluateFilter(oneAudioStream, atMost1Rule, {}).accepted, true);
+  assert.equal(evaluateFilter(twoAudioStream, atMost1Rule, {}).accepted, false);
+
+  // Unprobed HLS stream is not falsely rejected before probing populates track counts
+  assert.equal(evaluateFilter(unprobedStream, exact2Rule, {}).accepted, true);
+
+  // Legacy requireAudio: true still normalizes to at_least 1
+  const legacy = normalizeAudioConstraint({ requireAudio: true });
+  assert.equal(legacy.mode, 'at_least');
+  assert.equal(legacy.min, 1);
+});
+
+test('cloneDomainRule deep-clones an existing domain rule onto a new domain without mutating source', () => {
+  const domains = {
+    '*.example.org': {
+      enabled: true,
+      allowedTypes: ['hls'],
+      minHeight: 720,
+      minAudioTracks: 2,
+      maxAudioTracks: 2,
+      autoDownload: true,
+    },
+  };
+  const res = cloneDomainRule(domains, '*.example.org', '  *.Other-Site.NET ');
+  assert.equal(res.ok, true);
+  assert.equal(res.pattern, '*.other-site.net');
+  assert.deepEqual(res.domains['*.other-site.net'], domains['*.example.org']);
+
+  // Mutating the clone must not mutate the source rule
+  res.domains['*.other-site.net'].allowedTypes.push('dash');
+  assert.deepEqual(domains['*.example.org'].allowedTypes, ['hls']);
+
+  // Rejects empty or identical target domain
+  assert.equal(cloneDomainRule(domains, '*.example.org', '').ok, false);
+  assert.equal(cloneDomainRule(domains, '*.example.org', '*.example.org').ok, false);
 });

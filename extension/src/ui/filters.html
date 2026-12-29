@@ -2,41 +2,254 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <title>StreamCatch — Per-Domain Filters</title>
+  <title>StreamCatch — Filters &amp; Preferences</title>
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
   <div class="head">
     <img src="../../icons/icon-32.png" alt="">
-    <span>StreamCatch — Per-Domain &amp; Global Stream Filters</span>
+    <span>StreamCatch — Stream Filters &amp; Naming Preferences</span>
   </div>
   <div class="page">
-    <div class="panel">
-      <h2>Global Default Filter</h2>
-      <div class="grid-2">
-        <div class="field">
-          <label for="g-min-size">Minimum file size (KiB)</label>
-          <input id="g-min-size" type="number" min="0" value="256">
+    <div class="tabs" role="tablist">
+      <button class="active" id="tab-domains" data-pane="pane-domains">Per-Domain Rules (<span id="domain-count">0</span>)</button>
+      <button id="tab-global" data-pane="pane-global">Global Defaults</button>
+      <button id="tab-prefs" data-pane="pane-prefs">Filename Template &amp; Track Order</button>
+    </div>
+
+    <div class="status-msg" id="status"></div>
+
+    <!-- PANE 1: Per-Domain Rules (selectable grid + inline rule editor) -->
+    <div id="pane-domains" style="display:flex; flex-direction:column; gap:12px;">
+      <div class="draft-banner" id="draft-banner"></div>
+
+      <div class="panel">
+        <div class="toolbar-row">
+          <input class="search-input" id="domain-search" type="search" placeholder="Search domain rules (e.g. *.example.org)…">
+          <button class="btn sm" id="new-domain-btn">+ New rule</button>
+          <button class="btn sm secondary" id="clone-selected-btn" disabled>Clone to domain…</button>
+          <button class="btn sm secondary" id="toggle-selected-btn" disabled>Mute / Enable</button>
+          <button class="btn sm danger" id="delete-selected-btn" disabled>Delete</button>
         </div>
-        <div class="field">
-          <label for="g-min-dur">Minimum duration (seconds)</label>
-          <input id="g-min-dur" type="number" min="0" value="10">
+
+        <div class="rules-grid-wrap">
+          <table class="rules selectable" aria-label="Per-domain filter rules">
+            <thead>
+              <tr>
+                <th>Domain / Wildcard</th>
+                <th>Status</th>
+                <th>Stream Types</th>
+                <th>Quality / Size / Duration</th>
+                <th>Audio Streams</th>
+                <th style="width:1%;"></th>
+              </tr>
+            </thead>
+            <tbody id="domain-rows"></tbody>
+          </table>
         </div>
       </div>
-      <div class="field">
-        <label for="g-patterns">Blocked URL patterns (one regex per line)</label>
-        <textarea id="g-patterns" rows="3"></textarea>
-      </div>
-      <div style="display:flex; gap:14px; align-items:center; flex-wrap:wrap;">
-        <label><input type="checkbox" id="g-hide-segs" checked> Hide raw segments when manifest present</label>
-        <label><input type="checkbox" id="g-req-video"> Require video</label>
-        <label><input type="checkbox" id="g-req-audio"> Require ≥ 1 audio stream</label>
-        <label><input type="checkbox" id="g-hide-drm"> Hide DRM-protected streams</label>
-        <button class="btn" id="save-global" style="margin-left:auto;">Save global defaults</button>
+
+      <div class="editor-panel" id="domain-editor">
+        <div class="editor-head">
+          <h3 id="editor-title">New Domain Rule</h3>
+          <span class="badge muted" id="editor-badge">New</span>
+          <span class="spacer" style="flex:1;"></span>
+          <button class="btn sm secondary" id="editor-clone-btn" disabled>Clone to…</button>
+          <button class="btn sm secondary" id="editor-reset-btn">Reset fields</button>
+          <button class="btn" id="save-domain-btn">Save domain rule</button>
+        </div>
+
+        <div class="clone-bar hidden" id="clone-bar">
+          <span style="font-weight:600;">Clone <code id="clone-source-label"></code> to:</span>
+          <input id="clone-target-input" type="text" placeholder="e.g. *.other-site.org">
+          <button class="btn sm" id="clone-confirm-btn">Clone &amp; Edit</button>
+          <button class="btn sm secondary" id="clone-cancel-btn">Cancel</button>
+        </div>
+
+        <div class="grid-2">
+          <div class="section-box">
+            <h4>Target &amp; Automation</h4>
+            <div class="field">
+              <label for="d-pattern">Domain or wildcard (e.g. video.example.org or *.example.org)</label>
+              <input id="d-pattern" type="text" placeholder="video.example.org">
+            </div>
+            <div style="display:flex; gap:14px; flex-wrap:wrap; align-items:center;">
+              <label><input type="checkbox" id="d-enabled" checked> Detection enabled</label>
+              <label><input type="checkbox" id="d-auto-download"> Auto-download matches</label>
+              <label><input type="checkbox" id="d-req-video"> Require video</label>
+            </div>
+            <div class="field">
+              <label for="d-hide-drm">DRM visibility</label>
+              <select id="d-hide-drm">
+                <option value="inherit">Inherit global</option>
+                <option value="show">Show DRM badge (cannot download)</option>
+                <option value="hide">Hide DRM streams completely</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="section-box">
+            <h4>Audio Stream Count Requirement</h4>
+            <div class="audio-rule-row">
+              <select id="d-audio-mode" aria-label="Audio stream count rule">
+                <option value="inherit">Inherit global</option>
+                <option value="any">Any audio count</option>
+                <option value="none">No audio (0 streams)</option>
+                <option value="exact">Exactly N audio stream(s)</option>
+                <option value="at_least">At least N audio stream(s)</option>
+                <option value="at_most">At most N audio stream(s)</option>
+                <option value="range">Between min and max</option>
+              </select>
+              <label id="d-audio-n-wrap" class="hidden" style="display:inline-flex; align-items:center; gap:4px;">
+                <span class="muted" id="d-audio-n-label">Count:</span>
+                <input id="d-audio-n" type="number" min="0" max="32" value="1">
+              </label>
+              <label id="d-audio-max-wrap" class="hidden" style="display:inline-flex; align-items:center; gap:4px;">
+                <span class="muted">to</span>
+                <input id="d-audio-max" type="number" min="0" max="32" value="2">
+              </label>
+            </div>
+            <div class="muted" id="d-audio-summary">Inherits the global audio stream count rule.</div>
+            <div class="preset-chips" id="d-audio-presets">
+              <button type="button" class="chip-btn" data-audio-preset="none">No audio (0)</button>
+              <button type="button" class="chip-btn" data-audio-preset="exact:1">Exactly 1</button>
+              <button type="button" class="chip-btn" data-audio-preset="exact:2">Exactly 2</button>
+              <button type="button" class="chip-btn" data-audio-preset="at_least:1">≥ 1 audio</button>
+              <button type="button" class="chip-btn" data-audio-preset="at_least:2">≥ 2 audio</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="section-box">
+            <h4>Allowed Stream Types</h4>
+            <div class="muted">Leave all unchecked to inherit global allowed types.</div>
+            <div class="type-pills" id="d-types">
+              <label><input type="checkbox" value="hls"> HLS</label>
+              <label><input type="checkbox" value="dash"> DASH</label>
+              <label><input type="checkbox" value="progressive"> Progressive</label>
+              <label><input type="checkbox" value="audio"> Audio</label>
+              <label><input type="checkbox" value="subtitle"> Subtitle</label>
+              <label><input type="checkbox" value="extractor"> Extractor</label>
+            </div>
+          </div>
+
+          <div class="section-box">
+            <h4>Quality, Size &amp; Duration Floors</h4>
+            <div style="display:grid; grid-template-columns:repeat(3, minmax(0, 1fr)); gap:8px;">
+              <div class="field">
+                <label for="d-min-height">Min height (px)</label>
+                <input id="d-min-height" type="number" min="0" placeholder="inherit" style="width:100%; min-width:0;">
+              </div>
+              <div class="field">
+                <label for="d-min-size">Min size (KiB)</label>
+                <input id="d-min-size" type="number" min="0" placeholder="inherit" style="width:100%; min-width:0;">
+              </div>
+              <div class="field">
+                <label for="d-min-dur">Min duration (s)</label>
+                <input id="d-min-dur" type="number" min="0" placeholder="inherit" style="width:100%; min-width:0;">
+              </div>
+            </div>
+            <div class="preset-chips" id="d-height-presets">
+              <button type="button" class="chip-btn" data-height="">Inherit</button>
+              <button type="button" class="chip-btn" data-height="240">≥240p</button>
+              <button type="button" class="chip-btn" data-height="480">≥480p</button>
+              <button type="button" class="chip-btn" data-height="720">≥720p</button>
+              <button type="button" class="chip-btn" data-height="1080">≥1080p</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="section-box">
+            <h4>URL Pattern Overrides</h4>
+            <div class="field">
+              <label for="d-allow-patterns">Allowed URL patterns (optional, one regex per line)</label>
+              <textarea id="d-allow-patterns" rows="2" placeholder="Leave empty to allow any non-blocked URL"></textarea>
+            </div>
+            <div class="field">
+              <label for="d-block-patterns">Blocked URL patterns (optional, overrides global when set)</label>
+              <textarea id="d-block-patterns" rows="2" placeholder="Leave empty to inherit global blocked patterns"></textarea>
+            </div>
+          </div>
+
+          <div class="section-box">
+            <h4>Domain Track Selection Priority</h4>
+            <div class="field">
+              <label for="d-pref-res">Preferred resolutions (comma-separated, e.g. 1080p, 720p)</label>
+              <input id="d-pref-res" type="text" placeholder="inherit global">
+            </div>
+            <div class="field">
+              <label for="d-pref-audio">Preferred audio ISO 639-2 codes (e.g. deu, eng)</label>
+              <input id="d-pref-audio" type="text" placeholder="inherit global">
+            </div>
+          </div>
+        </div>
       </div>
     </div>
 
-    <div class="panel">
+    <!-- PANE 2: Global Defaults -->
+    <div id="pane-global" class="panel hidden">
+      <h2>Global Default Filter (inherited by all domains unless overridden)</h2>
+      <div class="grid-2">
+        <div class="section-box">
+          <h4>Size, Duration &amp; Quality Floors</h4>
+          <div style="display:grid; grid-template-columns:repeat(3, minmax(0, 1fr)); gap:8px;">
+            <div class="field">
+              <label for="g-min-size">Min size (KiB)</label>
+              <input id="g-min-size" type="number" min="0" value="256" style="width:100%; min-width:0;">
+            </div>
+            <div class="field">
+              <label for="g-min-dur">Min duration (s)</label>
+              <input id="g-min-dur" type="number" min="0" value="10" style="width:100%; min-width:0;">
+            </div>
+            <div class="field">
+              <label for="g-min-height">Min height (px)</label>
+              <input id="g-min-height" type="number" min="0" value="0" style="width:100%; min-width:0;">
+            </div>
+          </div>
+          <div style="display:flex; gap:14px; flex-wrap:wrap; align-items:center; margin-top:4px;">
+            <label><input type="checkbox" id="g-hide-segs" checked> Hide raw segments when manifest present</label>
+            <label><input type="checkbox" id="g-req-video"> Require video</label>
+            <label><input type="checkbox" id="g-hide-drm"> Hide DRM-protected streams</label>
+          </div>
+        </div>
+
+        <div class="section-box">
+          <h4>Global Audio Stream Count Requirement</h4>
+          <div class="audio-rule-row">
+            <select id="g-audio-mode" aria-label="Global audio stream count rule">
+              <option value="any">Any audio count</option>
+              <option value="none">No audio (0 streams)</option>
+              <option value="exact">Exactly N audio stream(s)</option>
+              <option value="at_least">At least N audio stream(s)</option>
+              <option value="at_most">At most N audio stream(s)</option>
+              <option value="range">Between min and max</option>
+            </select>
+            <label id="g-audio-n-wrap" class="hidden" style="display:inline-flex; align-items:center; gap:4px;">
+              <span class="muted" id="g-audio-n-label">Count:</span>
+              <input id="g-audio-n" type="number" min="0" max="32" value="1">
+            </label>
+            <label id="g-audio-max-wrap" class="hidden" style="display:inline-flex; align-items:center; gap:4px;">
+              <span class="muted">to</span>
+              <input id="g-audio-max" type="number" min="0" max="32" value="2">
+            </label>
+          </div>
+          <div class="muted" id="g-audio-summary">Allows any number of audio streams.</div>
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="g-patterns">Global blocked URL patterns (one regex per line)</label>
+        <textarea id="g-patterns" rows="4"></textarea>
+      </div>
+      <div style="display:flex; justify-content:flex-end;">
+        <button class="btn" id="save-global">Save global defaults</button>
+      </div>
+    </div>
+
+    <!-- PANE 3: Filename Template & Track Order -->
+    <div id="pane-prefs" class="panel hidden">
       <h2>Filename Template &amp; Ordered Track Preferences</h2>
       <div class="grid-2">
         <div class="field">
@@ -48,6 +261,7 @@
           <input id="pref-res" type="text" placeholder="2160p, 1080p, 720p, 480p">
         </div>
       </div>
+      <div class="preview-box" id="template-preview">Preview: Example Show - 4x01 (h264).5.1.mkv</div>
       <div class="grid-2">
         <div class="field">
           <label for="pref-audio">Preferred audio languages (3-letter ISO 639-2 order)</label>
@@ -62,85 +276,6 @@
         <label><input type="checkbox" id="pref-clean" checked> Auto-clean release tags &amp; format clutter from filenames</label>
         <button class="btn" id="save-prefs" style="margin-left:auto;">Save template &amp; preferences</button>
       </div>
-    </div>
-
-    <div class="panel">
-      <h2>Per-Domain Overrides</h2>
-      <div class="draft-banner" id="draft-banner"></div>
-      <table class="rules">
-        <thead>
-          <tr>
-            <th>Domain / Wildcard</th>
-            <th>Status</th>
-            <th>Min Size</th>
-            <th>Min Duration</th>
-            <th>Allowed Types / Requirements</th>
-            <th></th>
-          </tr>
-        </thead>
-        <tbody id="domain-rows"></tbody>
-      </table>
-      <div class="grid-2" style="margin-top:6px;">
-        <div class="field">
-          <label for="d-pattern">Domain or wildcard (e.g. *.example.org)</label>
-          <input id="d-pattern" type="text" placeholder="video.example.org">
-        </div>
-        <div class="grid-2">
-          <div class="field">
-            <label for="d-min-size">Min size (KiB)</label>
-            <input id="d-min-size" type="number" min="0" placeholder="inherit">
-          </div>
-          <div class="field">
-            <label for="d-min-dur">Min duration (s)</label>
-            <input id="d-min-dur" type="number" min="0" placeholder="inherit">
-          </div>
-        </div>
-      </div>
-      <div class="grid-2">
-        <div class="field">
-          <label for="d-min-height">Min video resolution height (px, e.g. 240, 720, 1080)</label>
-          <input id="d-min-height" type="number" min="0" placeholder="0 (any)">
-        </div>
-        <div class="field">
-          <label>Allowed stream types (leave all unchecked to inherit global)</label>
-          <div class="type-pills" id="d-types">
-            <label><input type="checkbox" value="hls"> HLS</label>
-            <label><input type="checkbox" value="dash"> DASH</label>
-            <label><input type="checkbox" value="progressive"> Progressive</label>
-            <label><input type="checkbox" value="audio"> Audio</label>
-            <label><input type="checkbox" value="subtitle"> Subtitle</label>
-            <label><input type="checkbox" value="extractor"> Extractor</label>
-          </div>
-        </div>
-      </div>
-      <div class="grid-2">
-        <div class="field">
-          <label for="d-allow-patterns">Allowed URL patterns (optional, one regex per line)</label>
-          <textarea id="d-allow-patterns" rows="2" placeholder="Leave empty to allow any non-blocked URL"></textarea>
-        </div>
-        <div class="field">
-          <label for="d-block-patterns">Blocked URL patterns (optional, overrides global when set)</label>
-          <textarea id="d-block-patterns" rows="2" placeholder="Leave empty to inherit global blocked patterns"></textarea>
-        </div>
-      </div>
-      <div class="grid-2">
-        <div class="field">
-          <label for="d-pref-res">Domain preferred resolutions (optional, e.g. 1080p, 720p)</label>
-          <input id="d-pref-res" type="text" placeholder="inherit global">
-        </div>
-        <div class="field">
-          <label for="d-pref-audio">Domain preferred audio ISO codes (optional, e.g. deu, eng)</label>
-          <input id="d-pref-audio" type="text" placeholder="inherit global">
-        </div>
-      </div>
-      <div style="display:flex; gap:14px; align-items:center; flex-wrap:wrap;">
-        <label><input type="checkbox" id="d-enabled" checked> Detection enabled</label>
-        <label><input type="checkbox" id="d-req-video"> Require video</label>
-        <label><input type="checkbox" id="d-req-audio"> Require ≥ 1 audio stream</label>
-        <label><input type="checkbox" id="d-auto-download"> Auto-download matching streams</label>
-        <button class="btn" id="add-domain" style="margin-left:auto;">Save domain rule</button>
-      </div>
-      <div class="status-msg" id="status"></div>
     </div>
   </div>
   <script type="module" src="filters.js"></script>

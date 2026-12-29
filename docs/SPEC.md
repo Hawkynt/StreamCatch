@@ -157,7 +157,9 @@ map of per-domain rules (`domains`), keyed by lowercase hostname or wildcard (`e
 | `blockedUrlPatterns` | `string[]` | `["doubleclick\\.net", "googlesyndication", "/ads/", "adserver", "beacon", "pixel", "preroll"]` | Case-insensitive regular expressions (invalid regexes fall back to literal substring match); matching URLs are rejected. |
 | `hideSegmentsWhenManifestPresent` | `boolean` | `true` | Hide raw `segment` entries when the tab has at least one `hls` or `dash` manifest. |
 | `requireVideo` | `boolean` | `false` | When `true`, reject audio-only and subtitle-only candidates. |
-| `requireAudio` | `boolean` | `false` | When `true`, reject streams known to have no audio track (neither muxed audio nor separate audio renditions). |
+| `minAudioTracks` | `number \| null` | `null` | Minimum required audio track count (`0` for none, `1` for ≥ 1, `2` for ≥ 2, `null` = no lower bound). Legacy `requireAudio: true` maps to `minAudioTracks: 1` when `minAudioTracks` is unset. |
+| `maxAudioTracks` | `number \| null` | `null` | Maximum allowed audio track count (`0` with `minAudioTracks: 0` = no audio; equal `min`/`max` = exact count e.g. exactly 1 or 2 audio streams; `null` = no upper bound). |
+| `requireAudio` | `boolean` | `false` | Legacy shorthand equivalent to `minAudioTracks: 1` when `minAudioTracks` is unset. |
 | `minHeight` | `number` | `0` | Minimum video height in pixels (e.g. `240`, `720`, `1080`). Candidates with known maximum variant height below `minHeight` are rejected. |
 | `autoDownload` | `boolean` | `false` | Opt-in per-domain rule: when `true` and a newly detected stream passes this domain's filter, is non-DRM, non-live, and not already queued, StreamCatch serializes per-page probing, probes it, and queues a download using the domain's ordered preferences and filename template. Master and child variant URLs and target `(filename, container)` are deduplicated so the same episode is never auto-queued twice. |
 | `hideDrm` | `boolean` | `false` | When `false` (default), DRM streams stay visible with a `DRM (unsupported)` badge so the owner knows why a stream cannot be saved; when `true`, they are hidden. |
@@ -370,7 +372,13 @@ HTTP endpoints:
     subtitle tracks, editable filename, container `MKV` / `MP4`, connection count), **All Open Tabs**
     (overview of all open browser tabs with detected streams and one-click batch queueing for
     selected tabs), and **Downloads** (live queue with multi-segment progress bars, **Stop & Save**,
-    **Cancel**, and **Clear finished**). Per-domain rules live in `filters.html`.
+    **Cancel**, and **Clear finished**).
+- **Per-domain & global filters editor (`src/ui/filters.html`):**
+  - Tabbed layout (**Per-Domain Rules** | **Global Defaults** | **Filename Template & Preferences**).
+  - Selectable per-domain rules grid where clicking any row loads it into the rule editor below,
+    with search filtering, inline **Clone to domain…** workflow, audio stream count rule picker
+    (`inherit`, `any`, `none (0)`, `exact N`, `at least N`, `at most N`, `between min–max`),
+    rename-safe saving, and live filename template preview.
   - Outside the extension (plain HTTP / `file://`), all UI pages render deterministic demo data for
     `tools/screenshots.sh`.
 

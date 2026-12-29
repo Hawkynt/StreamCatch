@@ -109,18 +109,22 @@ test('detectShellProfile and buildCompanionCommands generate valid sh, pwsh and 
 
   const shStart = buildCompanionCommands({ action: 'start', shell: 'sh', port: 8770, scriptPath: '/opt/my path/streamcatch.py' });
   assert.match(shStart.command, /python3 '\/opt\/my path\/streamcatch\.py' serve --port 8770/);
+  assert.match(shStart.instruction, /paste.*start the companion/i);
 
   const shRestart = buildCompanionCommands({ action: 'restart', shell: 'sh', port: 8771, scriptPath: '/opt/streamcatch.py' });
   assert.match(shRestart.command, /pkill/);
   assert.match(shRestart.command, /--port 8771/);
+  assert.match(shRestart.instruction, /restart the companion/i);
 
   const pwshRestart = buildCompanionCommands({ action: 'restart', shell: 'pwsh', port: 8770, scriptPath: 'C:\\Tools\\streamcatch.py' });
   assert.match(pwshRestart.command, /Stop-Process/);
   assert.match(pwshRestart.command, /Start-Process/);
   assert.match(pwshRestart.command, /8770/);
+  assert.match(pwshRestart.instruction, /PowerShell/i);
 
   const cmdStart = buildCompanionCommands({ action: 'start', shell: 'cmd', port: 8770, scriptPath: 'C:\\Tools\\streamcatch.py' });
   assert.match(cmdStart.command, /python "C:\\Tools\\streamcatch\.py" serve --port 8770/);
+  assert.match(cmdStart.instruction, /Command Prompt/i);
 
   const cmdRestart = buildCompanionCommands({ action: 'restart', shell: 'cmd', port: 8770 });
   assert.match(cmdRestart.command, /start "" \/b python/);
