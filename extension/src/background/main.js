@@ -267,6 +267,9 @@ async function ssFetchText(url, { referer = '', timeoutMs = SS_FETCH_TIMEOUT_MS 
       credentials: 'include',
       redirect: 'follow',
       headers,
+      // Firefox drops a forbidden Referer header; the standard referrer option
+      // applies on both engines (unsafe-url matches what the host players send).
+      ...(referer ? { referrer: referer, referrerPolicy: 'unsafe-url' } : {}),
     });
     const contentType = resp.headers.get('content-type') || '';
     const text = await resp.text();
