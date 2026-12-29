@@ -175,6 +175,13 @@ map of per-domain rules (`domains`), keyed by lowercase hostname or wildcard (`e
   match (`watch.sub.example.com`) wins over the most specific wildcard (`*.sub.example.com`, then
   `*.example.com`), which overrides only the fields explicitly set on that domain rule; unset fields
   inherit from `global`.
+- **Shared multi-domain rules:** A single filter rule (including its stream types, quality/codec
+  thresholds, default languages, auto-download flag, and bound template preset) may apply to
+  multiple hostnames/wildcards (`rule.domains: string[]`, e.g. `["*.site-a.example", "mirror.site-b.example"]`).
+  `resolveEffectiveFilter` scores every host pattern on every rule so exact matches still outrank
+  wildcards, and returns both `matchedPattern` and `matchedRuleKey`. Multi-value fields (hosts,
+  stream languages, codecs, resolutions) are configured via chip pickers instead of raw
+  comma-separated text entry.
 - **Given** a filter rejects a candidate, **then** `evaluateFilter(candidate, effectiveRule, context)`
   returns `{ accepted: false, reason }` (e.g. `"below minimum size (120 KiB < 256 KiB)"`,
   `"below minimum duration (4s < 10s)"`, `"blocked stream type: segment"`, `"matched blocked pattern: /ads/"`,

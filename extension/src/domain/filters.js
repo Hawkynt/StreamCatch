@@ -138,6 +138,22 @@ export function buildAudioConstraintFields(mode, countA = 1, countB = null) {
   }
 }
 
+export function getRuleHostPatterns(ruleKey = '', rule = null) {
+  const rawList = Array.isArray(rule?.domains) && rule.domains.length > 0
+    ? rule.domains
+    : String(ruleKey || '').split(',');
+  const out = [];
+  const seen = new Set();
+  for (const item of rawList) {
+    const p = normalizeHostPattern(item);
+    if (p && !seen.has(p)) {
+      seen.add(p);
+      out.push(p);
+    }
+  }
+  return out;
+}
+
 export function cloneDomainRule(domains = {}, sourcePattern = '', targetPattern = '') {
   const srcKey = Object.keys(domains || {}).find((k) => k === sourcePattern || normalizeHostPattern(k) === normalizeHostPattern(sourcePattern));
   if (!srcKey || !domains[srcKey]) {
@@ -151,6 +167,7 @@ export function cloneDomainRule(domains = {}, sourcePattern = '', targetPattern 
     return { ok: false, error: 'target domain must differ from the source domain' };
   }
   const cloned = JSON.parse(JSON.stringify(domains[srcKey]));
+  delete cloned.domains;
   const nextDomains = { ...domains, [target]: cloned };
   return { ok: true, pattern: target, domains: nextDomains, rule: cloned };
 }
@@ -188,23 +205,29 @@ export function resolveEffectiveFilter(hostname, filterConfig) {
   let bestScore = -1;
   let bestOverride = null;
   let matchedPattern = null;
+  let matchedRuleKey = null;
 
-  for (const [pattern, override] of Object.entries(domains)) {
+  for (const [ruleKey, override] of Object.entries(domains)) {
     if (!override || typeof override !== 'object') continue;
-    const score = wildcardSpecificity(hostname, pattern);
-    if (score > bestScore) {
-      bestScore = score;
-      bestOverride = override;
-      matchedPattern = pattern;
+    const patterns = getRuleHostPatterns(ruleKey, override);
+    for (const pat of patterns) {
+      const score = wildcardSpecificity(hostname, pat);
+      if (score > bestScore) {
+        bestScore = score;
+        bestOverride = override;
+        matchedPattern = pat;
+        matchedRuleKey = ruleKey;
+      }
     }
   }
 
-  if (!bestOverride) return { ...base, matchedPattern: null };
+  if (!bestOverride) return { ...base, matchedPattern: null, matchedRuleKey: null };
   const merged = { ...base };
   for (const [k, v] of Object.entries(bestOverride)) {
     if (v !== undefined) merged[k] = v;
   }
   merged.matchedPattern = matchedPattern;
+  merged.matchedRuleKey = matchedRuleKey;
   return merged;
 }
 

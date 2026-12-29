@@ -701,4 +701,87 @@ table.rules.selectable tbody tr.selected {
 .progress-bar .seg-fill.pending {
   background: rgba(148, 163, 184, 0.35);
 }
+.chip-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--input-bg);
+}
+.chip-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  align-items: center;
+  min-height: 22px;
+}
+.chip-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid rgba(14, 165, 233, 0.45);
+  background: rgba(14, 165, 233, 0.14);
+  color: var(--fg);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.3;
+}
+.chip-pill .chip-num {
+  font-size: 10px;
+  font-weight: 700;
+  opacity: 0.75;
+}
+.chip-pill .chip-act {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  padding: 0 2px;
+  font-size: 11px;
+  line-height: 1;
+  opacity: 0.72;
+}
+.chip-pill .chip-act:hover {
+  opacity: 1;
+  color: var(--accent);
+}
+.chip-pill .chip-rm:hover {
+  color: var(--danger);
+}
+.chip-controls {
+  display: flex;
+  gap: 5px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.chip-controls select,
+.chip-controls input[type="text"] {
+  flex: 1;
+  min-width: 110px;
+  padding: 3px 6px;
+  font-size: 11px;
+  border-radius: 5px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--fg);
+}
+.domain-chip-cell {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  align-items: center;
+}
+.domain-chip-tag {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 5px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  font-size: 11px;
+  font-weight: 600;
+}
 .hidden { display: none !important; }

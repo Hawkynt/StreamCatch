@@ -6,9 +6,10 @@ import {
   normalizeAudioConstraint,
   buildAudioConstraintFields,
   cloneDomainRule,
+  getRuleHostPatterns,
 } from '../domain/filters.js';
 import { deriveFilename, parseEpisodeInfo } from '../domain/naming.js';
-import { LANGUAGES, formatLanguageOption } from '../domain/languages.js';
+import { LANGUAGES, normalizeIso639, formatLanguageOption } from '../domain/languages.js';
 import {
   TEMPLATE_TOKENS,
   BUILTIN_TEMPLATE_PRESETS,
@@ -32,6 +33,7 @@ const DEMO_CONFIG = {
   domains: {
     '*.example.org': {
       enabled: true,
+      domains: ['*.example.org', 'mirror.example.net'],
       minSizeBytes: 524288,
       minDurationSeconds: 15,
       minHeight: 240,
@@ -41,6 +43,9 @@ const DEMO_CONFIG = {
       requireAudio: true,
       autoDownload: true,
       allowedTypes: ['hls'],
+      allowedVideoCodecs: ['hevc', 'h264'],
+      defaultVideoLanguage: 'deu',
+      defaultAudioLanguages: ['deu', 'eng'],
       templatePresetId: 'bilingual-de-en',
     },
     'dual-audio.example.net': {
@@ -110,6 +115,382 @@ function populateLangSelect(sel, selectedCode = '') {
     if (lang.code === selectedCode) o.selected = true;
     sel.appendChild(o);
   }
+}
+
+const LANG_BY_CODE = new Map(LANGUAGES.map((l) => [l.code, l]));
+const PRESET_VIDEO_CODECS = ['hevc', 'av1', 'h264', 'vp9', 'vp8', 'mpeg4'];
+const PRESET_AUDIO_CODECS = ['eac3', 'ac3', 'aac', 'opus', 'flac', 'mp3', 'vorbis', 'dts'];
+const PRESET_RESOLUTIONS = ['2160p', '1440p', '1080p', '720p', '540p', '480p', '360p', '240p'];
+
+function formatLangChip(code) {
+  const norm = normalizeIso639(code) || String(code || '').toLowerCase();
+  const entry = LANG_BY_CODE.get(norm);
+  return entry ? `${entry.flag} ${entry.code.toUpperCase()}` : String(code || '').toUpperCase();
+}
+
+function createChipPicker(containerId, {
+  placeholder = 'None',
+  selectPlaceholder = '+ Pick…',
+  inputPlaceholder = '',
+  suggestions = [], // array of string or { value, label }
+  allowCustom = true,
+  allowDuplicates = false,
+  ordered = false,
+  numbered = false,
+  normalize = (v) => String(v || '').trim(),
+  formatLabel = (v) => String(v || ''),
+  onChange = null,
+} = {}) {
+  const root = document.getElementById(containerId);
+  if (!root) {
+    return { getValues: () => [], setValues: () => {}, setSuggestions: () => {}, focus: () => {} };
+  }
+  root.className = 'chip-picker';
+  const listEl = document.createElement('div');
+  listEl.className = 'chip-list';
+  const ctrlEl = document.createElement('div');
+  ctrlEl.className = 'chip-controls';
+
+  let values = [];
+  let suggestionItems = [];
+  let selEl = null;
+  let inpEl = null;
+
+  const fireChange = () => {
+    if (typeof onChange === 'function') onChange([...values]);
+  };
+
+  const addValue = (raw) => {
+    const parts = String(raw || '').split(',').map((p) => normalize(p)).filter(Boolean);
+    let added = false;
+    for (const v of parts) {
+      if (!allowDuplicates && values.includes(v)) continue;
+      values.push(v);
+      added = true;
+    }
+    if (added) {
+      render();
+      fireChange();
+    }
+    return added;
+  };
+
+  const rebuildSelect = () => {
+    if (!selEl) return;
+    selEl.innerHTML = '';
+    const ph = document.createElement('option');
+    ph.value = '';
+    ph.textContent = selectPlaceholder;
+    selEl.appendChild(ph);
+    for (const item of suggestionItems) {
+      const val = typeof item === 'string' ? item : item.value;
+      const lbl = typeof item === 'string' ? formatLabel(item) : item.label;
+      if (!allowDuplicates && values.includes(val)) continue;
+      const o = document.createElement('option');
+      o.value = val;
+      o.textContent = lbl;
+      selEl.appendChild(o);
+    }
+    selEl.value = '';
+  };
+
+  const render = () => {
+    listEl.innerHTML = '';
+    if (values.length === 0) {
+      const m = document.createElement('span');
+      m.className = 'muted';
+      m.style.fontSize = '11px';
+      m.textContent = placeholder;
+      listEl.appendChild(m);
+    } else {
+      values.forEach((v, idx) => {
+        const pill = document.createElement('span');
+        pill.className = 'chip-pill';
+        if (numbered) {
+          const num = document.createElement('span');
+          num.className = 'chip-num';
+          num.textContent = `#${idx + 1}`;
+          pill.appendChild(num);
+        }
+        const txt = document.createElement('span');
+        txt.textContent = formatLabel(v);
+        pill.appendChild(txt);
+        if (ordered && values.length > 1) {
+          if (idx > 0) {
+            const left = document.createElement('button');
+            left.type = 'button';
+            left.className = 'chip-act';
+            left.textContent = '◀';
+            left.title = 'Move earlier (higher priority)';
+            left.onclick = () => {
+              [values[idx - 1], values[idx]] = [values[idx], values[idx - 1]];
+              render();
+              fireChange();
+            };
+            pill.appendChild(left);
+          }
+          if (idx < values.length - 1) {
+            const right = document.createElement('button');
+            right.type = 'button';
+            right.className = 'chip-act';
+            right.textContent = '▶';
+            right.title = 'Move later (lower priority)';
+            right.onclick = () => {
+              [values[idx + 1], values[idx]] = [values[idx], values[idx + 1]];
+              render();
+              fireChange();
+            };
+            pill.appendChild(right);
+          }
+        }
+        const rm = document.createElement('button');
+        rm.type = 'button';
+        rm.className = 'chip-act chip-rm';
+        rm.textContent = '×';
+        rm.title = `Remove ${formatLabel(v)}`;
+        rm.onclick = () => {
+          values.splice(idx, 1);
+          render();
+          fireChange();
+        };
+        pill.appendChild(rm);
+        listEl.appendChild(pill);
+      });
+    }
+    rebuildSelect();
+  };
+
+  if (suggestions.length > 0 || !allowCustom) {
+    selEl = document.createElement('select');
+    selEl.setAttribute('aria-label', selectPlaceholder);
+    selEl.onchange = () => {
+      if (selEl.value) {
+        addValue(selEl.value);
+        selEl.value = '';
+      }
+    };
+    ctrlEl.appendChild(selEl);
+  }
+
+  if (allowCustom) {
+    inpEl = document.createElement('input');
+    inpEl.type = 'text';
+    inpEl.placeholder = inputPlaceholder || 'Add item…';
+    inpEl.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ',') {
+        e.preventDefault();
+        if (inpEl.value.trim()) {
+          addValue(inpEl.value);
+          inpEl.value = '';
+        }
+      } else if (e.key === 'Backspace' && !inpEl.value && values.length > 0) {
+        values.pop();
+        render();
+        fireChange();
+      }
+    });
+    const addBtn = document.createElement('button');
+    addBtn.type = 'button';
+    addBtn.className = 'btn sm secondary';
+    addBtn.textContent = '+';
+    addBtn.title = 'Add';
+    addBtn.onclick = () => {
+      if (inpEl.value.trim()) {
+        addValue(inpEl.value);
+        inpEl.value = '';
+      }
+      inpEl.focus();
+    };
+    ctrlEl.append(inpEl, addBtn);
+  }
+
+  root.innerHTML = '';
+  root.append(listEl, ctrlEl);
+  suggestionItems = [...suggestions];
+  render();
+
+  return {
+    getValues() {
+      // Also flush any pending text typed into the input box so saving never drops an un-entered value
+      if (inpEl?.value?.trim()) {
+        addValue(inpEl.value);
+        inpEl.value = '';
+      }
+      return [...values];
+    },
+    setValues(next = []) {
+      values = [];
+      for (const raw of (Array.isArray(next) ? next : [])) {
+        const v = normalize(raw);
+        if (!v) continue;
+        if (!allowDuplicates && values.includes(v)) continue;
+        values.push(v);
+      }
+      if (inpEl) inpEl.value = '';
+      render();
+    },
+    setSuggestions(next = []) {
+      suggestionItems = [...next];
+      if (!selEl && suggestionItems.length > 0) {
+        selEl = document.createElement('select');
+        selEl.setAttribute('aria-label', selectPlaceholder);
+        selEl.onchange = () => {
+          if (selEl.value) {
+            addValue(selEl.value);
+            selEl.value = '';
+          }
+        };
+        ctrlEl.prepend(selEl);
+      }
+      rebuildSelect();
+    },
+    focus() {
+      (inpEl || selEl)?.focus();
+    },
+  };
+}
+
+const LANG_SUGGESTIONS = LANGUAGES.map((l) => ({ value: l.code, label: formatLanguageOption(l) }));
+
+const chips = {
+  dDomains: createChipPicker('d-domains-chips', {
+    placeholder: 'Add one or more hosts (e.g. video.example.org, *.mirror.org)',
+    selectPlaceholder: '+ Pick existing host…',
+    inputPlaceholder: 'Type domain or *.wildcard + Enter…',
+    allowCustom: true,
+    normalize: (v) => normalizeHostPattern(v),
+  }),
+  dVcodecs: createChipPicker('d-vcodecs-chips', {
+    placeholder: 'Any video codec',
+    selectPlaceholder: '+ Video codec…',
+    inputPlaceholder: 'Custom codec…',
+    suggestions: PRESET_VIDEO_CODECS,
+    allowCustom: true,
+    normalize: (v) => String(v || '').trim().toLowerCase(),
+    formatLabel: (v) => String(v || '').toUpperCase(),
+  }),
+  dAcodecs: createChipPicker('d-acodecs-chips', {
+    placeholder: 'Any audio codec',
+    selectPlaceholder: '+ Audio codec…',
+    inputPlaceholder: 'Custom codec…',
+    suggestions: PRESET_AUDIO_CODECS,
+    allowCustom: true,
+    normalize: (v) => String(v || '').trim().toLowerCase(),
+    formatLabel: (v) => String(v || '').toUpperCase(),
+  }),
+  dPrefRes: createChipPicker('d-pref-res-chips', {
+    placeholder: 'Inherit global resolution order',
+    selectPlaceholder: '+ Resolution…',
+    inputPlaceholder: 'e.g. 1080p',
+    suggestions: PRESET_RESOLUTIONS,
+    allowCustom: true,
+    ordered: true,
+    normalize: (v) => String(v || '').trim().toLowerCase(),
+  }),
+  dPrefAudio: createChipPicker('d-pref-audio-chips', {
+    placeholder: 'Inherit global audio language order',
+    selectPlaceholder: '+ Add language…',
+    suggestions: LANG_SUGGESTIONS,
+    allowCustom: false,
+    ordered: true,
+    normalize: (v) => normalizeIso639(v) || String(v || '').trim().toLowerCase(),
+    formatLabel: formatLangChip,
+  }),
+  dDefaultAudioLangs: createChipPicker('d-default-audio-langs-chips', {
+    placeholder: 'Inherit / detect from stream',
+    selectPlaceholder: '+ Add track language…',
+    suggestions: LANG_SUGGESTIONS,
+    allowCustom: false,
+    allowDuplicates: true,
+    ordered: true,
+    numbered: true,
+    normalize: (v) => normalizeIso639(v) || String(v || '').trim().toLowerCase(),
+    formatLabel: formatLangChip,
+  }),
+  tbBoundDomains: createChipPicker('tb-domain-bindings-chips', {
+    placeholder: 'Global only (no specific domains bound)',
+    selectPlaceholder: '+ Bind existing domain…',
+    inputPlaceholder: 'Bind new domain or *.wildcard + Enter…',
+    allowCustom: true,
+    normalize: (v) => normalizeHostPattern(v),
+    onChange: (nextDomains) => { void syncPresetDomainBindings(nextDomains); },
+  }),
+  prefRes: createChipPicker('pref-res-chips', {
+    placeholder: 'Best available resolution',
+    selectPlaceholder: '+ Resolution…',
+    inputPlaceholder: 'e.g. 1080p',
+    suggestions: PRESET_RESOLUTIONS,
+    allowCustom: true,
+    ordered: true,
+    normalize: (v) => String(v || '').trim().toLowerCase(),
+  }),
+  prefAudio: createChipPicker('pref-audio-chips', {
+    placeholder: 'Any audio language',
+    selectPlaceholder: '+ Add language…',
+    suggestions: LANG_SUGGESTIONS,
+    allowCustom: false,
+    ordered: true,
+    normalize: (v) => normalizeIso639(v) || String(v || '').trim().toLowerCase(),
+    formatLabel: formatLangChip,
+  }),
+  prefSubs: createChipPicker('pref-subs-chips', {
+    placeholder: 'Any subtitle language',
+    selectPlaceholder: '+ Add language…',
+    suggestions: LANG_SUGGESTIONS,
+    allowCustom: false,
+    ordered: true,
+    normalize: (v) => normalizeIso639(v) || String(v || '').trim().toLowerCase(),
+    formatLabel: formatLangChip,
+  }),
+  prefDefaultAudioLangs: createChipPicker('pref-default-audio-langs-chips', {
+    placeholder: 'None (detect from stream)',
+    selectPlaceholder: '+ Add track language…',
+    suggestions: LANG_SUGGESTIONS,
+    allowCustom: false,
+    allowDuplicates: true,
+    ordered: true,
+    numbered: true,
+    normalize: (v) => normalizeIso639(v) || String(v || '').trim().toLowerCase(),
+    formatLabel: formatLangChip,
+  }),
+};
+
+function allKnownHostPatterns() {
+  const out = new Set();
+  for (const [k, r] of Object.entries(config.domains || {})) {
+    for (const p of getRuleHostPatterns(k, r)) out.add(p);
+  }
+  return [...out].sort();
+}
+
+let suppressBindingSync = false;
+async function syncPresetDomainBindings(nextDomains) {
+  if (suppressBindingSync) return;
+  const targetSet = new Set(nextDomains.map(normalizeHostPattern).filter(Boolean));
+  // Remove activePresetId from rules whose hosts are no longer in targetSet
+  for (const [k, r] of Object.entries(config.domains || {})) {
+    if (!r || r.templatePresetId !== activePresetId) continue;
+    const pats = getRuleHostPatterns(k, r);
+    if (!pats.some((p) => targetSet.has(p))) {
+      delete r.templatePresetId;
+    }
+  }
+  // Bind every host in targetSet to activePresetId (reusing existing matching rule or creating a new one)
+  for (const pat of targetSet) {
+    let matchedKey = null;
+    for (const [k, r] of Object.entries(config.domains || {})) {
+      if (getRuleHostPatterns(k, r).includes(pat)) {
+        matchedKey = k;
+        break;
+      }
+    }
+    if (matchedKey) {
+      config.domains[matchedKey].templatePresetId = activePresetId;
+    } else {
+      config.domains[pat] = { enabled: true, templatePresetId: activePresetId };
+    }
+  }
+  await persist(`Updated domain bindings for "${editingPresetDraft.name}".`);
 }
 
 function closeAutocomplete() {
@@ -289,44 +670,20 @@ function renderPresetSelectors() {
 }
 
 function renderDomainBindingsForActivePreset() {
-  const box = document.getElementById('tb-domain-bindings-list');
-  if (!box) return;
-  box.innerHTML = '';
-  const bound = Object.entries(config.domains || {})
-    .filter(([, r]) => r && r.templatePresetId === activePresetId)
-    .map(([pat]) => pat);
-  if (bound.length === 0) {
-    const m = document.createElement('span');
-    m.className = 'muted';
-    m.textContent = 'None (global only)';
-    box.appendChild(m);
-    return;
-  }
-  for (const pat of bound) {
-    const chip = document.createElement('span');
-    chip.className = 'chip-btn';
-    chip.style.display = 'inline-flex';
-    chip.style.alignItems = 'center';
-    chip.style.gap = '4px';
-    chip.textContent = pat;
-    const x = document.createElement('button');
-    x.type = 'button';
-    x.style.border = '0';
-    x.style.background = 'transparent';
-    x.style.color = 'inherit';
-    x.style.cursor = 'pointer';
-    x.style.padding = '0 2px';
-    x.textContent = '×';
-    x.title = `Unbind preset from ${pat}`;
-    x.onclick = async () => {
-      if (config.domains?.[pat]) {
-        delete config.domains[pat].templatePresetId;
-        await persist(`Unbound preset from ${pat}.`);
+  const known = allKnownHostPatterns();
+  chips.tbBoundDomains.setSuggestions(known);
+  chips.dDomains.setSuggestions(known);
+  const bound = [];
+  for (const [k, r] of Object.entries(config.domains || {})) {
+    if (r && r.templatePresetId === activePresetId) {
+      for (const p of getRuleHostPatterns(k, r)) {
+        if (!bound.includes(p)) bound.push(p);
       }
-    };
-    chip.appendChild(x);
-    box.appendChild(chip);
+    }
   }
+  suppressBindingSync = true;
+  chips.tbBoundDomains.setValues(bound);
+  suppressBindingSync = false;
 }
 
 function renderStreamRuleList(boxId, rules, kindField) {
@@ -566,17 +923,19 @@ function loadDomainRuleIntoForm(pattern, rule = {}, bannerMsg = '') {
   const isExisting = Boolean(pattern && config.domains?.[pattern]);
   selectedDomainKey = isExisting ? pattern : null;
 
+  const hostList = getRuleHostPatterns(pattern, rule);
   document.getElementById('editor-title').textContent = isExisting
-    ? `Editing: ${pattern}`
-    : (pattern ? `New Rule: ${pattern}` : 'New Domain Rule');
+    ? `Editing: ${hostList.join(', ') || pattern}`
+    : (hostList.length ? `New Rule: ${hostList.join(', ')}` : 'New Domain Rule');
   const badge = document.getElementById('editor-badge');
   if (badge) {
-    badge.textContent = isExisting ? (rule.enabled === false ? 'Muted' : 'Saved') : 'New';
+    badge.textContent = isExisting ? (rule.enabled === false ? 'Muted' : (hostList.length > 1 ? `Shared (${hostList.length} hosts)` : 'Saved')) : 'New';
     badge.className = `badge ${isExisting ? (rule.enabled === false ? 'drm' : 'mp4') : 'muted'}`;
   }
   document.getElementById('editor-clone-btn').disabled = !isExisting;
 
-  document.getElementById('d-pattern').value = pattern || '';
+  chips.dDomains.setSuggestions(allKnownHostPatterns());
+  chips.dDomains.setValues(hostList);
   document.getElementById('d-enabled').checked = rule.enabled !== false;
   document.getElementById('d-min-size').value = rule.minSizeBytes !== undefined ? String(Math.round(rule.minSizeBytes / 1024)) : '';
   document.getElementById('d-min-dur').value = rule.minDurationSeconds !== undefined ? String(rule.minDurationSeconds) : '';
@@ -590,14 +949,14 @@ function loadDomainRuleIntoForm(pattern, rule = {}, bannerMsg = '') {
   document.getElementById('d-block-patterns').value = (rule.blockedUrlPatterns || []).join('\n');
   document.getElementById('d-preset').value = rule.templatePresetId || '';
   document.getElementById('d-filename-tpl').value = rule.filenameTemplate || '';
-  document.getElementById('d-vcodecs').value = (rule.allowedVideoCodecs || []).join(', ');
-  document.getElementById('d-acodecs').value = (rule.allowedAudioCodecs || []).join(', ');
+  chips.dVcodecs.setValues(rule.allowedVideoCodecs || []);
+  chips.dAcodecs.setValues(rule.allowedAudioCodecs || []);
   document.getElementById('d-min-bitrate').value = rule.minBitrateKbps ? String(rule.minBitrateKbps) : '';
   document.getElementById('d-min-channels').value = rule.minAudioChannels ? String(rule.minAudioChannels) : '';
-  document.getElementById('d-pref-res').value = (rule.preferredResolutions || []).join(', ');
-  document.getElementById('d-pref-audio').value = (rule.preferredAudioLanguages || []).join(', ');
+  chips.dPrefRes.setValues(rule.preferredResolutions || []);
+  chips.dPrefAudio.setValues(rule.preferredAudioLanguages || []);
   populateLangSelect(document.getElementById('d-default-video-lang'), rule.defaultVideoLanguage || '');
-  document.getElementById('d-default-audio-langs').value = (rule.defaultAudioLanguages || []).join(', ');
+  chips.dDefaultAudioLangs.setValues(rule.defaultAudioLanguages || []);
 
   const allowed = new Set(Array.isArray(rule.allowedTypes) ? rule.allowedTypes : []);
   for (const cb of document.querySelectorAll('#d-types input[type="checkbox"]')) {
@@ -629,7 +988,7 @@ function renderDomainGrid() {
 
   const q = searchQuery.trim().toLowerCase();
   const filtered = q
-    ? entries.filter(([pat]) => pat.toLowerCase().includes(q))
+    ? entries.filter(([pat, rule]) => getRuleHostPatterns(pat, rule).some((h) => h.includes(q)))
     : entries;
 
   const tbody = document.getElementById('domain-rows');
@@ -672,9 +1031,16 @@ function renderDomainGrid() {
     const audioBadgeClass = audio.mode === 'inherit' ? 'muted' : (audio.mode === 'none' ? 'live' : 'mp4');
 
     const tdDom = document.createElement('td');
-    const strong = document.createElement('strong');
-    strong.textContent = pattern;
-    tdDom.appendChild(strong);
+    const hostPats = getRuleHostPatterns(pattern, rule);
+    const chipCell = document.createElement('div');
+    chipCell.className = 'domain-chip-cell';
+    for (const h of hostPats) {
+      const tag = document.createElement('span');
+      tag.className = 'domain-chip-tag';
+      tag.textContent = h;
+      chipCell.appendChild(tag);
+    }
+    tdDom.appendChild(chipCell);
 
     const tdStatus = document.createElement('td');
     tdStatus.innerHTML = `<span class="badge ${muted ? 'drm' : 'mp4'}">${muted ? 'Muted' : 'Active'}</span>${rule.autoDownload ? ' <span class="badge">AUTO</span>' : ''}`;
@@ -749,7 +1115,7 @@ function renderAll() {
   document.getElementById('pref-video-title').value = prefs.defaultVideoTitle || '';
   document.getElementById('pref-meta-comment').value = prefs.defaultMetadataComment || '';
   populateLangSelect(document.getElementById('pref-default-video-lang'), prefs.defaultVideoLanguage || '');
-  document.getElementById('pref-default-audio-langs').value = (prefs.defaultAudioLanguages || []).join(', ');
+  chips.prefDefaultAudioLangs.setValues(prefs.defaultAudioLanguages || []);
   document.getElementById('pref-thumb-mode').value = prefs.defaultThumbnailMode || 'none';
   document.getElementById('pref-thumb-sidecar').checked = Boolean(prefs.defaultThumbnailSaveSidecar);
   document.getElementById('pref-meta-lookup').checked = prefs.enableMetadataLookup !== false;
@@ -758,9 +1124,9 @@ function renderAll() {
   document.getElementById('pref-max-jobs').value = String(prefs.maxConcurrentJobs ?? 3);
   document.getElementById('pref-ua-mode').value = prefs.userAgentMode || 'browser';
   document.getElementById('pref-custom-ua').value = prefs.customUserAgent || '';
-  document.getElementById('pref-res').value = (prefs.preferredResolutions || []).join(', ');
-  document.getElementById('pref-audio').value = (prefs.preferredAudioLanguages || []).join(', ');
-  document.getElementById('pref-subs').value = (prefs.preferredSubtitleLanguages || []).join(', ');
+  chips.prefRes.setValues(prefs.preferredResolutions || []);
+  chips.prefAudio.setValues(prefs.preferredAudioLanguages || []);
+  chips.prefSubs.setValues(prefs.preferredSubtitleLanguages || []);
   renderTokenPalette();
   renderPresetSelectors();
   loadBuilderFromPreset(activePresetId || prefs.defaultPresetId || 'bilingual-de-en');
@@ -769,7 +1135,7 @@ function renderAll() {
   const keys = Object.keys(config.domains || {});
   if (selectedDomainKey && !config.domains?.[selectedDomainKey]) {
     selectedDomainKey = keys[0] || null;
-  } else if (selectedDomainKey === null && keys.length > 0 && !document.getElementById('d-pattern').value.trim()) {
+  } else if (selectedDomainKey === null && keys.length > 0 && chips.dDomains.getValues().length === 0) {
     selectedDomainKey = keys[0];
   }
 
@@ -806,7 +1172,7 @@ function applyQueryPrefill() {
   }
   if (domain) {
     const resolved = resolveEffectiveFilter(domain, config);
-    const matchedKey = resolved.matchedPattern;
+    const matchedKey = resolved.matchedRuleKey || resolved.matchedPattern;
     const existing = matchedKey ? config.domains[matchedKey] : { enabled: true };
     loadDomainRuleIntoForm(
       matchedKey || domain,
@@ -863,7 +1229,7 @@ document.getElementById('new-domain-btn').addEventListener('click', () => {
   selectedDomainKey = null;
   loadDomainRuleIntoForm('', { enabled: true }, 'Creating a new per-domain rule.');
   renderDomainGrid();
-  document.getElementById('d-pattern').focus();
+  chips.dDomains.focus();
 });
 
 document.getElementById('clone-selected-btn').addEventListener('click', () => openCloneBar(selectedDomainKey));
@@ -916,14 +1282,15 @@ document.getElementById('editor-reset-btn').addEventListener('click', () => {
   }
 });
 
-// Save domain rule (supports renaming the selected rule cleanly)
+// Save domain rule (supports multi-domain shared rules & renaming cleanly)
 document.getElementById('save-domain-btn').addEventListener('click', async () => {
-  const pattern = normalizeHostPattern(document.getElementById('d-pattern').value);
-  if (!pattern) {
-    setStatus('Enter a domain or wildcard (e.g. video.example.org or *.example.org).');
-    document.getElementById('d-pattern').focus();
+  const hostList = chips.dDomains.getValues();
+  if (hostList.length === 0) {
+    setStatus('Add at least one domain or wildcard (e.g. video.example.org or *.example.org).');
+    chips.dDomains.focus();
     return;
   }
+  const pattern = hostList[0];
   const audioFields = readAudioFields('d');
   const rule = {
     enabled: document.getElementById('d-enabled').checked,
@@ -931,6 +1298,7 @@ document.getElementById('save-domain-btn').addEventListener('click', async () =>
     autoDownload: document.getElementById('d-auto-download').checked,
     ...audioFields,
   };
+  if (hostList.length > 1) rule.domains = hostList;
   const drmChoice = document.getElementById('d-hide-drm').value;
   if (drmChoice === 'hide') rule.hideDrm = true;
   else if (drmChoice === 'show') rule.hideDrm = false;
@@ -948,21 +1316,21 @@ document.getElementById('save-domain-btn').addEventListener('click', async () =>
   if (allowPats.length > 0) rule.allowedUrlPatterns = allowPats;
   const blockPats = document.getElementById('d-block-patterns').value.split('\n').map((s) => s.trim()).filter(Boolean);
   if (blockPats.length > 0) rule.blockedUrlPatterns = blockPats;
-  const dRes = document.getElementById('d-pref-res').value.split(',').map((s) => s.trim()).filter(Boolean);
+  const dRes = chips.dPrefRes.getValues();
   if (dRes.length > 0) rule.preferredResolutions = dRes;
-  const dAud = document.getElementById('d-pref-audio').value.split(',').map((s) => s.trim()).filter(Boolean);
+  const dAud = chips.dPrefAudio.getValues();
   if (dAud.length > 0) rule.preferredAudioLanguages = dAud;
   const dDefVLang = document.getElementById('d-default-video-lang').value.trim();
   if (dDefVLang) rule.defaultVideoLanguage = dDefVLang;
-  const dDefALangs = document.getElementById('d-default-audio-langs').value.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
+  const dDefALangs = chips.dDefaultAudioLangs.getValues();
   if (dDefALangs.length > 0) rule.defaultAudioLanguages = dDefALangs;
   const dPreset = document.getElementById('d-preset').value;
   if (dPreset) rule.templatePresetId = dPreset;
   const dFnTpl = document.getElementById('d-filename-tpl').value.trim();
   if (dFnTpl) rule.filenameTemplate = dFnTpl;
-  const dVc = document.getElementById('d-vcodecs').value.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
+  const dVc = chips.dVcodecs.getValues();
   if (dVc.length > 0) rule.allowedVideoCodecs = dVc;
-  const dAc = document.getElementById('d-acodecs').value.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
+  const dAc = chips.dAcodecs.getValues();
   if (dAc.length > 0) rule.allowedAudioCodecs = dAc;
   const dBr = document.getElementById('d-min-bitrate').value.trim();
   if (dBr !== '') rule.minBitrateKbps = Math.max(0, parseInt(dBr, 10) || 0);
@@ -975,7 +1343,7 @@ document.getElementById('save-domain-btn').addEventListener('click', async () =>
   config.domains[pattern] = rule;
   selectedDomainKey = pattern;
   document.getElementById('draft-banner').textContent = '';
-  await persist(`Saved rule for ${pattern}.`);
+  await persist(`Saved rule for ${hostList.join(', ')}.`);
 });
 
 // Save global defaults
@@ -1002,21 +1370,6 @@ for (const b of document.querySelectorAll('#tb-kind-tabs button')) {
 for (const id of ['tb-filename', 'tb-container-title', 'tb-video-title', 'pref-template', 'd-filename-tpl']) {
   attachTemplateAutocomplete(document.getElementById(id));
 }
-
-document.getElementById('tb-bind-domain-btn')?.addEventListener('click', async () => {
-  const inp = document.getElementById('tb-bind-domain-input');
-  const pat = normalizeHostPattern(inp?.value || '');
-  if (!pat) {
-    setStatus('Enter a domain or wildcard (e.g. *.example.org) to bind this preset.');
-    inp?.focus();
-    return;
-  }
-  const existing = config.domains?.[pat] ? { ...config.domains[pat] } : { enabled: true };
-  existing.templatePresetId = activePresetId;
-  config.domains[pat] = existing;
-  if (inp) inp.value = '';
-  await persist(`Bound preset "${editingPresetDraft.name}" to ${pat}.`);
-});
 document.getElementById('tb-filename').addEventListener('input', (e) => {
   editingPresetDraft[activeBuilderKind].filename = e.target.value;
   renderBuilderPreview();
@@ -1120,7 +1473,6 @@ document.getElementById('pref-clean').addEventListener('change', updateTemplateP
 document.getElementById('pref-container').addEventListener('change', updateTemplatePreview);
 
 document.getElementById('save-prefs').addEventListener('click', async () => {
-  const splitList = (id) => document.getElementById(id).value.split(',').map((s) => s.trim()).filter(Boolean);
   const parseConn = (id) => {
     const s = document.getElementById(id).value.trim().toLowerCase();
     if (!s || s === 'auto') return 'auto';
@@ -1136,7 +1488,7 @@ document.getElementById('save-prefs').addEventListener('click', async () => {
     embedSourceUrl: document.getElementById('pref-embed-url').checked,
     defaultVideoTitle: document.getElementById('pref-video-title').value.trim(),
     defaultVideoLanguage: document.getElementById('pref-default-video-lang').value.trim(),
-    defaultAudioLanguages: splitList('pref-default-audio-langs').map((s) => s.toLowerCase()),
+    defaultAudioLanguages: chips.prefDefaultAudioLangs.getValues(),
     defaultMetadataComment: document.getElementById('pref-meta-comment').value.trim(),
     defaultThumbnailMode: document.getElementById('pref-thumb-mode').value || 'none',
     defaultThumbnailSaveSidecar: document.getElementById('pref-thumb-sidecar').checked,
@@ -1146,9 +1498,9 @@ document.getElementById('save-prefs').addEventListener('click', async () => {
     maxConcurrentJobs: Math.max(1, Math.min(8, parseInt(document.getElementById('pref-max-jobs').value, 10) || 3)),
     userAgentMode: document.getElementById('pref-ua-mode').value || 'browser',
     customUserAgent: document.getElementById('pref-custom-ua').value.trim(),
-    preferredResolutions: splitList('pref-res'),
-    preferredAudioLanguages: splitList('pref-audio'),
-    preferredSubtitleLanguages: splitList('pref-subs'),
+    preferredResolutions: chips.prefRes.getValues(),
+    preferredAudioLanguages: chips.prefAudio.getValues(),
+    preferredSubtitleLanguages: chips.prefSubs.getValues(),
   };
   if (api) {
     await api.runtime.sendMessage({

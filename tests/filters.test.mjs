@@ -12,6 +12,7 @@ import {
   buildAudioConstraintFields,
   cloneDomainRule,
   filterRequiresInternalProbe,
+  getRuleHostPatterns,
 } from '../extension/src/domain/filters.js';
 
 test('resolveEffectiveFilter prioritizes exact host over specific wildcard over parent wildcard over global', () => {
@@ -523,4 +524,53 @@ test('filterRequiresInternalProbe requests manifest/first-block sample only when
   const reqTiny = filterRequiresInternalProbe(codecRule, tinyProg);
   assert.equal(reqTiny.needsSample, false);
   assert.equal(reqTiny.needsManifest, false);
+});
+
+test('multi-domain rules apply the same filter and preset across multiple hosts while preserving specificity', () => {
+  const cfg = {
+    global: { ...DEFAULT_GLOBAL_FILTER },
+    domains: {
+      '*.site-a.example': {
+        enabled: true,
+        domains: ['*.site-a.example', 'mirror.site-b.example', '*.site-c.org'],
+        allowedTypes: ['hls'],
+        minHeight: 720,
+        templatePresetId: 'bilingual-de-en',
+        defaultAudioLanguages: ['deu'],
+        autoDownload: true,
+      },
+      'special.site-a.example': {
+        enabled: true,
+        minHeight: 1080,
+      },
+    },
+  };
+
+  assert.deepEqual(
+    getRuleHostPatterns('*.site-a.example', cfg.domains['*.site-a.example']),
+    ['*.site-a.example', 'mirror.site-b.example', '*.site-c.org'],
+  );
+
+  // Shared rule matches all three hosts
+  const resB = resolveEffectiveFilter('mirror.site-b.example', cfg);
+  assert.equal(resB.matchedPattern, 'mirror.site-b.example');
+  assert.equal(resB.matchedRuleKey, '*.site-a.example');
+  assert.equal(resB.templatePresetId, 'bilingual-de-en');
+  assert.deepEqual(resB.defaultAudioLanguages, ['deu']);
+  assert.equal(resB.autoDownload, true);
+
+  const resC = resolveEffectiveFilter('watch.site-c.org', cfg);
+  assert.equal(resC.matchedPattern, '*.site-c.org');
+  assert.equal(resC.matchedRuleKey, '*.site-a.example');
+  assert.equal(resC.minHeight, 720);
+
+  // More specific exact host rule still outranks wildcard inside shared multi-domain rule
+  const resExact = resolveEffectiveFilter('special.site-a.example', cfg);
+  assert.equal(resExact.matchedPattern, 'special.site-a.example');
+  assert.equal(resExact.minHeight, 1080);
+
+  // Cloning a multi-domain rule scopes the clone solely to the new target domain
+  const cloned = cloneDomainRule(cfg.domains, '*.site-a.example', 'fresh.example.net');
+  assert.equal(cloned.ok, true);
+  assert.deepEqual(getRuleHostPatterns(cloned.pattern, cloned.rule), ['fresh.example.net']);
 });

@@ -69,10 +69,10 @@
 
         <div class="grid-2">
           <div class="section-box">
-            <h4>Target &amp; Automation</h4>
+            <h4>Target Hosts &amp; Automation (Share One Rule Across Multiple Domains)</h4>
             <div class="field">
-              <label for="d-pattern">Domain or wildcard (e.g. video.example.org or *.example.org)</label>
-              <input id="d-pattern" type="text" placeholder="video.example.org">
+              <label>Domains / wildcards this rule applies to (add one or more hosts)</label>
+              <div id="d-domains-chips"></div>
             </div>
             <div style="display:flex; gap:14px; flex-wrap:wrap; align-items:center;">
               <label><input type="checkbox" id="d-enabled" checked> Detection enabled</label>
@@ -190,12 +190,12 @@
             </div>
             <div class="grid-2">
               <div class="field">
-                <label for="d-vcodecs">Allowed video codecs (e.g. hevc, av1, h264)</label>
-                <input id="d-vcodecs" type="text" placeholder="any">
+                <label>Allowed video codecs</label>
+                <div id="d-vcodecs-chips"></div>
               </div>
               <div class="field">
-                <label for="d-acodecs">Allowed audio codecs (e.g. eac3, aac, opus)</label>
-                <input id="d-acodecs" type="text" placeholder="any">
+                <label>Allowed audio codecs</label>
+                <div id="d-acodecs-chips"></div>
               </div>
             </div>
             <div class="grid-2">
@@ -210,22 +210,22 @@
             </div>
             <div class="grid-2">
               <div class="field">
-                <label for="d-pref-res">Preferred resolutions (e.g. 1080p, 720p)</label>
-                <input id="d-pref-res" type="text" placeholder="inherit global">
+                <label>Preferred resolutions (priority order)</label>
+                <div id="d-pref-res-chips"></div>
               </div>
               <div class="field">
-                <label for="d-pref-audio">Preferred audio ISO codes (e.g. deu, eng)</label>
-                <input id="d-pref-audio" type="text" placeholder="inherit global">
+                <label>Preferred audio languages (priority order)</label>
+                <div id="d-pref-audio-chips"></div>
               </div>
             </div>
             <div class="grid-2">
               <div class="field">
-                <label for="d-default-video-lang">Default video language on this domain</label>
+                <label for="d-default-video-lang">Default video language on these hosts</label>
                 <select id="d-default-video-lang"></select>
               </div>
               <div class="field">
-                <label for="d-default-audio-langs">Default audio language(s) by track order (#1, #2…)</label>
-                <input id="d-default-audio-langs" type="text" placeholder="e.g. deu or deu, eng">
+                <label>Default audio language(s) by track order (#1, #2…)</label>
+                <div id="d-default-audio-langs-chips"></div>
               </div>
             </div>
           </div>
@@ -314,11 +314,9 @@
           <label><input type="checkbox" id="tb-set-default"> Use active preset as global default</label>
           <label><input type="checkbox" id="pref-meta-lookup" checked> Auto-lookup Movie/Show metadata &amp; localized titles (TVmaze / IMDb / Wikidata)</label>
         </div>
-        <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap; padding-top:4px; border-top:1px dashed var(--line);">
-          <span class="muted" style="font-weight:600;">Bound domains:</span>
-          <div id="tb-domain-bindings-list" style="display:flex; gap:5px; flex-wrap:wrap; align-items:center;"></div>
-          <input id="tb-bind-domain-input" type="text" placeholder="Bind to domain (e.g. *.example.org)…" style="min-width:210px; padding:4px 8px; border-radius:6px; border:1px solid var(--line); background:var(--input-bg); color:var(--fg); font-size:12px; margin-left:auto;">
-          <button type="button" class="btn sm secondary" id="tb-bind-domain-btn">Bind domain</button>
+        <div style="display:flex; flex-direction:column; gap:5px; padding-top:4px; border-top:1px dashed var(--line);">
+          <span class="muted" style="font-weight:600;">Bound domains (apply this template preset to multiple domains):</span>
+          <div id="tb-domain-bindings-chips"></div>
         </div>
       </div>
 
@@ -404,18 +402,18 @@
       <div class="preview-box" id="template-preview">Preview: Example Show - 4x01 (h264).5.1.mkv</div>
       <div class="grid-2">
         <div class="field">
-          <label for="pref-res">Preferred resolutions (priority order, comma-separated)</label>
-          <input id="pref-res" type="text" placeholder="2160p, 1080p, 720p, 480p">
+          <label>Preferred resolutions (priority order)</label>
+          <div id="pref-res-chips"></div>
         </div>
         <div class="field">
-          <label for="pref-audio">Preferred audio languages (3-letter ISO 639-2 order)</label>
-          <input id="pref-audio" type="text" placeholder="deu, eng, jpn">
+          <label>Preferred audio languages (priority order)</label>
+          <div id="pref-audio-chips"></div>
         </div>
       </div>
       <div class="grid-2">
         <div class="field">
-          <label for="pref-subs">Preferred subtitle languages (3-letter ISO 639-2 order)</label>
-          <input id="pref-subs" type="text" placeholder="deu, eng">
+          <label>Preferred subtitle languages (priority order)</label>
+          <div id="pref-subs-chips"></div>
         </div>
         <div class="field">
           <label for="pref-thumb-mode">Default thumbnail mode</label>
@@ -442,8 +440,8 @@
           <select id="pref-default-video-lang"></select>
         </div>
         <div class="field">
-          <label for="pref-default-audio-langs">Default audio language(s) by track order (#1, #2…)</label>
-          <input id="pref-default-audio-langs" type="text" placeholder="e.g. deu, eng">
+          <label>Default audio language(s) by track order (#1, #2…)</label>
+          <div id="pref-default-audio-langs-chips"></div>
         </div>
       </div>
       <div class="section-box">

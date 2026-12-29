@@ -1379,7 +1379,7 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         if (!host) return { ok: false, error: 'missing domain' };
         const cfg = await getFilterConfig();
         const resolved = resolveEffectiveFilter(host, cfg);
-        const key = resolved.matchedPattern || host.replace(/^www\./, '');
+        const key = resolved.matchedRuleKey || resolved.matchedPattern || host.replace(/^www\./, '');
         const existing = cfg.domains[key] ? { ...cfg.domains[key] } : { enabled: true };
         existing.autoDownload = Boolean(msg.enabled);
         cfg.domains[key] = existing;

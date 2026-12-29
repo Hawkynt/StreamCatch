@@ -23,4 +23,4 @@ mkdir -p "$root/screenshots"
 shoot popup 380 545
 shoot manager 960 780
 shoot filters 960 880
-shoot template-builder 960 1050 "filters.html?tab=prefs"
+shoot template-builder 960 1120 "filters.html?tab=prefs"
