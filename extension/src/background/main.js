@@ -1692,7 +1692,7 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             func: () => ({
               url: location.href,
               title: document.title || '',
-              html: (document.documentElement?.outerHTML || '').slice(0, 4_000_000),
+              html: (document.documentElement?.outerHTML || '').slice(0, 32_000_000),
             }),
           });
           const doc = res?.[0]?.result;
@@ -1736,8 +1736,13 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           headers: reqHeaders,
           body: method === 'POST' && typeof opts.body === 'string' ? opts.body : undefined,
           credentials: opts.credentials === 'omit' ? 'omit' : 'include',
+          // Some engines drop a forbidden Referer header set via headers; the
+          // standard referrer option applies the same value on both engines.
+          ...(typeof opts.referrer === 'string' && opts.referrer
+            ? { referrer: opts.referrer, referrerPolicy: 'unsafe-url' }
+            : {}),
         });
-        const text = (await resp.text()).slice(0, 4_000_000);
+        const text = (await resp.text()).slice(0, 32_000_000);
         return {
           ok: resp.ok,
           status: resp.status,
