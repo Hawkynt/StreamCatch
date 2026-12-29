@@ -43,6 +43,11 @@ flagged as DRM-protected in the UI and rejected by both the extension domain and
 | **Segment** | Either one HLS/DASH media chunk or one HTTP `Range` slice of a progressive file. |
 | **Mux container** | Final output container written to disk: `mkv` (Matroska, default — accepts all common codecs and subtitle formats with stream copy) or `mp4` (MPEG-4 Part 14). |
 | **DRM marker** | Manifest or response metadata declaring Widevine, PlayReady, FairPlay, Marlin, or non-clear-key CENC encryption. Marks a candidate `drm: true` and forbids downloading. |
+| **Built-in provider** | A site scraper shipped with StreamCatch that implements the §12.1 plugin contract in pure domain code: `builtin-serienstream` and `builtin-animeloads` next to `builtin-jsonld`. All built-ins share one master enable setting. |
+| **Host link** | A `serienstream.to` episode page `<button class="link-box">` offering one video host (`data-provider-name`) in one language (`data-language-label`) behind a `/r?t=<token>` play URL. |
+| **Download group** | An anime-loads.org release-group tab (`a[href="#download_<n>"]`) bundling the episodes of one series in one resolution and language; every row carries an encoded row reference and hoster icons. |
+| **Row encoding** | The base64 JSON tuple `["media", slug, "downloads", group, row]` identifying one anime-loads episode row in the captcha and link protocol. |
+| **Leave token** | An anime-loads `ajax/captcha` `links[].link` value resolved through `GET /leave/<token>?rnd=<n>` to the host download page or a direct media URL. |
 
 ## 3. Stream detection
 
@@ -497,13 +502,27 @@ HTTP endpoints:
 - **HTTP Byte-Range requests**: IETF RFC 9110 §14 (reference material; rung 3).
 - **Muxing & container metadata**: FFmpeg documentation (`ffmpeg`, `ffprobe`, LGPL/GPL external tool
   invoked as a subprocess by the user).
+- **SerienStream series scraping & host-link resolution** (`src/domain/serienstream.js`):
+  `~/Projects/SSDOwnloader` — same author, LGPL-3.0-or-later (rung 1, licence-compatible source).
+  The `episode-row` selectors, the `/r?t=` bridge, the VOE player-config decoding chain (ROT13 → pair
+  stripping → base64 → charCode−3 → reverse → base64 → JSON) and the `pass_md5` media-base +
+  random-suffix token scheme were ported from its scraper and verified against live `serienstream.to` /
+  voe.sx / brittanytotalunder.com / playmogo.com responses.
+- **Anime-Loads download protocol** (`src/domain/animeloads.js`): live-captured reference material
+  (rung 3), verified against live responses as the oracle. Observed in a real browser and copied
+  exactly: the DDoS-Guard v1 handshake (`check.js` id → `/.well-known/ddos-guard/id/<id>` →
+  `check.ddos-guard.net/set/id/<id>` → retry), the image-captcha oracle (`POST /files/captcha` with
+  `rT:1` returns five icon hashes; `rT:2` with `pC=<hash>` answers `'1'` for the correct icon;
+  `POST /ajax/captcha` with the winning hash returns `{ code: "success", content, reflink }`), the
+  `GET /leave/<token>?rnd=<n>` redirect, and the `data-enc` row tuple with the group/flag selectors.
 
 ## 12. User site plugin system & batch catalog selection
 
-StreamCatch ships zero site-specific scrapers for third-party streaming sites. Instead, users can
+StreamCatch ships no user-editable site-specific scrapers by default. Instead, users can
 author or import their own site-specific JavaScript provider plugins (`.js`) that return structured
 catalog metadata (shows, movies, seasons, episodes, hosters, resolutions, and languages), feeding
 into StreamCatch's standard selection UI, filter rules, metadata lookup, and download pipeline.
+A small set of built-in providers (§12.2, §12.3) implements the same contract in pure domain code.
 
 ### 12.1 Plugin module contract
 
@@ -551,3 +570,26 @@ and included in `streamcatch.settings.v1` backups) supports deterministic, order
   passive stream detector.
 - **Storage & backup:** user plugins are stored in `storage.local` under `settings.userPlugins` and
   are included in portable `streamcatch.settings.v1` Backup & Import payloads.
+
+### 12.3 Built-in site providers
+
+Two site-specific providers ship as pure domain modules (no user code, no sandbox) and implement the
+§12.1 contract through the same catalog picker, preference rules and queue pipeline as user plugins.
+All built-ins share the single master enable setting (`enableBuiltinJsonLd`, kept for backup
+compatibility) and are listed in the Plugins manager; site built-ins are scanned from the manager's
+Catalog view — the popup's series panel stays user-plugin-only. Anime-Loads series pages exceed the
+previous 4 MB limits: the tab-document and `pluginFetch` response caps are 32 MB.
+
+- **`builtin-serienstream`** (`*://*.serienstream.to/*`, `src/domain/serienstream.js`): `discover`
+  scrapes the series/season page (every `#season-nav` staffel link, `tr.episode-row` deduplicated by
+  `(season, episode)`). `resolve` fetches the episode page, ranks the `button.link-box` host links by
+  the selected language and walks the `/r?t=` bridge into the VOE player config (`source`,
+  `fallback[].file`, `direct_access_url`) or the Doodstream `pass_md5` bridge (media base plus
+  `?token=<token>&expiry=<ms>`), falling through to the next candidate host when one fails.
+- **`builtin-animeloads`** (`*://*.anime-loads.org/*`, `src/domain/animeloads.js`): `discover` merges
+  the page's download groups into one hoster choice per episode row (tagged with language, resolution
+  and the row encoding). `resolve` first clears the DDoS-Guard v1 challenge without JavaScript
+  (`403` → `check.js` id → `/.well-known/ddos-guard/id/<id>` → `set/id/<id>` → retry), then solves the
+  row's image captcha with the five-hash oracle (`rT:1` → probe each hash with `rT:2` →
+  `ajax/captcha` with the winning hash) and follows `leave/<token>` to a direct media URL. A host
+  page that resolves no further is returned as a `pageUrl` and handed to the passive stream detector.
