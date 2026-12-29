@@ -332,7 +332,7 @@ HTTP endpoints:
 
 | Endpoint | Behaviour |
 | --- | --- |
-| `GET /status` | `{ ok, version, platform, ffmpeg, ffprobe, ytdlp, outputDir, settings, activeJobs }` |
+| `GET /status` | `{ ok, version, protocolVersion, pid, scriptPath, platform, ffmpeg, ffprobe, ytdlp, outputDir, settings, activeJobs }` |
 | `POST /probe` | `{ url, headers?, useExtractor? }` → `{ ok, streamType, drm, drmReason?, title?, durationSeconds?, variants, audioTracks, subtitleTracks }` |
 | `GET /jobs` | `{ jobs: [...] }` — all jobs newest first with live progress (`bytesDownloaded`, `totalBytes`, `segmentsDone`, `segmentsTotal`, `segmentStates`: `[{ start, span, done, state }]` bounded to ≤ 64 slices for visual progress bars, `speedBps`, `etaSeconds`, `state`, `outputPath`, `error?`). |
 | `POST /jobs` | Enqueue a download job (§6). Rejects `drm: true` streams with HTTP `400 { error: "DRM-protected streams cannot be downloaded" }`. Deduplicates against active jobs matching normalized `sourceUrl`/`video.url` or `(filename, container)` (and, when `auto: true`, against `done` jobs and non-empty existing output files) by returning `200 { job, deduplicated: true, reason }` unless `allowDuplicate: true`. Otherwise answers `201 { job, deduplicated: false }`. |
@@ -361,7 +361,9 @@ HTTP endpoints:
   - Quick actions per stream: **Download MKV**, **Download MP4**, **Select tracks…** (opens full
     manager pre-focused on that stream), **Hide domain / filter**.
   - Toggle **Show filtered (N)** to inspect suppressed items and why each was filtered.
-  - Companion connection indicator (green connected, amber offline with one-line start command).
+  - Companion connection indicator (green up-to-date, amber offline or outdated when companion
+    `version` / `protocolVersion` is older than expected) with copyable `sh`, `pwsh`, and `cmd`
+    commands to start or restart the companion.
 - **Track picker & download manager (`src/ui/manager.html`):**
   - Full-width view with three tabs: **Track Picker** (radio for video variant, checkboxes for
     multiple audio tracks with flag + 3-letter ISO 639-2 language dropdowns, checkboxes for multiple

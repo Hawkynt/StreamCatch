@@ -1,8 +1,135 @@
-// Shared companion protocol constants and download-job validation (spec §6, §8).
+// Shared companion protocol constants, version checks, shell commands and download-job validation (spec §6, §8).
 
 export const COMPANION_HEADER = 'X-StreamCatch';
 export const DEFAULT_PORT = 8770;
+export const EXPECTED_COMPANION_VERSION = '0.1.0';
+export const EXPECTED_PROTOCOL_VERSION = 2;
 export const CONTAINERS = Object.freeze(['mkv', 'mp4']);
+
+function parseSemver(v) {
+  const clean = String(v || '0.0.0').trim().replace(/^v/i, '').split(/[+-]/)[0];
+  const parts = clean.split('.').map((n) => parseInt(n, 10));
+  return [
+    Number.isFinite(parts[0]) ? parts[0] : 0,
+    Number.isFinite(parts[1]) ? parts[1] : 0,
+    Number.isFinite(parts[2]) ? parts[2] : 0,
+  ];
+}
+
+export function compareSemver(a, b) {
+  const pa = parseSemver(a);
+  const pb = parseSemver(b);
+  for (let i = 0; i < 3; i++) {
+    if (pa[i] < pb[i]) return -1;
+    if (pa[i] > pb[i]) return 1;
+  }
+  return 0;
+}
+
+export function evaluateCompanionStatus(status, expected = {}) {
+  const expectedVersion = expected.version || EXPECTED_COMPANION_VERSION;
+  const expectedProtocol = Number.isInteger(expected.protocolVersion)
+    ? expected.protocolVersion
+    : EXPECTED_PROTOCOL_VERSION;
+
+  if (!status?.ok) {
+    return {
+      state: 'offline',
+      outdated: false,
+      runningVersion: null,
+      runningProtocol: 0,
+      expectedVersion,
+      expectedProtocol,
+      label: 'Companion offline',
+      hint: `Companion is not reachable (expected v${expectedVersion}, proto ${expectedProtocol}). Start it with the command below or run install-host for autostart.`,
+    };
+  }
+
+  const runningVersion = String(status.version || '0.0.0');
+  const runningProtocol = Number.isInteger(status.protocolVersion) ? status.protocolVersion : 1;
+  const verBehind = compareSemver(runningVersion, expectedVersion) < 0;
+  const protoBehind = runningProtocol < expectedProtocol;
+
+  if (verBehind || protoBehind) {
+    return {
+      state: 'outdated',
+      outdated: true,
+      runningVersion,
+      runningProtocol,
+      expectedVersion,
+      expectedProtocol,
+      label: `Companion v${runningVersion} (proto ${runningProtocol} < ${expectedProtocol} — outdated)`,
+      hint: `Running companion v${runningVersion} (proto ${runningProtocol}), extension expects v${expectedVersion} (proto ${expectedProtocol}). Restart the companion to activate newer fixes.`,
+    };
+  }
+
+  return {
+    state: 'ok',
+    outdated: false,
+    runningVersion,
+    runningProtocol,
+    expectedVersion,
+    expectedProtocol,
+    label: `Companion v${runningVersion}${status.ffmpeg ? ' · FFmpeg' : ' · no FFmpeg'}`,
+    hint: `Companion v${runningVersion} (proto ${runningProtocol}) is up to date.`,
+  };
+}
+
+export function detectShellProfile(platformHint = '') {
+  const s = String(platformHint || '').toLowerCase();
+  if (/\b(?:windows|win32|win64|winnt|mingw|cygwin)\b/.test(s)) return 'pwsh';
+  return 'sh';
+}
+
+function quoteSh(s) {
+  return `'${String(s).replace(/'/g, "'\\''")}'`;
+}
+
+function quoteDouble(s) {
+  return `"${String(s).replace(/"/g, '')}"`;
+}
+
+function quotePwshSingle(s) {
+  return `'${String(s).replace(/'/g, "''")}'`;
+}
+
+export function buildCompanionCommands({
+  action = 'start',
+  shell = 'sh',
+  port = DEFAULT_PORT,
+  scriptPath = '',
+} = {}) {
+  const safePort = Number.isInteger(Number(port)) && Number(port) > 0 && Number(port) <= 65535
+    ? Number(port)
+    : DEFAULT_PORT;
+  const defaultPath = shell === 'sh' ? 'companion/streamcatch.py' : 'companion\\streamcatch.py';
+  const path = String(scriptPath || '').trim() || defaultPath;
+  const act = action === 'restart' ? 'restart' : 'start';
+  const sh = shell === 'pwsh' || shell === 'cmd' ? shell : 'sh';
+
+  if (sh === 'sh') {
+    const q = quoteSh(path);
+    const command = act === 'restart'
+      ? `pkill -f 'streamcatch\\.py serve' 2>/dev/null || true; sleep 0.3; nohup python3 ${q} serve --port ${safePort} >/dev/null 2>&1 &`
+      : `python3 ${q} serve --port ${safePort}`;
+    return { shell: 'sh', action: act, port: safePort, scriptPath: path, command };
+  }
+
+  if (sh === 'pwsh') {
+    const q = quoteDouble(path);
+    const arg0 = quotePwshSingle(q);
+    const command = act === 'restart'
+      ? `Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*streamcatch.py*serve*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }; Start-Process -WindowStyle Hidden python -ArgumentList ${arg0},'serve','--port','${safePort}'`
+      : `python ${q} serve --port ${safePort}`;
+    return { shell: 'pwsh', action: act, port: safePort, scriptPath: path, command };
+  }
+
+  const q = quoteDouble(path);
+  const command = act === 'restart'
+    ? `powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*streamcatch.py*serve*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }" & start "" /b python ${q} serve --port ${safePort}`
+    : `python ${q} serve --port ${safePort}`;
+  return { shell: 'cmd', action: act, port: safePort, scriptPath: path, command };
+}
 
 export function validateDownloadJob(job) {
   if (!job || typeof job !== 'object') {

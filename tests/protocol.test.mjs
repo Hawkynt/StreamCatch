@@ -1,6 +1,16 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { validateDownloadJob, COMPANION_HEADER, DEFAULT_PORT } from '../extension/src/domain/protocol.js';
+import {
+  validateDownloadJob,
+  COMPANION_HEADER,
+  DEFAULT_PORT,
+  EXPECTED_COMPANION_VERSION,
+  EXPECTED_PROTOCOL_VERSION,
+  compareSemver,
+  evaluateCompanionStatus,
+  detectShellProfile,
+  buildCompanionCommands,
+} from '../extension/src/domain/protocol.js';
 
 test('protocol constants match specification', () => {
   assert.equal(COMPANION_HEADER, 'X-StreamCatch');
@@ -53,4 +63,65 @@ test('validateDownloadJob refuses DRM streams, empty track selections, invalid c
   });
   assert.equal(traversal.valid, false);
   assert.match(traversal.error, /filename/i);
+});
+
+test('compareSemver and evaluateCompanionStatus detect offline, outdated and up-to-date companions', () => {
+  assert.equal(compareSemver('0.1.0', '0.1.0'), 0);
+  assert.equal(compareSemver('0.0.9', '0.1.0'), -1);
+  assert.equal(compareSemver('0.2.0', '0.1.0'), 1);
+  assert.equal(compareSemver('0.1.0+42', '0.1.0'), 0);
+
+  const offline = evaluateCompanionStatus({ ok: false, error: 'ECONNREFUSED' });
+  assert.equal(offline.state, 'offline');
+  assert.equal(offline.outdated, false);
+
+  // Older companion missing protocolVersion (defaults to 1 < expected 2) is flagged outdated
+  const oldProto = evaluateCompanionStatus({ ok: true, version: '0.1.0', ffmpeg: true });
+  assert.equal(oldProto.state, 'outdated');
+  assert.equal(oldProto.outdated, true);
+  assert.equal(oldProto.runningProtocol, 1);
+  assert.equal(oldProto.expectedProtocol, EXPECTED_PROTOCOL_VERSION);
+
+  // Lower semver is also flagged outdated even if protocolVersion matches
+  const oldVer = evaluateCompanionStatus({
+    ok: true,
+    version: '0.0.8',
+    protocolVersion: EXPECTED_PROTOCOL_VERSION,
+  });
+  assert.equal(oldVer.state, 'outdated');
+  assert.equal(oldVer.outdated, true);
+
+  // Matching version + protocolVersion is healthy
+  const current = evaluateCompanionStatus({
+    ok: true,
+    version: EXPECTED_COMPANION_VERSION,
+    protocolVersion: EXPECTED_PROTOCOL_VERSION,
+    ffmpeg: true,
+  });
+  assert.equal(current.state, 'ok');
+  assert.equal(current.outdated, false);
+});
+
+test('detectShellProfile and buildCompanionCommands generate valid sh, pwsh and cmd start/restart commands', () => {
+  assert.equal(detectShellProfile('linux'), 'sh');
+  assert.equal(detectShellProfile('Darwin'), 'sh');
+  assert.equal(detectShellProfile('Windows NT 10.0'), 'pwsh');
+
+  const shStart = buildCompanionCommands({ action: 'start', shell: 'sh', port: 8770, scriptPath: '/opt/my path/streamcatch.py' });
+  assert.match(shStart.command, /python3 '\/opt\/my path\/streamcatch\.py' serve --port 8770/);
+
+  const shRestart = buildCompanionCommands({ action: 'restart', shell: 'sh', port: 8771, scriptPath: '/opt/streamcatch.py' });
+  assert.match(shRestart.command, /pkill/);
+  assert.match(shRestart.command, /--port 8771/);
+
+  const pwshRestart = buildCompanionCommands({ action: 'restart', shell: 'pwsh', port: 8770, scriptPath: 'C:\\Tools\\streamcatch.py' });
+  assert.match(pwshRestart.command, /Stop-Process/);
+  assert.match(pwshRestart.command, /Start-Process/);
+  assert.match(pwshRestart.command, /8770/);
+
+  const cmdStart = buildCompanionCommands({ action: 'start', shell: 'cmd', port: 8770, scriptPath: 'C:\\Tools\\streamcatch.py' });
+  assert.match(cmdStart.command, /python "C:\\Tools\\streamcatch\.py" serve --port 8770/);
+
+  const cmdRestart = buildCompanionCommands({ action: 'restart', shell: 'cmd', port: 8770 });
+  assert.match(cmdRestart.command, /start "" \/b python/);
 });

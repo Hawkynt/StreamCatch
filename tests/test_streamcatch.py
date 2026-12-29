@@ -192,6 +192,9 @@ class CompanionTests(unittest.TestCase):
             )
             self.assertEqual(code, 200)
             self.assertTrue(status["ok"])
+            self.assertGreaterEqual(status.get("protocolVersion", 0), 2)
+            self.assertIsInstance(status.get("pid"), int)
+            self.assertTrue(str(status.get("scriptPath") or "").endswith("streamcatch.py"))
 
             # Path traversal filename -> 400
             code, err = api_request(

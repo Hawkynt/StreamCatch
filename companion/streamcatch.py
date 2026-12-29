@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 VERSION = "0.1.0"
+PROTOCOL_VERSION = 2
 DEFAULT_PORT = 8770
 COMPANION_HEADER = "X-StreamCatch"
 NATIVE_HOST_NAME = "io.github.hawkynt.streamcatch"
@@ -1164,6 +1165,9 @@ class CompanionApp:
         return {
             "ok": True,
             "version": VERSION,
+            "protocolVersion": PROTOCOL_VERSION,
+            "pid": os.getpid(),
+            "scriptPath": str(Path(__file__).resolve()),
             "platform": platform.system().lower(),
             "ffmpeg": bool(self.ffmpeg),
             "ffprobe": bool(self.ffprobe),

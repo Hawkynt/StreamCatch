@@ -2,6 +2,7 @@
 import { DEFAULT_PREFERENCES, pickPreferredVariant, pickPreferredTracks } from '../domain/preferences.js';
 import { deriveSimilarDomainRule } from '../domain/filters.js';
 import { normalizeSegmentBars } from '../domain/progress.js';
+import { evaluateCompanionStatus, detectShellProfile, buildCompanionCommands } from '../domain/protocol.js';
 
 const api = (globalThis.browser?.runtime?.id ? globalThis.browser : null)
   || (globalThis.chrome?.runtime?.id ? globalThis.chrome : null);
@@ -11,7 +12,7 @@ const DEMO_STATE = {
   host: 'video.example.org',
   suggestedFilename: 'Alpine Winter Documentary',
   effective: { matchedPattern: '*.example.org', minSizeBytes: 524288, minDurationSeconds: 15, minHeight: 240, autoDownload: true },
-  companion: { ok: true, version: '0.1.0', ffmpeg: true, ytdlp: true, activeJobs: 2 },
+  companion: { ok: true, version: '0.1.0', protocolVersion: 2, ffmpeg: true, ytdlp: true, activeJobs: 2 },
   demoJobs: [
     {
       id: 'j1',
@@ -84,6 +85,95 @@ const DEMO_STATE = {
 
 let currentState = null;
 let openCtxMenu = null;
+let companionHelpOpen = null; // null = auto (open on offline/outdated), true/false = manual toggle
+let companionShellChoice = null;
+let companionActionChoice = null;
+
+function renderCompanionStatus(state) {
+  const health = evaluateCompanionStatus(state?.companion);
+  const dot = document.getElementById('dot');
+  const label = document.getElementById('companion-label');
+  dot.className = health.state === 'ok' ? 'dot on' : (health.state === 'outdated' ? 'dot warn' : 'dot off');
+  label.textContent = health.label;
+  label.title = `${health.hint} (Click to toggle shell commands)`;
+
+  const box = document.getElementById('companion-help');
+  if (!box) return;
+  const shouldShow = companionHelpOpen !== null ? companionHelpOpen : (health.state !== 'ok');
+  if (!shouldShow) {
+    box.classList.add('hidden');
+    return;
+  }
+  box.classList.remove('hidden');
+  box.className = `companion-help${health.state === 'ok' ? ' ok' : ''}`;
+
+  const defaultShell = detectShellProfile(state?.companion?.platform || navigator.userAgent || '');
+  const shell = companionShellChoice || defaultShell;
+  const action = companionActionChoice || (health.state === 'offline' ? 'start' : 'restart');
+  const port = state?.settings?.port || 8770;
+  const scriptPath = state?.companion?.scriptPath || '';
+  const built = buildCompanionCommands({ action, shell, port, scriptPath });
+
+  box.innerHTML = '';
+  const top = document.createElement('div');
+  top.className = 'ch-top';
+  const msg = document.createElement('span');
+  msg.className = 'ch-msg';
+  msg.textContent = health.hint;
+
+  const actSel = document.createElement('select');
+  actSel.title = 'Action';
+  for (const [val, txt] of [['start', 'Start'], ['restart', 'Restart']]) {
+    const o = document.createElement('option');
+    o.value = val;
+    o.textContent = txt;
+    if (val === action) o.selected = true;
+    actSel.appendChild(o);
+  }
+  actSel.onchange = () => {
+    companionActionChoice = actSel.value;
+    renderCompanionStatus(currentState);
+  };
+
+  const shSel = document.createElement('select');
+  shSel.title = 'Shell';
+  for (const [val, txt] of [['sh', 'sh (Linux/macOS)'], ['pwsh', 'pwsh (PowerShell)'], ['cmd', 'cmd (Windows)']]) {
+    const o = document.createElement('option');
+    o.value = val;
+    o.textContent = txt;
+    if (val === shell) o.selected = true;
+    shSel.appendChild(o);
+  }
+  shSel.onchange = () => {
+    companionShellChoice = shSel.value;
+    renderCompanionStatus(currentState);
+  };
+
+  top.append(msg, actSel, shSel);
+
+  const row = document.createElement('div');
+  row.className = 'ch-cmd-row';
+  const inp = document.createElement('input');
+  inp.type = 'text';
+  inp.readOnly = true;
+  inp.className = 'ch-cmd';
+  inp.value = built.command;
+  inp.onclick = () => inp.select();
+
+  const copyBtn = document.createElement('button');
+  copyBtn.className = 'btn sm';
+  copyBtn.textContent = 'Copy';
+  copyBtn.onclick = () => {
+    navigator.clipboard?.writeText(built.command).then(() => {
+      copyBtn.textContent = 'Copied!';
+      setTimeout(() => { copyBtn.textContent = 'Copy'; }, 1400);
+    }).catch(() => {
+      inp.select();
+    });
+  };
+  row.append(inp, copyBtn);
+  box.append(top, row);
+}
 
 function closeContextMenu() {
   if (openCtxMenu) {
@@ -338,15 +428,7 @@ function render(state) {
   }
   if (state.demoJobs) renderPopupDownloads(state.demoJobs);
 
-  const dot = document.getElementById('dot');
-  const label = document.getElementById('companion-label');
-  if (state.companion?.ok) {
-    dot.className = 'dot on';
-    label.textContent = `Companion v${state.companion.version}${state.companion.ffmpeg ? ' · FFmpeg' : ' · no FFmpeg'}`;
-  } else {
-    dot.className = 'dot off';
-    label.textContent = 'Companion offline (run install-host to autostart)';
-  }
+  renderCompanionStatus(state);
   document.getElementById('port').value = state.settings?.port || 8770;
 
   const list = document.getElementById('stream-list');
@@ -536,6 +618,12 @@ async function quickDownload(stream, container) {
   }
 }
 
+document.getElementById('companion-label')?.addEventListener('click', () => {
+  const health = evaluateCompanionStatus(currentState?.companion);
+  const currentlyOpen = companionHelpOpen !== null ? companionHelpOpen : (health.state !== 'ok');
+  companionHelpOpen = !currentlyOpen;
+  if (currentState) renderCompanionStatus(currentState);
+});
 document.getElementById('show-filtered').addEventListener('change', () => currentState && render(currentState));
 document.getElementById('open-downloads').addEventListener('click', () => {
   api?.runtime.sendMessage({ type: 'openManager', tabId: currentState?.tab?.id, view: 'downloads' });
