@@ -5,7 +5,7 @@ import { DEFAULT_GLOBAL_FILTER, resolveEffectiveFilter, evaluateFilter, shouldAu
 import { deriveFilename, selectFilenameContext, samePageUrl } from '../domain/naming.js';
 import { DEFAULT_PREFERENCES, pickPreferredVariant, pickPreferredTracks } from '../domain/preferences.js';
 import { computeBadgeState, isDocumentNavigation, claimedUrlSetFromJobs, excludeClaimedStreams } from '../domain/badge.js';
-import { COMPANION_HEADER, DEFAULT_PORT, validateDownloadJob } from '../domain/protocol.js';
+import { COMPANION_HEADER, DEFAULT_PORT, validateDownloadJob, resolveEffectiveUserAgent } from '../domain/protocol.js';
 
 const api = globalThis.browser ?? globalThis.chrome;
 const NATIVE_HOST_NAME = 'io.github.hawkynt.streamcatch';
@@ -15,7 +15,11 @@ const DEFAULT_SETTINGS = {
   defaultContainer: 'mkv',
   filenameTemplate: '{title}',
   cleanTitle: true,
-  connections: 8,
+  connections: 'auto',
+  maxConnectionsPerHost: 'auto',
+  maxConcurrentJobs: 3,
+  userAgentMode: 'browser',
+  customUserAgent: '',
   useExtractor: true,
   stripMetadata: true,
   defaultVideoTitle: '',
@@ -31,6 +35,21 @@ const DEFAULT_SETTINGS = {
     selectAllPreferredSubtitles: true,
   },
 };
+
+function applyUserAgentPolicy(headers, settings) {
+  const out = { ...(headers || {}) };
+  const reqUA = out['User-Agent'] || out['user-agent'] || '';
+  delete out['User-Agent'];
+  delete out['user-agent'];
+  const effectiveUA = resolveEffectiveUserAgent({
+    mode: settings?.userAgentMode || 'browser',
+    browserUserAgent: globalThis.navigator?.userAgent || '',
+    requestUserAgent: reqUA,
+    customUserAgent: settings?.customUserAgent || '',
+  });
+  if (effectiveUA) out['User-Agent'] = effectiveUA;
+  return out;
+}
 
 const tabStreams = new Map(); // tabId -> Map<normalizedUrl, candidate>
 const tabUrls = new Map(); // tabId -> last known URL
@@ -453,11 +472,16 @@ async function maybeAutoDownload(tabId, normUrl) {
       return;
     }
 
+    const settingsForProbe = await getSettings();
     // Probe HLS/DASH manifests so minHeight, requireAudio, drm, isLive and tracks are verified first
     if ((candidate.streamType === 'hls' || candidate.streamType === 'dash') && (!candidate.variants || candidate.variants.length === 0)) {
       const probed = await companionFetch('/probe', {
         method: 'POST',
-        body: JSON.stringify({ url: candidate.url, headers: candidate.headers || {}, useExtractor: false }),
+        body: JSON.stringify({
+          url: candidate.url,
+          headers: applyUserAgentPolicy(candidate.headers, settingsForProbe),
+          useExtractor: false,
+        }),
       });
       if (probed?.ok) {
         candidate = mergeCandidate(candidate, {
@@ -543,8 +567,8 @@ async function maybeAutoDownload(tabId, normUrl) {
       auto: true,
       container,
       filename,
-      connections: settings.connections || 8,
-      headers: candidate.headers || {},
+      connections: settings.connections ?? 'auto',
+      headers: applyUserAgentPolicy(candidate.headers, settings),
       video: {
         url: best?.url || candidate.url,
         type: best?.type || candidate.streamType || 'progressive',
@@ -1068,11 +1092,12 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       }
 
       case 'probeStream': {
+        const settings = await getSettings();
         const res = await companionFetch('/probe', {
           method: 'POST',
           body: JSON.stringify({
             url: msg.url,
-            headers: msg.headers || {},
+            headers: applyUserAgentPolicy(msg.headers, settings),
             useExtractor: Boolean(msg.useExtractor),
           }),
         });
@@ -1108,18 +1133,35 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       }
 
       case 'startDownload': {
-        const check = validateDownloadJob(msg.job);
+        const settings = await getSettings();
+        const payload = {
+          ...msg.job,
+          headers: applyUserAgentPolicy(msg.job?.headers, settings),
+        };
+        const check = validateDownloadJob(payload);
         if (!check.valid) return { ok: false, error: check.error };
         const res = await companionFetch('/jobs', {
           method: 'POST',
-          body: JSON.stringify(msg.job),
+          body: JSON.stringify(payload),
         });
         if (res?.job) {
           lastKnownJobs = [res.job, ...lastKnownJobs.filter((j) => j?.id !== res.job.id)];
         }
-        await claimStreamUrls([msg.job.sourceUrl, msg.job.video?.url], res?.job?.id, msg.tabId);
+        await claimStreamUrls([payload.sourceUrl, payload.video?.url], res?.job?.id, msg.tabId);
         return { ok: true, ...res };
       }
+
+      case 'setJobConnections':
+        return await companionFetch(`/jobs/${encodeURIComponent(msg.jobId)}/connections`, {
+          method: 'POST',
+          body: JSON.stringify({ connections: msg.connections }),
+        });
+
+      case 'updateCompanionSettings':
+        return await companionFetch('/settings', {
+          method: 'POST',
+          body: JSON.stringify(msg.settings || {}),
+        });
 
       case 'getAllTabsStreams': {
         await ensureHydrated();

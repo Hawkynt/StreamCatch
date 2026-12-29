@@ -3,7 +3,7 @@
 export const COMPANION_HEADER = 'X-StreamCatch';
 export const DEFAULT_PORT = 8770;
 export const EXPECTED_COMPANION_VERSION = '0.1.0';
-export const EXPECTED_PROTOCOL_VERSION = 3;
+export const EXPECTED_PROTOCOL_VERSION = 4;
 export const CONTAINERS = Object.freeze(['mkv', 'mp4', 'webm', 'mov', 'avi', 'ts', 'flv']);
 export const CONTAINER_LABELS = Object.freeze({
   mkv: 'MKV (Matroska — lossless all codecs, subs & cover art)',
@@ -182,6 +182,48 @@ export function buildComponentInstallCommands({
   return { component: comp, shell: sh, command, instruction };
 }
 
+export function resolveEffectiveUserAgent({
+  mode = 'browser',
+  browserUserAgent = '',
+  requestUserAgent = '',
+  customUserAgent = '',
+} = {}) {
+  switch (mode) {
+    case 'companion':
+      return null;
+    case 'request':
+      return String(requestUserAgent || '').trim() || null;
+    case 'custom': {
+      const custom = String(customUserAgent || '').trim();
+      return custom || String(browserUserAgent || requestUserAgent || '').trim() || null;
+    }
+    case 'browser':
+    default:
+      return String(browserUserAgent || requestUserAgent || '').trim() || null;
+  }
+}
+
+export function formatConcurrencyBadge({
+  requested = 'auto',
+  effective = 8,
+  autoAdjusted = false,
+  reason = null,
+} = {}) {
+  const eff = Number.isFinite(Number(effective)) ? Number(effective) : 1;
+  const reqStr = requested === 'auto' ? 'auto' : String(requested ?? eff);
+  const isAutoDerived = Boolean(autoAdjusted || requested === 'auto');
+  const text = isAutoDerived ? `⚡ ${eff}` : `${eff}`;
+  const tooltip = isAutoDerived
+    ? `Auto-derived: ${eff} concurrent segment${eff === 1 ? '' : 's'} (requested ${reqStr})${reason ? ` — ${reason}` : ''}`
+    : `${eff} concurrent segment${eff === 1 ? '' : 's'}`;
+  return {
+    text,
+    isAutoDerived,
+    className: isAutoDerived ? 'conn-auto-derived' : '',
+    tooltip,
+  };
+}
+
 export function validateDownloadJob(job) {
   if (!job || typeof job !== 'object') {
     return { valid: false, error: 'job payload must be an object' };
@@ -207,10 +249,15 @@ export function validateDownloadJob(job) {
     return { valid: false, error: 'invalid filename: must not be empty or contain path separators' };
   }
 
-  if (job.connections !== undefined) {
-    const c = Number(job.connections);
-    if (!Number.isInteger(c) || c < 1 || c > 32) {
-      return { valid: false, error: 'connections must be an integer between 1 and 32' };
+  if (job.connections !== undefined && job.connections !== null) {
+    const raw = job.connections;
+    if (typeof raw === 'string' && raw.trim().toLowerCase() === 'auto') {
+      // valid adaptive mode
+    } else {
+      const c = Number(raw);
+      if (!Number.isInteger(c) || c < 1 || c > 128) {
+        return { valid: false, error: "connections must be 'auto' or an integer between 1 and 128" };
+      }
     }
   }
 

@@ -2,14 +2,20 @@
 import { LANGUAGES, normalizeIso639, formatLanguageOption } from '../domain/languages.js';
 import { normalizeSegmentBars } from '../domain/progress.js';
 import { DEFAULT_PREFERENCES, pickPreferredVariant, pickPreferredTracks } from '../domain/preferences.js';
-import { evaluateCompanionStatus, detectShellProfile, buildCompanionCommands, buildComponentInstallCommands } from '../domain/protocol.js';
+import {
+  evaluateCompanionStatus,
+  detectShellProfile,
+  buildCompanionCommands,
+  buildComponentInstallCommands,
+  formatConcurrencyBadge,
+} from '../domain/protocol.js';
 
 const api = (globalThis.browser?.runtime?.id ? globalThis.browser : null)
   || (globalThis.chrome?.runtime?.id ? globalThis.chrome : null);
 
 const DEMO_DATA = {
   suggestedFilename: 'Alpine Winter Documentary',
-  companion: { ok: true, version: '0.1.0', protocolVersion: 3, ffmpeg: true, ytdlp: true },
+  companion: { ok: true, version: '0.1.0', protocolVersion: 4, ffmpeg: true, ytdlp: true },
   stream: {
     url: 'https://cdn1.example.org/alpine/master.m3u8',
     streamType: 'hls',
@@ -52,6 +58,11 @@ const DEMO_DATA = {
       ],
       speedBps: 18_400_000,
       etaSeconds: 9,
+      host: 'cdn1.example.org',
+      requestedConnections: 100,
+      effectiveConnections: 4,
+      autoAdjusted: true,
+      adjustReason: 'Bandwidth saturated at 4 concurrent segments (18.4 MiB/s plateau) (requested 100)',
     },
     {
       id: 'job_a2',
@@ -375,8 +386,88 @@ function renderTracks(stream) {
   }
 }
 
+function parseConnInput(raw, fallback = 'auto') {
+  const s = String(raw ?? '').trim().toLowerCase();
+  if (!s || s === 'auto') return 'auto';
+  const n = parseInt(s, 10);
+  return Number.isFinite(n) ? Math.max(1, Math.min(128, n)) : fallback;
+}
+
+function renderHostLimits(hosts = {}) {
+  const box = document.getElementById('host-limits-list');
+  if (!box) return;
+  if (document.activeElement?.dataset?.liveConnInput?.startsWith('host:')) return;
+  const entries = Object.values(hosts || {});
+  box.innerHTML = '';
+  if (entries.length === 0) return;
+
+  const lbl = document.createElement('span');
+  lbl.className = 'muted';
+  lbl.textContent = 'Per-hoster limits:';
+  box.appendChild(lbl);
+
+  for (const h of entries) {
+    const badge = formatConcurrencyBadge({
+      requested: h.requested,
+      effective: h.effective,
+      autoAdjusted: h.autoAdjusted,
+      reason: h.reason,
+    });
+    const chip = document.createElement('span');
+    chip.className = `host-chip${badge.isAutoDerived ? ' conn-auto-derived' : ''}`;
+    chip.title = badge.tooltip;
+
+    const name = document.createElement('strong');
+    name.textContent = h.host;
+
+    const inp = document.createElement('input');
+    inp.type = 'text';
+    inp.className = `conn-input${badge.isAutoDerived ? ' conn-auto-derived' : ''}`;
+    inp.value = String(h.effective);
+    inp.title = badge.tooltip;
+    inp.dataset.liveConnInput = `host:${h.host}`;
+    inp.onchange = async () => {
+      if (!api) return;
+      const val = parseConnInput(inp.value, 'auto');
+      const r = await api.runtime.sendMessage({
+        type: 'updateCompanionSettings',
+        settings: { hostLimits: { [h.host]: val } },
+      });
+      if (r?.ok) {
+        document.getElementById('live-net-status').textContent = `Updated ${h.host} limit to ${val}`;
+        if (r.hosts) renderHostLimits(r.hosts);
+      }
+    };
+
+    const autoB = document.createElement('button');
+    autoB.type = 'button';
+    autoB.className = 'btn sm secondary';
+    autoB.textContent = 'Auto';
+    autoB.title = `Reset ${h.host} to automatic detection`;
+    autoB.onclick = async () => {
+      if (!api) return;
+      const r = await api.runtime.sendMessage({
+        type: 'updateCompanionSettings',
+        settings: { hostLimits: { [h.host]: 'auto' } },
+      });
+      if (r?.ok && r.hosts) renderHostLimits(r.hosts);
+    };
+
+    chip.append(name, inp, autoB);
+    if (badge.isAutoDerived) {
+      const bolt = document.createElement('span');
+      bolt.className = 'conn-badge conn-auto-derived';
+      bolt.textContent = '⚡';
+      bolt.title = badge.tooltip;
+      chip.appendChild(bolt);
+    }
+    box.appendChild(chip);
+  }
+}
+
 function renderJobsInto(box, jobs, withCheckboxes = false) {
   if (!box) return;
+  if (withCheckboxes && document.activeElement?.dataset?.liveConnInput?.startsWith('job:')) return;
   box.innerHTML = '';
   if (!jobs?.length) {
     box.innerHTML = '<div class="muted">No downloads yet.</div>';
@@ -424,6 +515,52 @@ function renderJobsInto(box, jobs, withCheckboxes = false) {
       top.appendChild(stopBtn);
     }
     if (isActive) {
+      const cBadge = formatConcurrencyBadge({
+        requested: j.requestedConnections ?? 'auto',
+        effective: j.effectiveConnections ?? 8,
+        autoAdjusted: j.autoAdjusted,
+        reason: j.adjustReason,
+      });
+      if (withCheckboxes) {
+        const ctrl = document.createElement('span');
+        ctrl.className = 'conn-ctrl';
+        const cLbl = document.createElement('span');
+        cLbl.className = 'muted';
+        cLbl.textContent = cBadge.isAutoDerived ? '⚡ Segs:' : 'Segs:';
+        cLbl.title = cBadge.tooltip;
+        const cInp = document.createElement('input');
+        cInp.type = 'text';
+        cInp.className = `conn-input${cBadge.isAutoDerived ? ' conn-auto-derived' : ''}`;
+        cInp.value = String(j.effectiveConnections ?? j.requestedConnections ?? 'auto');
+        cInp.title = cBadge.tooltip;
+        cInp.dataset.liveConnInput = `job:${j.id}`;
+        cInp.onchange = async () => {
+          if (!api) return;
+          const val = parseConnInput(cInp.value, 'auto');
+          await api.runtime.sendMessage({ type: 'setJobConnections', jobId: j.id, connections: val });
+          const r = await api.runtime.sendMessage({ type: 'getJobs' });
+          if (r?.ok) renderJobs(r.jobs, r.hosts);
+        };
+        const autoBtn = document.createElement('button');
+        autoBtn.type = 'button';
+        autoBtn.className = 'btn sm secondary';
+        autoBtn.textContent = 'Auto';
+        autoBtn.title = 'Switch this file to automatic segment concurrency';
+        autoBtn.onclick = async () => {
+          if (!api) return;
+          await api.runtime.sendMessage({ type: 'setJobConnections', jobId: j.id, connections: 'auto' });
+          const r = await api.runtime.sendMessage({ type: 'getJobs' });
+          if (r?.ok) renderJobs(r.jobs, r.hosts);
+        };
+        ctrl.append(cLbl, cInp, autoBtn);
+        top.appendChild(ctrl);
+      } else if (cBadge.isAutoDerived) {
+        const pill = document.createElement('span');
+        pill.className = 'conn-badge conn-auto-derived';
+        pill.textContent = cBadge.text;
+        pill.title = cBadge.tooltip;
+        top.appendChild(pill);
+      }
       const cancelBtn = document.createElement('button');
       cancelBtn.className = 'btn sm danger';
       cancelBtn.textContent = 'Abort';
@@ -476,11 +613,17 @@ function renderJobsInto(box, jobs, withCheckboxes = false) {
           ? `Recording live · ${fmtSize(j.bytesDownloaded)} · ${j.segmentsDone} segs · ${fmtRate(j.speedBps)}`
           : `${pct}% · ${fmtSize(j.bytesDownloaded)} · ${j.segmentsDone}/${j.segmentsTotal || '?'} segs · ${fmtRate(j.speedBps)}${j.etaSeconds ? ` · ETA ${j.etaSeconds}s` : ''}`;
     row.appendChild(info);
+    if (j.autoAdjusted && j.adjustReason) {
+      const why = document.createElement('div');
+      why.className = 'conn-reason';
+      why.textContent = `⚡ ${j.adjustReason}`;
+      row.appendChild(why);
+    }
     box.appendChild(row);
   }
 }
 
-function renderJobs(jobs) {
+function renderJobs(jobs, hosts = null) {
   lastJobs = jobs || [];
   const validIds = new Set(lastJobs.map((j) => j.id));
   for (const id of [...selectedJobIds]) {
@@ -490,6 +633,7 @@ function renderJobs(jobs) {
   if (cnt) cnt.textContent = String(lastJobs.length);
   renderJobsInto(document.getElementById('jobs'), lastJobs, false);
   renderJobsInto(document.getElementById('jobs-full'), lastJobs, true);
+  if (hosts) renderHostLimits(hosts);
 }
 
 function renderAllTabs(tabs) {
@@ -549,7 +693,13 @@ async function initLive() {
   const s = state?.settings || {};
   document.getElementById('filename').value = state?.suggestedFilename || 'stream';
   document.getElementById('container').value = s.defaultContainer || 'mkv';
-  document.getElementById('connections').value = s.connections || 8;
+  document.getElementById('connections').value = String(s.connections ?? 'auto');
+  document.getElementById('live-global-job-conn').value = String(state?.companion?.settings?.maxConnectionsPerJob ?? s.connections ?? 'auto');
+  document.getElementById('live-global-host-conn').value = String(state?.companion?.settings?.maxConnectionsPerHost ?? s.maxConnectionsPerHost ?? 'auto');
+  document.getElementById('live-max-jobs').value = String(state?.companion?.settings?.maxConcurrentJobs ?? s.maxConcurrentJobs ?? 3);
+  document.getElementById('live-ua-mode').value = s.userAgentMode || 'browser';
+  document.getElementById('live-custom-ua').value = s.customUserAgent || '';
+  document.getElementById('live-custom-ua').classList.toggle('hidden', (s.userAgentMode || 'browser') !== 'custom');
   document.getElementById('meta-strip').checked = s.stripMetadata !== false;
   document.getElementById('meta-embed-url').checked = s.embedSourceUrl !== false;
   document.getElementById('meta-title').value = '';
@@ -585,9 +735,49 @@ async function initLive() {
     api.runtime.sendMessage({ type: 'getJobs' }),
     api.runtime.sendMessage({ type: 'getAllTabsStreams' }),
   ]);
-  if (jobsRes?.ok) renderJobs(jobsRes.jobs);
+  if (jobsRes?.ok) renderJobs(jobsRes.jobs, jobsRes.hosts);
   if (tabsRes?.ok) renderAllTabs(tabsRes.tabs);
 }
+
+document.getElementById('connections-auto-btn')?.addEventListener('click', () => {
+  document.getElementById('connections').value = 'auto';
+});
+
+document.getElementById('live-ua-mode')?.addEventListener('change', (e) => {
+  document.getElementById('live-custom-ua')?.classList.toggle('hidden', e.target.value !== 'custom');
+});
+
+document.getElementById('apply-live-net-btn')?.addEventListener('click', async () => {
+  if (!api) return;
+  const perJob = parseConnInput(document.getElementById('live-global-job-conn').value, 'auto');
+  const perHost = parseConnInput(document.getElementById('live-global-host-conn').value, 'auto');
+  const maxJobs = Math.max(1, Math.min(8, parseInt(document.getElementById('live-max-jobs').value, 10) || 3));
+  const userAgentMode = document.getElementById('live-ua-mode').value || 'browser';
+  const customUserAgent = document.getElementById('live-custom-ua').value.trim();
+
+  await api.runtime.sendMessage({
+    type: 'saveSettings',
+    settings: {
+      connections: perJob,
+      maxConnectionsPerHost: perHost,
+      maxConcurrentJobs: maxJobs,
+      userAgentMode,
+      customUserAgent,
+    },
+  });
+  const cRes = await api.runtime.sendMessage({
+    type: 'updateCompanionSettings',
+    settings: {
+      maxConnectionsPerJob: perJob,
+      maxConnectionsPerHost: perHost,
+      maxConcurrentJobs: maxJobs,
+    },
+  });
+  document.getElementById('live-net-status').textContent = cRes?.ok
+    ? `Applied live (file: ${perJob}, host: ${perHost}, files: ${maxJobs}, UA: ${userAgentMode})`
+    : `Saved settings (companion offline)`;
+  if (cRes?.hosts) renderHostLimits(cRes.hosts);
+});
 
 document.getElementById('batch-select-all')?.addEventListener('click', () => {
   const cbs = [...document.querySelectorAll('input[data-tab-batch-idx]:not(:disabled)')];
@@ -627,7 +817,7 @@ document.getElementById('batch-download')?.addEventListener('click', async () =>
       sourceUrl: s.url,
       container,
       filename: t.suggestedFilename || 'stream',
-      connections: parseInt(document.getElementById('connections').value, 10) || 8,
+      connections: parseConnInput(document.getElementById('connections').value, 'auto'),
       headers: s.headers || {},
       video: { url: best?.url || s.url, type: best?.type || s.streamType || 'progressive', initUrl: best?.initUrl, segments: best?.segments, drm: s.drm },
       audio: pickedAudio,
@@ -732,7 +922,7 @@ document.getElementById('start-btn').addEventListener('click', async () => {
     sourceUrl: activeStream.url,
     container: document.getElementById('container').value,
     filename,
-    connections: parseInt(document.getElementById('connections').value, 10) || 8,
+    connections: parseConnInput(document.getElementById('connections').value, 'auto'),
     headers: activeStream.headers || {},
     video,
     audio,
@@ -774,13 +964,21 @@ if (api) {
   initLive();
   setInterval(async () => {
     const r = await api.runtime.sendMessage({ type: 'getJobs' });
-    if (r?.ok) renderJobs(r.jobs);
+    if (r?.ok) renderJobs(r.jobs, r.hosts);
   }, 1500);
 } else {
   renderManagerCompanion(DEMO_DATA.companion, 8770);
   document.getElementById('filename').value = DEMO_DATA.suggestedFilename;
   renderTracks(DEMO_DATA.stream);
-  renderJobs(DEMO_DATA.jobs);
+  renderJobs(DEMO_DATA.jobs, {
+    'cdn1.example.org': {
+      host: 'cdn1.example.org',
+      requested: 100,
+      effective: 4,
+      autoAdjusted: true,
+      reason: 'Bandwidth saturated at 4 concurrent segments (18.4 MiB/s plateau)',
+    },
+  });
   renderAllTabs([
     { tabId: 1, host: 'video.example.org', suggestedFilename: 'Alpine Winter Documentary', accepted: [{ streamType: 'hls', drm: false }] },
     { tabId: 2, host: 'video.example.org', suggestedFilename: 'Episode 02 - Summit', accepted: [{ streamType: 'hls', drm: false, autoQueued: true }] },

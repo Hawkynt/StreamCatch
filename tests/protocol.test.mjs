@@ -12,6 +12,8 @@ import {
   detectShellProfile,
   buildCompanionCommands,
   buildComponentInstallCommands,
+  resolveEffectiveUserAgent,
+  formatConcurrencyBadge,
 } from '../extension/src/domain/protocol.js';
 
 test('protocol constants match specification', () => {
@@ -166,4 +168,71 @@ test('buildComponentInstallCommands generates copyable install commands for ffmp
   const ytCmd = buildComponentInstallCommands({ component: 'yt-dlp', shell: 'cmd', platform: 'windows' });
   assert.match(ytCmd.command, /winget install/i);
   assert.match(ytCmd.command, /yt-dlp/i);
+});
+
+test('validateDownloadJob accepts auto and 1..128 connections, and concurrency badge highlights auto-derived limits', () => {
+  const autoJob = validateDownloadJob({
+    container: 'mkv',
+    filename: 'Adaptive Sample',
+    connections: 'auto',
+    video: { url: 'https://cdn.example/master.m3u8', type: 'hls' },
+  });
+  assert.equal(autoJob.valid, true);
+
+  const highJob = validateDownloadJob({
+    container: 'mkv',
+    filename: 'High Conn Sample',
+    connections: 100,
+    video: { url: 'https://cdn.example/master.m3u8', type: 'hls' },
+  });
+  assert.equal(highJob.valid, true);
+
+  const tooHigh = validateDownloadJob({
+    container: 'mkv',
+    filename: 'Too High',
+    connections: 200,
+    video: { url: 'https://cdn.example/master.m3u8', type: 'hls' },
+  });
+  assert.equal(tooHigh.valid, false);
+
+  const autoBadge = formatConcurrencyBadge({
+    requested: 100,
+    effective: 3,
+    autoAdjusted: true,
+    reason: 'Host cdn.example rejected >3 concurrent connections (HTTP 429)',
+  });
+  assert.equal(autoBadge.isAutoDerived, true);
+  assert.match(autoBadge.text, /3/);
+  assert.match(autoBadge.tooltip, /100/);
+  assert.match(autoBadge.tooltip, /429/);
+
+  const manualBadge = formatConcurrencyBadge({
+    requested: 8,
+    effective: 8,
+    autoAdjusted: false,
+    reason: null,
+  });
+  assert.equal(manualBadge.isAutoDerived, false);
+});
+
+test('resolveEffectiveUserAgent supports browser cloning, request passthrough, companion default and custom UA', () => {
+  const browserUA = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Vivaldi/7.0';
+  const reqUA = 'Mozilla/5.0 RequestHeaderUA';
+
+  assert.equal(
+    resolveEffectiveUserAgent({ mode: 'browser', browserUserAgent: browserUA, requestUserAgent: reqUA }),
+    browserUA,
+  );
+  assert.equal(
+    resolveEffectiveUserAgent({ mode: 'request', browserUserAgent: browserUA, requestUserAgent: reqUA }),
+    reqUA,
+  );
+  assert.equal(
+    resolveEffectiveUserAgent({ mode: 'companion', browserUserAgent: browserUA, requestUserAgent: reqUA }),
+    null,
+  );
+  assert.equal(
+    resolveEffectiveUserAgent({ mode: 'custom', browserUserAgent: browserUA, customUserAgent: 'CustomAgent/2.0' }),
+    'CustomAgent/2.0',
+  );
 });

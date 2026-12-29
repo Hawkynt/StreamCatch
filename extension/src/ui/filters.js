@@ -52,6 +52,11 @@ let prefs = {
   defaultMetadataComment: '',
   defaultThumbnailMode: 'none',
   defaultThumbnailSaveSidecar: false,
+  connections: 'auto',
+  maxConnectionsPerHost: 'auto',
+  maxConcurrentJobs: 3,
+  userAgentMode: 'browser',
+  customUserAgent: '',
   preferredResolutions: ['2160p', '1080p', '720p', '480p'],
   preferredAudioLanguages: ['deu', 'eng'],
   preferredSubtitleLanguages: ['deu', 'eng'],
@@ -332,6 +337,11 @@ function renderAll() {
   document.getElementById('pref-meta-comment').value = prefs.defaultMetadataComment || '';
   document.getElementById('pref-thumb-mode').value = prefs.defaultThumbnailMode || 'none';
   document.getElementById('pref-thumb-sidecar').checked = Boolean(prefs.defaultThumbnailSaveSidecar);
+  document.getElementById('pref-conn-job').value = String(prefs.connections ?? 'auto');
+  document.getElementById('pref-conn-host').value = String(prefs.maxConnectionsPerHost ?? 'auto');
+  document.getElementById('pref-max-jobs').value = String(prefs.maxConcurrentJobs ?? 3);
+  document.getElementById('pref-ua-mode').value = prefs.userAgentMode || 'browser';
+  document.getElementById('pref-custom-ua').value = prefs.customUserAgent || '';
   document.getElementById('pref-res').value = (prefs.preferredResolutions || []).join(', ');
   document.getElementById('pref-audio').value = (prefs.preferredAudioLanguages || []).join(', ');
   document.getElementById('pref-subs').value = (prefs.preferredSubtitleLanguages || []).join(', ');
@@ -553,6 +563,12 @@ document.getElementById('pref-container').addEventListener('change', updateTempl
 
 document.getElementById('save-prefs').addEventListener('click', async () => {
   const splitList = (id) => document.getElementById(id).value.split(',').map((s) => s.trim()).filter(Boolean);
+  const parseConn = (id) => {
+    const s = document.getElementById(id).value.trim().toLowerCase();
+    if (!s || s === 'auto') return 'auto';
+    const n = parseInt(s, 10);
+    return Number.isFinite(n) ? Math.max(1, Math.min(128, n)) : 'auto';
+  };
   prefs = {
     defaultContainer: document.getElementById('pref-container').value || 'mkv',
     filenameTemplate: document.getElementById('pref-template').value.trim() || '{title}',
@@ -563,6 +579,11 @@ document.getElementById('save-prefs').addEventListener('click', async () => {
     defaultMetadataComment: document.getElementById('pref-meta-comment').value.trim(),
     defaultThumbnailMode: document.getElementById('pref-thumb-mode').value || 'none',
     defaultThumbnailSaveSidecar: document.getElementById('pref-thumb-sidecar').checked,
+    connections: parseConn('pref-conn-job'),
+    maxConnectionsPerHost: parseConn('pref-conn-host'),
+    maxConcurrentJobs: Math.max(1, Math.min(8, parseInt(document.getElementById('pref-max-jobs').value, 10) || 3)),
+    userAgentMode: document.getElementById('pref-ua-mode').value || 'browser',
+    customUserAgent: document.getElementById('pref-custom-ua').value.trim(),
     preferredResolutions: splitList('pref-res'),
     preferredAudioLanguages: splitList('pref-audio'),
     preferredSubtitleLanguages: splitList('pref-subs'),
@@ -580,6 +601,11 @@ document.getElementById('save-prefs').addEventListener('click', async () => {
         defaultMetadataComment: prefs.defaultMetadataComment,
         defaultThumbnailMode: prefs.defaultThumbnailMode,
         defaultThumbnailSaveSidecar: prefs.defaultThumbnailSaveSidecar,
+        connections: prefs.connections,
+        maxConnectionsPerHost: prefs.maxConnectionsPerHost,
+        maxConcurrentJobs: prefs.maxConcurrentJobs,
+        userAgentMode: prefs.userAgentMode,
+        customUserAgent: prefs.customUserAgent,
         preferences: {
           preferredResolutions: prefs.preferredResolutions,
           preferredAudioLanguages: prefs.preferredAudioLanguages,
@@ -589,8 +615,16 @@ document.getElementById('save-prefs').addEventListener('click', async () => {
         },
       },
     });
+    await api.runtime.sendMessage({
+      type: 'updateCompanionSettings',
+      settings: {
+        maxConnectionsPerJob: prefs.connections,
+        maxConnectionsPerHost: prefs.maxConnectionsPerHost,
+        maxConcurrentJobs: prefs.maxConcurrentJobs,
+      },
+    }).catch(() => {});
   }
-  setStatus('Saved filename template, container & metadata defaults.');
+  setStatus('Saved template, container, metadata, concurrency & User-Agent defaults.');
 });
 
 if (api) {
@@ -610,6 +644,11 @@ if (api) {
         defaultMetadataComment: tRes.settings.defaultMetadataComment || '',
         defaultThumbnailMode: tRes.settings.defaultThumbnailMode || 'none',
         defaultThumbnailSaveSidecar: Boolean(tRes.settings.defaultThumbnailSaveSidecar),
+        connections: tRes.settings.connections ?? 'auto',
+        maxConnectionsPerHost: tRes.settings.maxConnectionsPerHost ?? 'auto',
+        maxConcurrentJobs: tRes.settings.maxConcurrentJobs ?? 3,
+        userAgentMode: tRes.settings.userAgentMode || 'browser',
+        customUserAgent: tRes.settings.customUserAgent || '',
         preferredResolutions: tRes.settings.preferences?.preferredResolutions || ['2160p', '1080p', '720p', '480p'],
         preferredAudioLanguages: tRes.settings.preferences?.preferredAudioLanguages || ['deu', 'eng'],
         preferredSubtitleLanguages: tRes.settings.preferences?.preferredSubtitleLanguages || ['deu', 'eng'],

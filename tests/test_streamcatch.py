@@ -192,7 +192,7 @@ class CompanionTests(unittest.TestCase):
             )
             self.assertEqual(code, 200)
             self.assertTrue(status["ok"])
-            self.assertGreaterEqual(status.get("protocolVersion", 0), 3)
+            self.assertGreaterEqual(status.get("protocolVersion", 0), 4)
             self.assertIsInstance(status.get("pid"), int)
             self.assertTrue(str(status.get("scriptPath") or "").endswith("streamcatch.py"))
 
@@ -1341,6 +1341,139 @@ class CompanionTests(unittest.TestCase):
             srv.server_close()
             m_srv.shutdown()
             m_srv.server_close()
+
+    def test_adaptive_concurrency_scales_back_on_host_429_and_supports_live_adjustments(self):
+        import streamcatch
+
+        # Generate a valid TS segment
+        ts_path = self.work / "adapt.ts"
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "testsrc=duration=0.4:size=64x64:rate=10",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=0.4",
+                "-c:v", "mpeg2video", "-c:a", "mp2", "-f", "mpegts", str(ts_path),
+            ],
+            check=True,
+        )
+        ts_bytes = ts_path.read_bytes()
+        seg_count = 16
+        playlist = (
+            "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n"
+            + "".join(f"#EXTINF:0.4,\n/s{i}.ts\n" for i in range(seg_count))
+            + "#EXT-X-ENDLIST\n"
+        ).encode("utf-8")
+
+        # Strict hoster that rejects >3 concurrent segment requests with HTTP 429
+        lock = threading.Lock()
+        in_flight = {"n": 0}
+        rejected_429 = {"count": 0}
+
+        class StrictHosterHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_GET(self):
+                if self.path == "/adapt.m3u8":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+                    self.send_header("Content-Length", str(len(playlist)))
+                    self.end_headers()
+                    self.wfile.write(playlist)
+                    return
+                if self.path.startswith("/s") and self.path.endswith(".ts"):
+                    with lock:
+                        in_flight["n"] += 1
+                        cur = in_flight["n"]
+                    try:
+                        if cur > 3:
+                            with lock:
+                                rejected_429["count"] += 1
+                            self.send_response(429)
+                            self.send_header("Content-Length", "0")
+                            self.end_headers()
+                            return
+                        time.sleep(0.12)
+                        self.send_response(200)
+                        self.send_header("Content-Type", "video/mp2t")
+                        self.send_header("Content-Length", str(len(ts_bytes)))
+                        self.end_headers()
+                        self.wfile.write(ts_bytes)
+                    finally:
+                        with lock:
+                            in_flight["n"] -= 1
+                    return
+                self.send_error(404)
+
+        h_srv = ThreadedHTTPServer(("127.0.0.1", 0), StrictHosterHandler)
+        threading.Thread(target=h_srv.serve_forever, daemon=True).start()
+        h_url = f"http://127.0.0.1:{h_srv.server_address[1]}"
+
+        # Unit check for bandwidth saturation plateau controller directly
+        ctrl = streamcatch.AdaptiveConcurrencyController(requested=100, initial=2, hard_max=32)
+        self.assertEqual(ctrl.effective, 2)
+        # Step 2 -> 4 gained strong throughput (+80%) -> keeps stepping up to 6
+        ctrl.observe_throughput(bytes_delta=1_000_000, elapsed_s=1.0)
+        self.assertGreater(ctrl.effective, 2)
+        eff_mid = ctrl.effective
+        # Step up gained < 5% (saturated!) -> scales back to previous effective and explains why
+        ctrl.observe_throughput(bytes_delta=1_010_000, elapsed_s=1.0)
+        self.assertLess(ctrl.effective, eff_mid)
+        self.assertTrue(ctrl.auto_adjusted)
+        self.assertIn("saturated", (ctrl.reason or "").lower())
+
+        # Integration test: user requests 100 concurrent segments, host rejects >3 with HTTP 429 -> scales back <=3 and finishes!
+        app = streamcatch.CompanionApp(output_dir=self.out_dir, max_connections_per_job=16, max_connections_per_host=16)
+        srv = streamcatch.create_http_server("127.0.0.1", 0, app)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        try:
+            st, r1 = api_request(base, "POST", "/jobs", body={
+                "container": "mkv",
+                "filename": "Adaptive Hoster Cap",
+                "connections": 100,
+                "video": {"url": f"{h_url}/adapt.m3u8", "type": "hls"},
+            })
+            self.assertEqual(st, 201)
+            job_id = r1["job"]["id"]
+
+            # Live adjustment endpoint works on active/queued job
+            st_adj, r_adj = api_request(base, "POST", f"/jobs/{job_id}/connections", body={"connections": 100})
+            self.assertEqual(st_adj, 200)
+            self.assertTrue(r_adj.get("ok"))
+
+            deadline = time.time() + 20
+            final_job = None
+            while time.time() < deadline:
+                _, listing = api_request(base, "GET", "/jobs")
+                j = next(x for x in listing["jobs"] if x["id"] == job_id)
+                if j["state"] in ("done", "failed", "cancelled"):
+                    final_job = j
+                    break
+                time.sleep(0.1)
+
+            self.assertIsNotNone(final_job)
+            self.assertEqual(final_job["state"], "done", f"Adaptive job failed: {final_job.get('error')}")
+            self.assertGreater(rejected_429["count"], 0, "strict hoster should have triggered 429")
+            self.assertTrue(final_job.get("autoAdjusted"), "job should report autoAdjusted=True after 429 scale-back")
+            self.assertLessEqual(final_job.get("effectiveConnections", 99), 3)
+            self.assertEqual(final_job.get("requestedConnections"), 100)
+            self.assertTrue(final_job.get("adjustReason"), "job should explain why concurrency was scaled back")
+
+            # Global & per-host live settings update
+            st_set, r_set = api_request(base, "POST", "/settings", body={
+                "maxConnectionsPerJob": "auto",
+                "maxConnectionsPerHost": 6,
+                "hostLimits": {"cdn.example.org": 4},
+            })
+            self.assertEqual(st_set, 200)
+            self.assertEqual(r_set["settings"]["maxConnectionsPerJob"], "auto")
+            self.assertEqual(r_set["settings"]["hostLimits"]["cdn.example.org"], 4)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            h_srv.shutdown()
+            h_srv.server_close()
 
 
 if __name__ == "__main__":

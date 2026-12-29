@@ -469,4 +469,59 @@ table.rules.selectable tbody tr.selected {
 .tab-row .grow { flex: 1; min-width: 0; }
 .tab-row .t-title { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .tab-row .t-sub { color: var(--muted); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.conn-ctrl {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+}
+.conn-input {
+  width: 56px;
+  padding: 2px 5px;
+  border-radius: 5px;
+  border: 1px solid var(--line);
+  background: var(--input-bg);
+  color: var(--fg);
+  font-size: 11px;
+  text-align: center;
+}
+.conn-auto-derived {
+  background: rgba(217, 119, 6, 0.18) !important;
+  border: 1px dashed var(--warn) !important;
+  color: var(--fg);
+  font-weight: 600;
+}
+.conn-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  font-size: 10px;
+  font-weight: 600;
+  cursor: help;
+}
+.conn-reason {
+  color: var(--warn);
+  font-size: 11px;
+}
+.host-limits-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+.host-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  font-size: 11px;
+}
+.host-chip.conn-auto-derived {
+  background: rgba(217, 119, 6, 0.14) !important;
+}
 .hidden { display: none !important; }

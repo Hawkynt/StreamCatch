@@ -304,6 +304,38 @@
           <input id="pref-meta-comment" type="text" placeholder="Optional note">
         </div>
       </div>
+      <div class="section-box">
+        <h4>Concurrency &amp; User-Agent Spoofing Defaults</h4>
+        <div style="display:grid; grid-template-columns:repeat(3, minmax(0, 1fr)); gap:8px;">
+          <div class="field">
+            <label for="pref-conn-job">Default segments / file</label>
+            <input id="pref-conn-job" type="text" value="auto" placeholder="auto or 1..128" style="width:100%; min-width:0;">
+          </div>
+          <div class="field">
+            <label for="pref-conn-host">Default max / hoster</label>
+            <input id="pref-conn-host" type="text" value="auto" placeholder="auto or 1..128" style="width:100%; min-width:0;">
+          </div>
+          <div class="field">
+            <label for="pref-max-jobs">Concurrent files (1–8)</label>
+            <input id="pref-max-jobs" type="number" min="1" max="8" value="3" style="width:100%; min-width:0;">
+          </div>
+        </div>
+        <div class="grid-2">
+          <div class="field">
+            <label for="pref-ua-mode">User-Agent spoofing</label>
+            <select id="pref-ua-mode">
+              <option value="browser">Clone current browser User-Agent (recommended)</option>
+              <option value="request">Forward captured request User-Agent only</option>
+              <option value="companion">Companion default (StreamCatch)</option>
+              <option value="custom">Custom User-Agent…</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="pref-custom-ua">Custom User-Agent string (when Custom selected)</label>
+            <input id="pref-custom-ua" type="text" placeholder="Mozilla/5.0 ...">
+          </div>
+        </div>
+      </div>
       <div style="display:flex; gap:14px; align-items:center; flex-wrap:wrap;">
         <label><input type="checkbox" id="pref-clean" checked> Auto-clean release clutter from filenames</label>
         <label><input type="checkbox" id="pref-strip-meta" checked> Clean existing file/stream tags</label>

@@ -50,8 +50,11 @@
             </select>
           </div>
           <div class="field">
-            <label for="connections">Connections per job</label>
-            <input id="connections" type="number" min="1" max="32" value="8">
+            <label for="connections">Segments per file (auto or 1–128)</label>
+            <div style="display:flex; gap:5px;">
+              <input id="connections" type="text" value="auto" placeholder="auto or 1..128" style="flex:1; min-width:0;">
+              <button type="button" class="btn sm secondary" id="connections-auto-btn" title="Auto-detect optimal segment count">Auto</button>
+            </div>
           </div>
         </div>
         <div class="section-box">
@@ -143,6 +146,38 @@
         <button class="btn sm secondary" id="dl-remove-selected">Remove selected</button>
         <button class="btn sm danger" id="dl-abort-all">Abort all</button>
         <button class="btn sm secondary" id="clear-finished">Clear finished</button>
+      </div>
+      <div class="section-box">
+        <h4>Live Concurrency &amp; User-Agent Controls</h4>
+        <div style="display:grid; grid-template-columns:repeat(4, minmax(0, 1fr)); gap:8px;">
+          <div class="field">
+            <label for="live-global-job-conn">Global segments / file</label>
+            <input id="live-global-job-conn" type="text" value="auto" placeholder="auto or 1..128" data-live-conn-input="global-job">
+          </div>
+          <div class="field">
+            <label for="live-global-host-conn">Global max / hoster</label>
+            <input id="live-global-host-conn" type="text" value="auto" placeholder="auto or 1..128" data-live-conn-input="global-host">
+          </div>
+          <div class="field">
+            <label for="live-max-jobs">Concurrent files (1–8)</label>
+            <input id="live-max-jobs" type="number" min="1" max="8" value="3" data-live-conn-input="max-jobs">
+          </div>
+          <div class="field">
+            <label for="live-ua-mode">User-Agent spoofing</label>
+            <select id="live-ua-mode">
+              <option value="browser">Clone browser UA</option>
+              <option value="request">Captured request UA</option>
+              <option value="companion">Companion default</option>
+              <option value="custom">Custom UA…</option>
+            </select>
+          </div>
+        </div>
+        <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+          <input id="live-custom-ua" class="hidden" type="text" placeholder="Custom User-Agent string…" style="flex:1; min-width:220px; padding:4px 8px; border-radius:6px; border:1px solid var(--line); background:var(--input-bg); color:var(--fg);">
+          <button type="button" class="btn sm" id="apply-live-net-btn">Apply live</button>
+          <span class="muted" id="live-net-status"></span>
+        </div>
+        <div class="host-limits-row" id="host-limits-list"></div>
       </div>
       <div id="jobs-full" style="display:flex; flex-direction:column; gap:8px;"></div>
     </div>

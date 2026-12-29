@@ -285,14 +285,23 @@ priority titles or fallback) if, case-insensitively:
 Implemented in `companion/streamcatch.py` (Python 3.9+ standard library only):
 
 - **Concurrent job scheduler:** runs up to `maxConcurrentJobs` jobs simultaneously (default `3`, range
-  `1..8`). Additional jobs stay `queued` until a slot opens.
-- **Per-job segment/chunk pool:** each job fetches segments using a thread pool of up to
-  `maxConnectionsPerJob` workers (default `8`, range `1..32`).
-- **Per-host semaphore:** each distinct `scheme://host:port` has a shared semaphore capped at
-  `maxConnectionsPerHost` (default `6`, range `1..16`). When a job spans multiple hosts (e.g. video on
-  `video-cdn.example`, audio on `audio-cdn.example`, subtitles on `subs-cdn.example`, or multiple
-  jobs downloading from different hosts), all hosts transfer concurrently without saturating any
-  single origin.
+  `1..8`), adjustable live via `POST /settings`. Additional jobs stay `queued` until a slot opens.
+- **Three-level live concurrency (global, per-hoster, per-file) & adaptive `auto` mode:**
+  - Concurrency can be set to `"auto"` or an integer (`1..128`) globally (`maxConnectionsPerJob`,
+    `maxConnectionsPerHost`), per hoster (`hostLimits[host]`), and per active job
+    (`POST /jobs/<id>/connections`). Adjustments take effect **live** on running downloads via a
+    dynamic permit gate without restarting transfers.
+  - **Hoster limit detection:** if a host rejects parallel requests (`HTTP 429`, `503`, `509`, or
+    concurrent connection resets while > 1 request is active) or does not support HTTP byte ranges,
+    the engine immediately scales effective concurrency down to the host's tolerated cap, records
+    `autoAdjusted: true` and `adjustReason` on the job and hoster cap, and finishes the download cleanly.
+  - **Bandwidth saturation detection:** in `"auto"` mode or when stepping up toward high requested
+    caps (e.g. `100`), the controller probes throughput across concurrency steps and caps effective
+    concurrency at the saturation point when extra workers stop increasing bandwidth, setting
+    `autoAdjusted: true` and reporting the measured plateau in `adjustReason`.
+- **Configurable User-Agent spoofing:** the extension supports cloning the active browser's
+  `User-Agent` (`browser`, default), forwarding only the captured `webRequest` header (`request`),
+  using the companion's own identifier (`companion`), or a user-supplied string (`custom`).
 - **Progressive HTTP(S) ranged downloads:**
   - Probes `HEAD` (or `Range: bytes=0-0` `GET` fallback) for `Content-Length` and `Accept-Ranges: bytes`.
   - When ranged requests are supported and size ≥ `minSplitSizeBytes` (default `1 MiB`), splits the
@@ -345,12 +354,13 @@ HTTP endpoints:
 | --- | --- |
 | `GET /status` | `{ ok, version, protocolVersion, pid, scriptPath, platform, ffmpeg, ffprobe, ytdlp, outputDir, settings, activeJobs }` |
 | `POST /probe` | `{ url, headers?, useExtractor? }` → `{ ok, streamType, drm, drmReason?, title?, durationSeconds?, variants, audioTracks, subtitleTracks }` |
-| `GET /jobs` | `{ jobs: [...] }` — all jobs newest first with live progress (`bytesDownloaded`, `totalBytes`, `segmentsDone`, `segmentsTotal`, `segmentStates`: `[{ start, span, done, state }]` bounded to ≤ 64 slices for visual progress bars, `speedBps`, `etaSeconds`, `state`, `outputPath`, `error?`). |
+| `GET /jobs` | `{ jobs: [...], hosts: {...} }` — all jobs newest first with live progress (`bytesDownloaded`, `totalBytes`, `segmentsDone`, `segmentsTotal`, `segmentStates`, `requestedConnections`, `effectiveConnections`, `autoAdjusted`, `adjustReason`, `host`, `speedBps`, `etaSeconds`, `state`, `outputPath`, `error?`) plus active per-hoster concurrency states. |
+| `POST /jobs/<id>/connections` | Live-adjust a running or queued job's concurrency (`{ connections: "auto" \| 1..128 }`) without restarting the download. |
 | `POST /jobs` | Enqueue a download job (§6). Rejects `drm: true` streams with HTTP `400 { error: "DRM-protected streams cannot be downloaded" }`. Deduplicates against active jobs matching normalized `sourceUrl`/`video.url` or `(filename, container)` (and, when `auto: true`, against `done` jobs and non-empty existing output files) by returning `200 { job, deduplicated: true, reason }` unless `allowDuplicate: true`. Otherwise answers `201 { job, deduplicated: false }`. |
 | `POST /jobs/<id>/stop` | Stop an active live recording cleanly and mux all captured segments into the final `.mkv`/`.mp4`. |
 | `POST /jobs/<id>/cancel` | Cancel a queued or running job and discard partial data. |
 | `DELETE /jobs/<id>` | Remove a finished/failed/cancelled job from the list. |
-| `POST /settings` | Update companion runtime defaults (`outputDir`, `maxConcurrentJobs`, `maxConnectionsPerJob`, `maxConnectionsPerHost`). |
+| `POST /settings` | Update companion runtime defaults (`outputDir`, `maxConcurrentJobs`, `maxConnectionsPerJob`, `maxConnectionsPerHost`, `hostLimits`) live. |
 
 **Security:**
 - Every request must carry `X-StreamCatch: 1`.

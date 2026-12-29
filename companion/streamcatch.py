@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 VERSION = "0.1.0"
-PROTOCOL_VERSION = 3
+PROTOCOL_VERSION = 4
 DEFAULT_PORT = 8770
 COMPANION_HEADER = "X-StreamCatch"
 NATIVE_HOST_NAME = "io.github.hawkynt.streamcatch"
@@ -631,22 +631,245 @@ class CancelledError(Exception):
     pass
 
 
+def _fmt_bps(bps: float) -> str:
+    if bps >= 1048576:
+        return f"{bps / 1048576:.1f} MiB/s"
+    if bps >= 1024:
+        return f"{bps / 1024:.0f} KiB/s"
+    return f"{int(bps)} B/s"
+
+
+def _parse_conn_setting(val: Any, default: Any = "auto") -> Any:
+    if val is None:
+        return default
+    if isinstance(val, str):
+        s = val.strip().lower()
+        if s == "auto" or s == "":
+            return "auto"
+        try:
+            n = int(s)
+            return max(1, min(128, n))
+        except ValueError:
+            return default
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return max(1, min(128, int(val)))
+    return default
+
+
+class DynamicPermitGate:
+    """Thread-safe concurrency gate whose permit limit can be adjusted live up or down."""
+
+    def __init__(self, limit: int = 8):
+        self._cond = threading.Condition()
+        self._limit = max(1, min(128, int(limit)))
+        self._active = 0
+
+    @property
+    def limit(self) -> int:
+        with self._cond:
+            return self._limit
+
+    @property
+    def active(self) -> int:
+        with self._cond:
+            return self._active
+
+    def set_limit(self, new_limit: int) -> None:
+        with self._cond:
+            self._limit = max(1, min(128, int(new_limit)))
+            self._cond.notify_all()
+
+    def wake_all(self) -> None:
+        with self._cond:
+            self._cond.notify_all()
+
+    def acquire(self, cancel_event: Optional[threading.Event] = None) -> int:
+        with self._cond:
+            while self._active >= self._limit:
+                if cancel_event and cancel_event.is_set():
+                    raise CancelledError("download cancelled")
+                self._cond.wait(timeout=0.08)
+            if cancel_event and cancel_event.is_set():
+                raise CancelledError("download cancelled")
+            self._active += 1
+            return self._active
+
+    def release(self) -> None:
+        with self._cond:
+            self._active = max(0, self._active - 1)
+            self._cond.notify_all()
+
+
+class AdaptiveConcurrencyController:
+    """Live-adjustable concurrency controller with hoster-rejection and bandwidth-saturation detection."""
+
+    def __init__(
+        self,
+        requested: Any = "auto",
+        initial: Optional[int] = None,
+        hard_max: int = 32,
+        on_change: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ):
+        self._lock = threading.Lock()
+        self.hard_max = max(1, min(128, int(hard_max)))
+        self._on_change = on_change
+        self.requested: Any = _parse_conn_setting(requested, "auto")
+        self.target_cap: int = self.hard_max if self.requested == "auto" else min(self.hard_max, int(self.requested))
+        if initial is not None:
+            eff = min(self.target_cap, max(1, int(initial)))
+        elif self.requested == "auto":
+            eff = min(self.target_cap, 4)
+        elif int(self.requested) > 8:
+            eff = min(self.target_cap, 8)
+        else:
+            eff = min(self.target_cap, int(self.requested))
+        self.effective: int = max(1, eff)
+        self.auto_adjusted: bool = self.requested == "auto"
+        self.reason: Optional[str] = (
+            f"Auto-tuning concurrency (starting at {self.effective})" if self.requested == "auto" else None
+        )
+        self._saturated: bool = False
+        self._host_capped: bool = False
+        self._prev_bps: float = 0.0
+        self._prev_eff: int = self.effective
+        self.gate = DynamicPermitGate(self.effective)
+
+    def snapshot(self) -> Dict[str, Any]:
+        with self._lock:
+            return {
+                "requestedConnections": self.requested,
+                "effectiveConnections": self.effective,
+                "autoAdjusted": self.auto_adjusted,
+                "adjustReason": self.reason,
+            }
+
+    def _emit(self) -> None:
+        if self._on_change:
+            try:
+                self._on_change(self.snapshot())
+            except Exception:
+                pass
+
+    def set_requested(self, value: Any) -> Dict[str, Any]:
+        parsed = _parse_conn_setting(value, "auto")
+        with self._lock:
+            self.requested = parsed
+            self.target_cap = self.hard_max if parsed == "auto" else min(self.hard_max, int(parsed))
+            self._saturated = False
+            self._host_capped = False
+            self._prev_bps = 0.0
+            if parsed == "auto":
+                self.effective = min(self.target_cap, 4)
+                self.auto_adjusted = True
+                self.reason = f"Auto-tuning concurrency (starting at {self.effective})"
+            else:
+                self.effective = min(self.target_cap, int(parsed))
+                if int(parsed) > self.hard_max:
+                    self.auto_adjusted = True
+                    self.reason = f"Capped at worker ceiling {self.hard_max} (requested {parsed})"
+                else:
+                    self.auto_adjusted = False
+                    self.reason = None
+            self._prev_eff = self.effective
+            self.gate.set_limit(self.effective)
+        self._emit()
+        return self.snapshot()
+
+    def on_host_rejection(self, host: str, active_at_rejection: int, error_label: str) -> None:
+        changed = False
+        with self._lock:
+            new_cap = max(1, min(max(1, active_at_rejection - 1), self.effective - 1 if self.effective > 1 else 1))
+            if new_cap < self.effective or not self._host_capped:
+                self.effective = new_cap
+                self._host_capped = True
+                self._saturated = True
+                self.auto_adjusted = True
+                if self.requested == "auto":
+                    self.reason = f"Host {host} rejected >{new_cap} concurrent connections ({error_label}) — auto-limited to {new_cap}"
+                else:
+                    self.reason = f"Host {host} rejected >{new_cap} concurrent connections ({error_label}) — scaled back from {self.requested} to {new_cap}"
+                self.gate.set_limit(new_cap)
+                changed = True
+        if changed:
+            self._emit()
+
+    def apply_external_cap(self, cap: int, reason: str) -> None:
+        changed = False
+        with self._lock:
+            c = max(1, min(self.hard_max, int(cap)))
+            if c < self.effective or (self.requested == "auto" and c <= self.effective and not self._host_capped):
+                self.effective = c
+                self._host_capped = True
+                self._saturated = True
+                self.auto_adjusted = True
+                self.reason = reason
+                self.gate.set_limit(c)
+                changed = True
+        if changed:
+            self._emit()
+
+    def observe_throughput(self, bytes_delta: int, elapsed_s: float) -> None:
+        if bytes_delta <= 0 or elapsed_s <= 0:
+            return
+        bps = bytes_delta / elapsed_s
+        changed = False
+        with self._lock:
+            if self._saturated or self._host_capped:
+                return
+            if self._prev_bps <= 0.0:
+                self._prev_bps = bps
+                self._prev_eff = self.effective
+                if self.effective < self.target_cap:
+                    step = 2 if self.effective < 8 else max(2, self.effective // 2)
+                    self.effective = min(self.target_cap, self.effective + step)
+                    self.gate.set_limit(self.effective)
+                    if self.requested == "auto":
+                        self.auto_adjusted = True
+                        self.reason = f"Auto-probing concurrency ({self.effective} active, {_fmt_bps(bps)})"
+                    changed = True
+            else:
+                if bps < self._prev_bps * 1.05:
+                    # Extra concurrent connections did not increase bandwidth -> saturated at _prev_eff
+                    self.effective = max(1, self._prev_eff)
+                    self.gate.set_limit(self.effective)
+                    self._saturated = True
+                    self.auto_adjusted = True
+                    req_note = f" (requested {self.requested})" if self.requested != "auto" else ""
+                    self.reason = f"Bandwidth saturated at {self.effective} concurrent segments ({_fmt_bps(self._prev_bps)} plateau){req_note}"
+                    changed = True
+                else:
+                    self._prev_bps = bps
+                    self._prev_eff = self.effective
+                    if self.effective < self.target_cap:
+                        step = 2 if self.effective < 8 else max(2, self.effective // 2)
+                        self.effective = min(self.target_cap, self.effective + step)
+                        self.gate.set_limit(self.effective)
+                        if self.requested == "auto":
+                            self.auto_adjusted = True
+                            self.reason = f"Auto-tuned to {self.effective} concurrent segments ({_fmt_bps(bps)})"
+                        changed = True
+        if changed:
+            self._emit()
+
+
 class MultiHostDownloader:
     def __init__(
         self,
-        max_connections_per_job: int = 8,
-        max_connections_per_host: int = 6,
+        max_connections_per_job: Any = 8,
+        max_connections_per_host: Any = 8,
         min_split_bytes: int = 1048576,
-        max_retries: int = 3,
+        max_retries: int = 4,
         timeout: float = 30.0,
     ):
-        self.max_connections_per_job = max(1, min(32, int(max_connections_per_job)))
-        self.max_connections_per_host = max(1, min(16, int(max_connections_per_host)))
+        self.max_connections_per_job: Any = _parse_conn_setting(max_connections_per_job, 8)
+        self.max_connections_per_host: Any = _parse_conn_setting(max_connections_per_host, 8)
         self.min_split_bytes = int(min_split_bytes)
         self.max_retries = max(1, int(max_retries))
         self.timeout = float(timeout)
         self._lock = threading.Lock()
-        self._host_sems: Dict[str, threading.Semaphore] = {}
+        self._host_gates: Dict[str, DynamicPermitGate] = {}
+        self.host_limits: Dict[str, Any] = {}  # netloc -> "auto" | int
+        self._host_auto_caps: Dict[str, Dict[str, Any]] = {}  # netloc -> {limit, reason, autoAdjusted}
         self._active_resps: Dict[int, set] = {}
 
     def abort_event(self, cancel_event: Optional[threading.Event]) -> None:
@@ -656,6 +879,9 @@ class MultiHostDownloader:
         key = id(cancel_event)
         with self._lock:
             resps = list(self._active_resps.get(key, ()))
+            gates = list(self._host_gates.values())
+        for g in gates:
+            g.wake_all()
         for resp in resps:
             try:
                 sock = getattr(getattr(resp, "fp", None), "raw", None)
@@ -670,16 +896,98 @@ class MultiHostDownloader:
 
     def _host_key(self, url: str) -> str:
         p = urllib.parse.urlsplit(url)
-        return f"{p.scheme}://{p.netloc}".lower()
+        return (p.netloc or "").lower()
 
-    def _host_semaphore(self, url: str) -> threading.Semaphore:
-        key = self._host_key(url)
+    def _effective_host_limit(self, host: str) -> int:
         with self._lock:
-            sem = self._host_sems.get(key)
-            if sem is None:
-                sem = threading.Semaphore(self.max_connections_per_host)
-                self._host_sems[key] = sem
-            return sem
+            auto_cap = self._host_auto_caps.get(host)
+            override = self.host_limits.get(host)
+            base = self.max_connections_per_host
+        req = override if override is not None else base
+        req_num = 16 if req == "auto" else max(1, min(128, int(req)))
+        if auto_cap and auto_cap.get("limit"):
+            return min(req_num, int(auto_cap["limit"]))
+        return req_num
+
+    def _host_gate(self, url: str) -> Tuple[str, DynamicPermitGate]:
+        host = self._host_key(url)
+        with self._lock:
+            gate = self._host_gates.get(host)
+            if gate is None:
+                eff = self._effective_host_limit_locked(host)
+                gate = DynamicPermitGate(eff)
+                self._host_gates[host] = gate
+            return host, gate
+
+    def _effective_host_limit_locked(self, host: str) -> int:
+        auto_cap = self._host_auto_caps.get(host)
+        override = self.host_limits.get(host)
+        req = override if override is not None else self.max_connections_per_host
+        req_num = 16 if req == "auto" else max(1, min(128, int(req)))
+        if auto_cap and auto_cap.get("limit"):
+            return min(req_num, int(auto_cap["limit"]))
+        return req_num
+
+    def set_global_limits(self, per_job: Any = None, per_host: Any = None) -> None:
+        with self._lock:
+            if per_job is not None:
+                self.max_connections_per_job = _parse_conn_setting(per_job, self.max_connections_per_job)
+            if per_host is not None:
+                self.max_connections_per_host = _parse_conn_setting(per_host, self.max_connections_per_host)
+            for host, gate in self._host_gates.items():
+                gate.set_limit(self._effective_host_limit_locked(host))
+
+    def set_host_limit(self, host: str, value: Any) -> None:
+        key = str(host or "").strip().lower()
+        if not key:
+            return
+        with self._lock:
+            if value is None or value == "":
+                self.host_limits.pop(key, None)
+                self._host_auto_caps.pop(key, None)
+            else:
+                parsed = _parse_conn_setting(value, "auto")
+                self.host_limits[key] = parsed
+                # Explicit user override resets any previous auto-cap so user can probe again
+                self._host_auto_caps.pop(key, None)
+            gate = self._host_gates.get(key)
+            if gate is not None:
+                gate.set_limit(self._effective_host_limit_locked(key))
+
+    def _record_host_rejection(self, host: str, active_at_rejection: int, error_label: str) -> int:
+        with self._lock:
+            cur_gate = self._host_gates.get(host)
+            cur_lim = cur_gate.limit if cur_gate else self._effective_host_limit_locked(host)
+            new_cap = max(1, min(max(1, active_at_rejection - 1), cur_lim - 1 if cur_lim > 1 else 1))
+            self._host_auto_caps[host] = {
+                "limit": new_cap,
+                "autoAdjusted": True,
+                "reason": f"Host {host} rejected >{new_cap} concurrent connections ({error_label})",
+                "updatedAt": time.time(),
+            }
+            if cur_gate is not None:
+                cur_gate.set_limit(new_cap)
+            return new_cap
+
+    def get_host_states(self) -> Dict[str, Dict[str, Any]]:
+        out: Dict[str, Dict[str, Any]] = {}
+        with self._lock:
+            hosts = sorted(set(self._host_gates.keys()) | set(self.host_limits.keys()) | set(self._host_auto_caps.keys()))
+            for h in hosts:
+                if not h:
+                    continue
+                override = self.host_limits.get(h)
+                req = override if override is not None else self.max_connections_per_host
+                auto_cap = self._host_auto_caps.get(h)
+                eff = self._effective_host_limit_locked(h)
+                out[h] = {
+                    "host": h,
+                    "requested": req,
+                    "effective": eff,
+                    "autoAdjusted": bool(auto_cap) or req == "auto",
+                    "reason": auto_cap["reason"] if auto_cap else ("Auto per-host concurrency" if req == "auto" else None),
+                }
+        return out
 
     def fetch_bytes(
         self,
@@ -688,20 +996,30 @@ class MultiHostDownloader:
         byte_range: Optional[Tuple[int, int]] = None,
         cancel_event: Optional[threading.Event] = None,
         on_chunk: Optional[Callable[[int], None]] = None,
+        job_ctrl: Optional[AdaptiveConcurrencyController] = None,
     ) -> Tuple[bytes, Dict[str, str]]:
-        hdrs = {"User-Agent": "Mozilla/5.0 (StreamCatch Companion)"}
+        hdrs = {"User-Agent": f"StreamCatch/{VERSION}"}
         if headers:
             hdrs.update(headers)
         if byte_range is not None:
             hdrs["Range"] = f"bytes={byte_range[0]}-{byte_range[1]}"
 
-        sem = self._host_semaphore(url)
+        host, host_gate = self._host_gate(url)
         ev_key = id(cancel_event) if cancel_event is not None else None
         last_err: Optional[Exception] = None
-        for attempt in range(self.max_retries):
+        max_attempts = max(self.max_retries, 6)
+        for attempt in range(max_attempts):
             if cancel_event and cancel_event.is_set():
                 raise CancelledError("download cancelled")
-            with sem:
+            job_acquired = False
+            host_acquired = False
+            host_active = 1
+            try:
+                if job_ctrl is not None:
+                    job_ctrl.gate.acquire(cancel_event)
+                    job_acquired = True
+                host_active = host_gate.acquire(cancel_event)
+                host_acquired = True
                 if cancel_event and cancel_event.is_set():
                     raise CancelledError("download cancelled")
                 req = urllib.request.Request(url, headers=hdrs, method="GET")
@@ -730,9 +1048,28 @@ class MultiHostDownloader:
                 except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
                     if cancel_event and cancel_event.is_set():
                         raise CancelledError("download cancelled")
-                    if isinstance(exc, urllib.error.HTTPError) and 400 <= exc.code < 500 and exc.code != 429:
+                    is_rate_limit = isinstance(exc, urllib.error.HTTPError) and exc.code in (429, 503, 509)
+                    is_conn_reset = isinstance(exc, (ConnectionResetError, BrokenPipeError)) or "RemoteDisconnected" in type(exc).__name__
+                    if is_rate_limit or (is_conn_reset and host_active > 1):
+                        label = f"HTTP {exc.code}" if isinstance(exc, urllib.error.HTTPError) else type(exc).__name__
+                        if isinstance(exc, urllib.error.HTTPError):
+                            try:
+                                exc.close()
+                            except Exception:
+                                pass
+                        new_cap = self._record_host_rejection(host, host_active, label)
+                        if job_ctrl is not None:
+                            job_ctrl.on_host_rejection(host, host_active, label)
+                        last_err = exc
+                    elif isinstance(exc, urllib.error.HTTPError) and 400 <= exc.code < 500:
                         raise
-                    last_err = exc
+                    else:
+                        if isinstance(exc, urllib.error.HTTPError):
+                            try:
+                                exc.close()
+                            except Exception:
+                                pass
+                        last_err = exc
                 finally:
                     if resp is not None:
                         if ev_key is not None:
@@ -746,7 +1083,12 @@ class MultiHostDownloader:
                             resp.close()
                         except Exception:
                             pass
-            delay = min(4.0, 0.3 * (2 ** attempt))
+            finally:
+                if host_acquired:
+                    host_gate.release()
+                if job_acquired and job_ctrl is not None:
+                    job_ctrl.gate.release()
+            delay = min(2.0, 0.15 * (2 ** min(attempt, 4)))
             if cancel_event is not None:
                 if cancel_event.wait(delay):
                     raise CancelledError("download cancelled")
@@ -755,7 +1097,7 @@ class MultiHostDownloader:
         raise RuntimeError(f"failed fetching {url}: {last_err}")
 
     def _probe_head(self, url: str, headers: Optional[Dict[str, str]]) -> Tuple[int, bool]:
-        hdrs = {"User-Agent": "Mozilla/5.0 (StreamCatch Companion)"}
+        hdrs = {"User-Agent": f"StreamCatch/{VERSION}"}
         if headers:
             hdrs.update(headers)
         req = urllib.request.Request(url, headers=hdrs, method="HEAD")
@@ -772,16 +1114,23 @@ class MultiHostDownloader:
         url: str,
         dest: Path,
         headers: Optional[Dict[str, str]] = None,
-        connections: Optional[int] = None,
+        connections: Any = None,
         cancel_event: Optional[threading.Event] = None,
         on_progress: Optional[Callable[[int, int, int, int], None]] = None,
         on_segments: Optional[Callable[[List[Dict[str, Any]]], None]] = None,
+        job_ctrl: Optional[AdaptiveConcurrencyController] = None,
     ) -> Path:
-        conns = max(1, min(32, connections or self.max_connections_per_job))
+        ctrl = job_ctrl or AdaptiveConcurrencyController(
+            requested=connections if connections is not None else self.max_connections_per_job,
+            hard_max=32,
+        )
+        host = self._host_key(url)
         total_bytes, accepts_ranges = self._probe_head(url, headers)
         dest.parent.mkdir(parents=True, exist_ok=True)
 
-        if not accepts_ranges or total_bytes < self.min_split_bytes or conns == 1:
+        if not accepts_ranges or total_bytes < self.min_split_bytes or (ctrl.requested != "auto" and int(ctrl.requested) == 1):
+            if not accepts_ranges and (ctrl.requested == "auto" or int(ctrl.requested) > 1):
+                ctrl.apply_external_cap(1, f"Host {host} does not support byte ranges — limited to 1 connection")
             got = 0
             def single_chunk(n: int) -> None:
                 nonlocal got
@@ -791,7 +1140,7 @@ class MultiHostDownloader:
                 if on_segments and total_bytes > 0:
                     on_segments([{"start": 0.0, "span": 1.0, "done": min(1.0, got / total_bytes), "state": "active"}])
 
-            data, _ = self.fetch_bytes(url, headers=headers, cancel_event=cancel_event, on_chunk=single_chunk if (on_progress or on_segments) else None)
+            data, _ = self.fetch_bytes(url, headers=headers, cancel_event=cancel_event, on_chunk=single_chunk if (on_progress or on_segments) else None, job_ctrl=ctrl)
             dest.write_bytes(data)
             if on_progress:
                 on_progress(len(data), max(total_bytes, len(data)), 1, 1)
@@ -799,9 +1148,15 @@ class MultiHostDownloader:
                 on_segments([{"start": 0.0, "span": 1.0, "done": 1.0, "state": "done"}])
             return dest
 
-        chunk_size = (total_bytes + conns - 1) // conns
+        desired_chunks = (
+            ctrl.effective
+            if (ctrl.requested != "auto" and int(ctrl.requested) <= 8)
+            else min(32, max(ctrl.effective, min(16, total_bytes // 262144)))
+        )
+        num_chunks = max(1, min(32, desired_chunks))
+        chunk_size = (total_bytes + num_chunks - 1) // num_chunks
         ranges: List[Tuple[int, int, int]] = []
-        for idx in range(conns):
+        for idx in range(num_chunks):
             start = idx * chunk_size
             if start >= total_bytes:
                 break
@@ -853,6 +1208,7 @@ class MultiHostDownloader:
                     byte_range=(start, end),
                     cancel_event=cancel_event,
                     on_chunk=on_piece,
+                    job_ctrl=ctrl,
                 )
             except Exception:
                 with prog_lock:
@@ -889,12 +1245,16 @@ class MultiHostDownloader:
         dest: Path,
         init_url: Optional[str] = None,
         headers: Optional[Dict[str, str]] = None,
-        connections: Optional[int] = None,
+        connections: Any = None,
         cancel_event: Optional[threading.Event] = None,
         on_progress: Optional[Callable[[int, int, int, int], None]] = None,
         on_segments: Optional[Callable[[List[Dict[str, Any]]], None]] = None,
+        job_ctrl: Optional[AdaptiveConcurrencyController] = None,
     ) -> Path:
-        conns = max(1, min(32, connections or self.max_connections_per_job))
+        ctrl = job_ctrl or AdaptiveConcurrencyController(
+            requested=connections if connections is not None else self.max_connections_per_job,
+            hard_max=32,
+        )
         dest.parent.mkdir(parents=True, exist_ok=True)
         key_cache: Dict[str, bytes] = {}
         key_lock = threading.Lock()
@@ -918,7 +1278,7 @@ class MultiHostDownloader:
         done_bytes = len(init_bytes)
         done_segs = 0
         total_segs = len(segments)
-        num_parts = min(conns, max(1, total_segs))
+        num_parts = min(max(4, ctrl.effective, min(16, ctrl.target_cap)), max(1, total_segs))
         partitions: List[Tuple[int, int]] = []
         for p in range(num_parts):
             lo = (p * total_segs) // num_parts
@@ -929,6 +1289,7 @@ class MultiHostDownloader:
         part_done = [0] * len(partitions)
         part_state = ["pending"] * len(partitions)
         prog_lock = threading.Lock()
+        win_state = {"t": time.monotonic(), "bytes": 0}
 
         def emit_part_states_locked() -> None:
             if not on_segments or total_segs == 0:
@@ -964,7 +1325,13 @@ class MultiHostDownloader:
                         off = int(off_s)
                         byte_range = (off, off + int(length_s) - 1)
                 try:
-                    raw, _ = self.fetch_bytes(seg["url"], headers=headers, byte_range=byte_range, cancel_event=cancel_event)
+                    raw, _ = self.fetch_bytes(
+                        seg["url"],
+                        headers=headers,
+                        byte_range=byte_range,
+                        cancel_event=cancel_event,
+                        job_ctrl=ctrl,
+                    )
                     key_info = seg.get("key")
                     if key_info and key_info.get("method") == "AES-128" and key_info.get("uri"):
                         key_bytes = get_key(key_info["uri"])
@@ -977,14 +1344,24 @@ class MultiHostDownloader:
                     raise
                 part = dest.parent / f"{dest.name}.seg_{idx:06d}.part"
                 part.write_bytes(raw)
+                observe_args = None
                 with prog_lock:
                     part_paths[idx] = part
                     part_done[p_idx] += 1
                     done_bytes += len(raw)
                     done_segs += 1
+                    win_state["bytes"] += len(raw)
+                    now_m = time.monotonic()
+                    dt = now_m - win_state["t"]
+                    if dt >= 0.8 and win_state["bytes"] > 0:
+                        observe_args = (win_state["bytes"], dt)
+                        win_state["t"] = now_m
+                        win_state["bytes"] = 0
                     if on_progress:
                         on_progress(done_bytes, 0, done_segs, total_segs)
                     emit_part_states_locked()
+                if observe_args is not None:
+                    ctrl.observe_throughput(*observe_args)
             with prog_lock:
                 part_state[p_idx] = "done"
                 emit_part_states_locked()
@@ -1181,13 +1558,17 @@ def validate_job_payload(payload: Any) -> Optional[str]:
     filename = str(payload.get("filename") or "").strip()
     if not filename or ".." in filename or "/" in filename or "\\" in filename:
         return "invalid filename: must not be empty or contain path separators"
-    if "connections" in payload:
-        try:
-            c = int(payload["connections"])
-            if c < 1 or c > 32:
-                return "connections must be between 1 and 32"
-        except (TypeError, ValueError):
-            return "connections must be an integer"
+    if "connections" in payload and payload["connections"] is not None:
+        raw_c = payload["connections"]
+        if isinstance(raw_c, str) and raw_c.strip().lower() == "auto":
+            pass
+        else:
+            try:
+                c = int(raw_c)
+                if c < 1 or c > 128:
+                    return "connections must be 'auto' or an integer between 1 and 128"
+            except (TypeError, ValueError):
+                return "connections must be 'auto' or an integer between 1 and 128"
     return None
 
 
@@ -1213,12 +1594,13 @@ class CompanionApp:
         self.settings = {
             "outputDir": str(self.output_dir),
             "maxConcurrentJobs": max_concurrent_jobs,
-            "maxConnectionsPerJob": max_connections_per_job,
-            "maxConnectionsPerHost": max_connections_per_host,
+            "maxConnectionsPerJob": _parse_conn_setting(max_connections_per_job, 8),
+            "maxConnectionsPerHost": _parse_conn_setting(max_connections_per_host, 8),
+            "hostLimits": {},
         }
         self.downloader = MultiHostDownloader(
-            max_connections_per_job=max_connections_per_job,
-            max_connections_per_host=max_connections_per_host,
+            max_connections_per_job=self.settings["maxConnectionsPerJob"],
+            max_connections_per_host=self.settings["maxConnectionsPerHost"],
         )
         self.ffmpeg = shutil.which("ffmpeg")
         self.ffprobe = shutil.which("ffprobe")
@@ -1227,8 +1609,10 @@ class CompanionApp:
         self._jobs: Dict[str, Dict[str, Any]] = {}
         self._cancel_events: Dict[str, threading.Event] = {}
         self._stop_events: Dict[str, threading.Event] = {}
+        self._job_ctrls: Dict[str, AdaptiveConcurrencyController] = {}
         self._procs: Dict[str, subprocess.Popen] = {}
-        self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=max_concurrent_jobs)
+        self._job_gate = DynamicPermitGate(max(1, min(8, int(max_concurrent_jobs))))
+        self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=8)
 
     def status(self) -> Dict[str, Any]:
         with self._lock:
@@ -1244,7 +1628,8 @@ class CompanionApp:
             "ffprobe": bool(self.ffprobe),
             "ytdlp": bool(self.ytdlp),
             "outputDir": str(self.output_dir),
-            "settings": dict(self.settings),
+            "settings": {**self.settings, "hostLimits": dict(self.downloader.host_limits)},
+            "hosts": self.downloader.get_host_states(),
             "activeJobs": active,
         }
 
@@ -1303,10 +1688,22 @@ class CompanionApp:
 
         job_id = uuid.uuid4().hex[:12]
         now = time.time()
+        req_conns = _parse_conn_setting(
+            payload.get("connections") if payload.get("connections") is not None else self.settings["maxConnectionsPerJob"],
+            self.settings["maxConnectionsPerJob"],
+        )
+        host_name = self.downloader._host_key(video_url or source_url)
+        ctrl = AdaptiveConcurrencyController(
+            requested=req_conns,
+            hard_max=32,
+            on_change=lambda snap: self._update_job(job_id, **snap),
+        )
+        snap = ctrl.snapshot()
         job = {
             "id": job_id,
             "sourceUrl": source_url,
             "videoUrl": video_url,
+            "host": host_name,
             "filename": filename,
             "container": container,
             "state": "queued",
@@ -1315,6 +1712,10 @@ class CompanionApp:
             "segmentsDone": 0,
             "segmentsTotal": 0,
             "segmentStates": [],
+            "requestedConnections": snap["requestedConnections"],
+            "effectiveConnections": snap["effectiveConnections"],
+            "autoAdjusted": snap["autoAdjusted"],
+            "adjustReason": snap["adjustReason"],
             "speedBps": 0,
             "etaSeconds": None,
             "outputPath": None,
@@ -1346,8 +1747,19 @@ class CompanionApp:
             self._jobs[job_id] = job
             self._cancel_events[job_id] = cancel_ev
             self._stop_events[job_id] = stop_ev
-        self._executor.submit(self._run_job, job_id, payload, cancel_ev, stop_ev)
+            self._job_ctrls[job_id] = ctrl
+        self._executor.submit(self._run_job, job_id, payload, cancel_ev, stop_ev, ctrl)
         return dict(job), False, None
+
+    def set_job_connections(self, job_id: str, value: Any) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            ctrl = self._job_ctrls.get(job_id)
+            if job_id not in self._jobs or ctrl is None:
+                return None
+        snap = ctrl.set_requested(value)
+        self._update_job(job_id, **snap)
+        with self._lock:
+            return dict(self._jobs[job_id])
 
     def stop_job(self, job_id: str) -> bool:
         """Stop an active live recording cleanly so captured segments are muxed to disk."""
@@ -1362,6 +1774,7 @@ class CompanionApp:
     def cancel_job(self, job_id: str) -> bool:
         ev = None
         proc = None
+        ctrl = None
         with self._lock:
             if job_id not in self._jobs:
                 return False
@@ -1371,11 +1784,15 @@ class CompanionApp:
             sev = self._stop_events.get(job_id)
             if sev:
                 sev.set()
+            ctrl = self._job_ctrls.get(job_id)
             proc = self._procs.get(job_id)
             self._jobs[job_id]["state"] = "cancelled"
             self._jobs[job_id]["speedBps"] = 0
             self._jobs[job_id]["etaSeconds"] = None
             self._jobs[job_id]["updatedAt"] = time.time()
+        if ctrl is not None:
+            ctrl.gate.wake_all()
+        self._job_gate.wake_all()
         if ev is not None:
             self.downloader.abort_event(ev)
         if proc and proc.poll() is None:
@@ -1395,6 +1812,7 @@ class CompanionApp:
             del self._jobs[job_id]
             self._cancel_events.pop(job_id, None)
             self._stop_events.pop(job_id, None)
+            self._job_ctrls.pop(job_id, None)
             return True
 
     def _update_job(self, job_id: str, **fields: Any) -> None:
@@ -1555,13 +1973,14 @@ class CompanionApp:
         track: Dict[str, Any],
         dest_stem: Path,
         default_headers: Dict[str, str],
-        connections: int,
+        connections: Any,
         cancel_ev: threading.Event,
         stop_ev: threading.Event,
         progress_cb: Callable[[int, int, int, int], None],
         on_recording: Callable[[], None],
         max_duration: Optional[float] = None,
         on_segments: Optional[Callable[[List[Dict[str, Any]]], None]] = None,
+        job_ctrl: Optional[AdaptiveConcurrencyController] = None,
     ) -> Path:
         t_headers = {**default_headers, **(track.get("headers") or {})}
         t_type = (track.get("type") or "progressive").lower()
@@ -1595,6 +2014,7 @@ class CompanionApp:
                     connections=connections,
                     cancel_event=cancel_ev,
                     on_progress=progress_cb,
+                    job_ctrl=job_ctrl,
                 )
                 text = dest.read_text(encoding="utf-8", errors="replace")
                 parts = re.split(r"(?m)^WEBVTT[^\n]*\n+", text)
@@ -1612,6 +2032,7 @@ class CompanionApp:
                 cancel_event=cancel_ev,
                 on_progress=progress_cb,
                 on_segments=on_segments,
+                job_ctrl=job_ctrl,
             )
 
         if (t_type == "dash" or url.lower().split("?", 1)[0].endswith(".mpd")) and not track.get("segments"):
@@ -1639,6 +2060,7 @@ class CompanionApp:
                     cancel_event=cancel_ev,
                     on_progress=progress_cb,
                     on_segments=on_segments,
+                    job_ctrl=job_ctrl,
                 )
             ext = Path(urllib.parse.urlsplit(chosen["url"]).path).suffix or ".mp4"
             return self.downloader.download_progressive(
@@ -1649,6 +2071,7 @@ class CompanionApp:
                 cancel_event=cancel_ev,
                 on_progress=progress_cb,
                 on_segments=on_segments,
+                job_ctrl=job_ctrl,
             )
 
         if track.get("segments"):
@@ -1662,6 +2085,7 @@ class CompanionApp:
                 cancel_event=cancel_ev,
                 on_progress=progress_cb,
                 on_segments=on_segments,
+                job_ctrl=job_ctrl,
             )
 
         ext = Path(urllib.parse.urlsplit(url).path).suffix or (".vtt" if track.get("format") == "vtt" else ".bin")
@@ -1674,6 +2098,7 @@ class CompanionApp:
             cancel_event=cancel_ev,
             on_progress=progress_cb,
             on_segments=on_segments,
+            job_ctrl=job_ctrl,
         )
 
     def _prepare_thumbnail(
@@ -1734,12 +2159,26 @@ class CompanionApp:
                     return cover_path
         return None
 
-    def _run_job(self, job_id: str, payload: Dict[str, Any], cancel_ev: threading.Event, stop_ev: threading.Event) -> None:
+    def _run_job(
+        self,
+        job_id: str,
+        payload: Dict[str, Any],
+        cancel_ev: threading.Event,
+        stop_ev: threading.Event,
+        ctrl: AdaptiveConcurrencyController,
+    ) -> None:
+        gate_acquired = False
+        try:
+            self._job_gate.acquire(cancel_ev)
+            gate_acquired = True
+        except CancelledError:
+            self._update_job(job_id, state="cancelled")
+            return
         staging = self.output_dir / ".streamcatch-tmp" / job_id
         staging.mkdir(parents=True, exist_ok=True)
         started = time.time()
         default_headers = payload.get("headers") or {}
-        connections = int(payload.get("connections") or self.settings["maxConnectionsPerJob"])
+        connections = ctrl.requested
         container = payload.get("container", "mkv")
         max_duration = float(payload["maxDurationSeconds"]) if payload.get("maxDurationSeconds") else None
 
@@ -1811,6 +2250,7 @@ class CompanionApp:
                         mark_recording,
                         max_duration,
                         on_primary_segments if key == primary_key else None,
+                        ctrl,
                     ): key
                     for key, spec, stem in tasks
                 }
@@ -1886,6 +2326,8 @@ class CompanionApp:
             self._update_job(job_id, state="failed", error=str(exc))
         finally:
             shutil.rmtree(staging, ignore_errors=True)
+            if gate_acquired:
+                self._job_gate.release()
 
 
 class _ThreadedServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
@@ -1940,7 +2382,11 @@ def create_http_server(host: str, port: int, app: CompanionApp) -> _ThreadedServ
             if path == "/status":
                 self._send_json(200, app.status())
             elif path == "/jobs":
-                self._send_json(200, {"jobs": app.list_jobs()})
+                self._send_json(200, {
+                    "jobs": app.list_jobs(),
+                    "hosts": app.downloader.get_host_states(),
+                    "settings": {**app.settings, "hostLimits": dict(app.downloader.host_limits)},
+                })
             else:
                 self._send_json(404, {"error": "not found"})
 
@@ -1992,17 +2438,43 @@ def create_http_server(host: str, port: int, app: CompanionApp) -> _ThreadedServ
                     self._send_json(404, {"error": "unknown job"})
                 return
 
+            m_conn = re.match(r"^/jobs/([A-Za-z0-9_-]+)/connections$", path)
+            if m_conn:
+                if "connections" not in body:
+                    self._send_json(400, {"error": "connections is required ('auto' or 1..128)"})
+                    return
+                updated = app.set_job_connections(m_conn.group(1), body["connections"])
+                if updated is None:
+                    self._send_json(404, {"error": "unknown job"})
+                else:
+                    self._send_json(200, {"ok": True, "job": updated})
+                return
+
             if path == "/settings":
                 if "outputDir" in body and body["outputDir"]:
                     app.output_dir = Path(str(body["outputDir"])).expanduser()
                     app.settings["outputDir"] = str(app.output_dir)
-                for k, lo, hi in (("maxConnectionsPerJob", 1, 32), ("maxConnectionsPerHost", 1, 16)):
-                    if k in body:
-                        v = max(lo, min(hi, int(body[k])))
-                        app.settings[k] = v
-                app.downloader.max_connections_per_job = app.settings["maxConnectionsPerJob"]
-                app.downloader.max_connections_per_host = app.settings["maxConnectionsPerHost"]
-                self._send_json(200, {"ok": True, "settings": dict(app.settings)})
+                if "maxConcurrentJobs" in body:
+                    mj = max(1, min(8, int(body["maxConcurrentJobs"])))
+                    app.settings["maxConcurrentJobs"] = mj
+                    app._job_gate.set_limit(mj)
+                if "maxConnectionsPerJob" in body:
+                    app.settings["maxConnectionsPerJob"] = _parse_conn_setting(body["maxConnectionsPerJob"], app.settings["maxConnectionsPerJob"])
+                if "maxConnectionsPerHost" in body:
+                    app.settings["maxConnectionsPerHost"] = _parse_conn_setting(body["maxConnectionsPerHost"], app.settings["maxConnectionsPerHost"])
+                app.downloader.set_global_limits(
+                    per_job=app.settings["maxConnectionsPerJob"],
+                    per_host=app.settings["maxConnectionsPerHost"],
+                )
+                if isinstance(body.get("hostLimits"), dict):
+                    for host_k, host_v in body["hostLimits"].items():
+                        app.downloader.set_host_limit(host_k, host_v)
+                app.settings["hostLimits"] = dict(app.downloader.host_limits)
+                self._send_json(200, {
+                    "ok": True,
+                    "settings": dict(app.settings),
+                    "hosts": app.downloader.get_host_states(),
+                })
                 return
 
             self._send_json(404, {"error": "not found"})

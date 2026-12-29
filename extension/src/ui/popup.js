@@ -2,7 +2,13 @@
 import { DEFAULT_PREFERENCES, pickPreferredVariant, pickPreferredTracks } from '../domain/preferences.js';
 import { deriveSimilarDomainRule } from '../domain/filters.js';
 import { normalizeSegmentBars } from '../domain/progress.js';
-import { evaluateCompanionStatus, detectShellProfile, buildCompanionCommands, buildComponentInstallCommands } from '../domain/protocol.js';
+import {
+  evaluateCompanionStatus,
+  detectShellProfile,
+  buildCompanionCommands,
+  buildComponentInstallCommands,
+  formatConcurrencyBadge,
+} from '../domain/protocol.js';
 
 const api = (globalThis.browser?.runtime?.id ? globalThis.browser : null)
   || (globalThis.chrome?.runtime?.id ? globalThis.chrome : null);
@@ -12,7 +18,7 @@ const DEMO_STATE = {
   host: 'video.example.org',
   suggestedFilename: 'Alpine Winter Documentary',
   effective: { matchedPattern: '*.example.org', minSizeBytes: 524288, minDurationSeconds: 15, minHeight: 240, autoDownload: true },
-  companion: { ok: true, version: '0.1.0', protocolVersion: 3, ffmpeg: true, ytdlp: true, activeJobs: 2 },
+  companion: { ok: true, version: '0.1.0', protocolVersion: 4, ffmpeg: true, ytdlp: true, activeJobs: 2 },
   demoJobs: [
     {
       id: 'j1',
@@ -392,6 +398,20 @@ function renderPopupDownloads(jobs) {
     b.textContent = j.state === 'recording' ? 'LIVE' : j.state;
     top.append(name, b);
 
+    if (j.autoAdjusted && ['queued', 'downloading', 'recording'].includes(j.state)) {
+      const cb = formatConcurrencyBadge({
+        requested: j.requestedConnections,
+        effective: j.effectiveConnections,
+        autoAdjusted: j.autoAdjusted,
+        reason: j.adjustReason,
+      });
+      const pill = document.createElement('span');
+      pill.className = 'conn-badge conn-auto-derived';
+      pill.textContent = cb.text;
+      pill.title = cb.tooltip;
+      top.appendChild(pill);
+    }
+
     if (j.state === 'recording') {
       const stopBtn = document.createElement('button');
       stopBtn.className = 'btn sm';
@@ -660,7 +680,7 @@ async function quickDownload(stream, container) {
     sourceUrl: target.url,
     container,
     filename: fname,
-    connections: s.connections || 8,
+    connections: s.connections ?? 'auto',
     headers: target.headers || {},
     video: { url: best?.url || target.url, type: best?.type || target.streamType || 'progressive', initUrl: best?.initUrl, segments: best?.segments, drm: target.drm },
     audio: pickedAudio,
