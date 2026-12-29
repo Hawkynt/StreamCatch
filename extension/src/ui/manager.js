@@ -563,7 +563,9 @@ document.getElementById('start-btn').addEventListener('click', async () => {
     ...(muxedAudioLang ? { videoAudioLanguage: muxedAudioLang } : {}),
   };
   const res = await api.runtime.sendMessage({ type: 'startDownload', job });
-  document.getElementById('status').textContent = res?.ok ? `Queued ${job.filename}.${job.container}` : `Error: ${res?.error}`;
+  document.getElementById('status').textContent = res?.ok
+    ? (res.deduplicated ? `Already in queue: ${job.filename}.${job.container}` : `Queued ${job.filename}.${job.container}`)
+    : `Error: ${res?.error}`;
   const jobsRes = await api.runtime.sendMessage({ type: 'getJobs' });
   if (jobsRes?.ok) renderJobs(jobsRes.jobs);
 });

@@ -1119,6 +1119,16 @@ def validate_job_payload(payload: Any) -> Optional[str]:
     return None
 
 
+def _normalize_url(url: str) -> str:
+    if not url:
+        return ""
+    try:
+        parts = urllib.parse.urlsplit(str(url).strip())
+        return urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path, parts.query, ""))
+    except Exception:
+        return str(url).strip()
+
+
 class CompanionApp:
     def __init__(
         self,
@@ -1190,22 +1200,40 @@ class CompanionApp:
         with self._lock:
             return sorted((dict(j) for j in self._jobs.values()), key=lambda x: x["createdAt"], reverse=True)
 
-    def enqueue_job(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        job_id = uuid.uuid4().hex[:12]
-        now = time.time()
+    def enqueue_job(self, payload: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], bool, Optional[str]]:
         video = payload.get("video") if isinstance(payload.get("video"), dict) else {}
         audio = payload.get("audio") if isinstance(payload.get("audio"), list) else []
-        source_url = (
+        video_url = str(video.get("url") or "")
+        source_url = str(
             payload.get("sourceUrl")
-            or video.get("url")
+            or video_url
             or (audio[0].get("url") if audio and isinstance(audio[0], dict) else "")
             or ""
         )
+        filename = str(payload["filename"]).strip()
+        container = str(payload.get("container", "mkv")).strip().lower() or "mkv"
+        allow_dup = bool(payload.get("allowDuplicate"))
+        is_auto = bool(payload.get("auto"))
+
+        incoming_urls = {u for u in (_normalize_url(source_url), _normalize_url(video_url)) if u}
+        target_name = filename.lower()
+
+        if not allow_dup and is_auto:
+            target_file = self.output_dir / f"{filename}.{container}"
+            try:
+                if target_file.exists() and target_file.stat().st_size > 0:
+                    return None, True, f"already exists on disk ({target_file.name})"
+            except OSError:
+                pass
+
+        job_id = uuid.uuid4().hex[:12]
+        now = time.time()
         job = {
             "id": job_id,
             "sourceUrl": source_url,
-            "filename": payload["filename"],
-            "container": payload.get("container", "mkv"),
+            "videoUrl": video_url,
+            "filename": filename,
+            "container": container,
             "state": "queued",
             "bytesDownloaded": 0,
             "totalBytes": 0,
@@ -1222,11 +1250,29 @@ class CompanionApp:
         cancel_ev = threading.Event()
         stop_ev = threading.Event()
         with self._lock:
+            if not allow_dup:
+                for existing in self._jobs.values():
+                    st = existing.get("state")
+                    is_active = st in ("queued", "probing", "downloading", "recording", "muxing")
+                    is_done = st == "done"
+                    if not (is_active or (is_auto and is_done)):
+                        continue
+                    ex_urls = {
+                        u for u in (
+                            _normalize_url(existing.get("sourceUrl") or ""),
+                            _normalize_url(existing.get("videoUrl") or ""),
+                        ) if u
+                    }
+                    ex_name = str(existing.get("filename") or "").strip().lower()
+                    ex_cont = str(existing.get("container") or "mkv").strip().lower()
+                    if (incoming_urls and (incoming_urls & ex_urls)) or (target_name and ex_name == target_name and ex_cont == container):
+                        reason = "already active in download queue" if is_active else "already downloaded"
+                        return dict(existing), True, reason
             self._jobs[job_id] = job
             self._cancel_events[job_id] = cancel_ev
             self._stop_events[job_id] = stop_ev
         self._executor.submit(self._run_job, job_id, payload, cancel_ev, stop_ev)
-        return dict(job)
+        return dict(job), False, None
 
     def stop_job(self, job_id: str) -> bool:
         """Stop an active live recording cleanly so captured segments are muxed to disk."""
@@ -1768,8 +1814,11 @@ def create_http_server(host: str, port: int, app: CompanionApp) -> _ThreadedServ
                 if err:
                     self._send_json(400, {"error": err})
                     return
-                job = app.enqueue_job(body)
-                self._send_json(201, {"job": job})
+                job, deduplicated, reason = app.enqueue_job(body)
+                if deduplicated:
+                    self._send_json(200, {"job": job, "deduplicated": True, "reason": reason})
+                else:
+                    self._send_json(201, {"job": job, "deduplicated": False})
                 return
 
             m_stop = re.match(r"^/jobs/([A-Za-z0-9_-]+)/stop$", path)
@@ -2105,7 +2154,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"Refused: DRM-protected stream ({probed.get('drmReason')})", file=sys.stderr)
             return 2
         video = probed["variants"][0] if probed.get("variants") else {"url": args.url, "type": probed.get("streamType", "progressive")}
-        job = app.enqueue_job({
+        job, _, _ = app.enqueue_job({
             "container": args.container,
             "filename": args.output,
             "connections": args.connections,

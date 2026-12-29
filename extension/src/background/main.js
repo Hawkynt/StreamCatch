@@ -1,7 +1,7 @@
 // StreamCatch Manifest V3 background service worker / event page (spec §3, §8, §9).
 import { classifyStream, extractRelevantHeaders, parseContentRangeTotal, normalizeStreamUrl, mergeCandidate } from '../domain/streams.js';
 import { sniffManifestText } from '../domain/manifests.js';
-import { DEFAULT_GLOBAL_FILTER, resolveEffectiveFilter, evaluateFilter, shouldAutoDownload } from '../domain/filters.js';
+import { DEFAULT_GLOBAL_FILTER, resolveEffectiveFilter, evaluateFilter, shouldAutoDownload, findDuplicateJob } from '../domain/filters.js';
 import { deriveFilename, selectFilenameContext, samePageUrl } from '../domain/naming.js';
 import { DEFAULT_PREFERENCES, pickPreferredVariant, pickPreferredTracks } from '../domain/preferences.js';
 import { computeBadgeState, isDocumentNavigation, claimedUrlSetFromJobs, excludeClaimedStreams } from '../domain/badge.js';
@@ -32,7 +32,9 @@ const tabContextCache = new Map(); // tabId -> { tabTitle, pageUrl, domain, page
 const badgeFlashUntil = new Map(); // tabId -> epoch ms until green auto-flash ends
 const pendingHeaders = new Map(); // requestId -> relevantHeaders
 const autoQueuedUrls = new Set(); // normalized stream URLs already auto-queued
+const autoQueuedFilenames = new Set(); // normalized "filename.container" keys already auto-queued
 const autoInFlight = new Set(); // normalized stream URLs currently being probed for auto-download
+const pageAutoChains = new Map(); // normalized pageUrl -> Promise serializing auto-downloads per page
 const claimedStreams = new Map(); // normalized stream URL -> { jobId, tabId }
 let lastKnownJobs = [];
 const autoEvents = new Map(); // tabId -> { kind: 'queued'|'skipped'|'error', text, at }
@@ -91,6 +93,9 @@ async function ensureHydrated() {
         }
         if (Array.isArray(all?.autoQueuedUrls)) {
           for (const u of all.autoQueuedUrls) autoQueuedUrls.add(u);
+        }
+        if (Array.isArray(all?.autoQueuedFilenames)) {
+          for (const f of all.autoQueuedFilenames) autoQueuedFilenames.add(f);
         }
         if (Array.isArray(all?.claimedStreams)) {
           for (const [u, info] of all.claimedStreams) {
@@ -224,11 +229,18 @@ async function persistAutoQueued() {
   try {
     await api.storage.session.set({
       autoQueuedUrls: [...autoQueuedUrls].slice(-500),
+      autoQueuedFilenames: [...autoQueuedFilenames].slice(-500),
       claimedStreams: [...claimedStreams.entries()].slice(-500),
     });
   } catch {
     // ignore
   }
+}
+
+function filenameDedupKey(filename, container) {
+  const n = String(filename || '').trim().toLowerCase();
+  const c = String(container || 'mkv').trim().toLowerCase();
+  return n ? `${n}.${c}` : '';
 }
 
 async function claimStreamUrls(urls, jobId, tabId) {
@@ -411,7 +423,30 @@ async function maybeAutoDownload(tabId, normUrl) {
   }
 
   autoInFlight.add(normUrl);
+  const pageKey = normalizeStreamUrl(originSnapshot.pageUrl);
+  const prevChain = pageAutoChains.get(pageKey) || Promise.resolve();
+  let releaseChain;
+  const myTurn = new Promise((resolve) => { releaseChain = resolve; });
+  const nextChain = prevChain.then(() => myTurn, () => myTurn);
+  pageAutoChains.set(pageKey, nextChain);
+
   try {
+    await prevChain.catch(() => {});
+    if (autoQueuedUrls.has(normUrl)) return;
+
+    // Re-check after waiting for any earlier stream on the same page (e.g. master vs child playlist)
+    const evalAfterWait = await evaluateTabStreams(tabId, originSnapshot.pageUrl, bucket);
+    const waitVerdict = shouldAutoDownload(candidate, effective, {
+      hasManifest: evalAfterWait.hasManifest,
+      masterChildUrls: evalAfterWait.masterChildUrls,
+    }, autoQueuedUrls);
+    if (!waitVerdict.auto) {
+      if (waitVerdict.reason && waitVerdict.reason !== 'already queued') {
+        setAutoEvent(tabId, 'skipped', `Auto skipped: ${waitVerdict.reason}`);
+      }
+      return;
+    }
+
     // Probe HLS/DASH manifests so minHeight, requireAudio, drm, isLive and tracks are verified first
     if ((candidate.streamType === 'hls' || candidate.streamType === 'dash') && (!candidate.variants || candidate.variants.length === 0)) {
       const probed = await companionFetch('/probe', {
@@ -499,6 +534,7 @@ async function maybeAutoDownload(tabId, normUrl) {
 
     const job = {
       sourceUrl: candidate.url,
+      auto: true,
       container,
       filename,
       connections: settings.connections || 8,
@@ -519,9 +555,46 @@ async function maybeAutoDownload(tabId, normUrl) {
       return;
     }
 
-    autoQueuedUrls.add(normUrl);
-    const created = await companionFetch('/jobs', { method: 'POST', body: JSON.stringify(job) });
-    await claimStreamUrls([candidate.url, best?.url], created?.job?.id, tabId);
+    const relatedUrls = [
+      candidate.url,
+      best?.url,
+      ...((candidate.variants || []).map((v) => v?.url)),
+    ].filter(Boolean).map(normalizeStreamUrl);
+    const fKey = filenameDedupKey(filename, container);
+
+    // Local deduplication against already-queued URLs, filenames, and known companion jobs
+    if (
+      relatedUrls.some((u) => autoQueuedUrls.has(u))
+      || (fKey && autoQueuedFilenames.has(fKey))
+      || findDuplicateJob(job, lastKnownJobs, { includeDone: true })
+    ) {
+      for (const u of relatedUrls) autoQueuedUrls.add(u);
+      await persistAutoQueued();
+      setAutoEvent(tabId, 'skipped', `Auto skipped: already queued (${filename}.${container})`);
+      return;
+    }
+
+    const addedUrls = relatedUrls.filter((u) => !autoQueuedUrls.has(u));
+    const addedName = Boolean(fKey && !autoQueuedFilenames.has(fKey));
+    for (const u of addedUrls) autoQueuedUrls.add(u);
+    if (addedName) autoQueuedFilenames.add(fKey);
+    let created;
+    try {
+      created = await companionFetch('/jobs', { method: 'POST', body: JSON.stringify(job) });
+    } catch (postErr) {
+      for (const u of addedUrls) autoQueuedUrls.delete(u);
+      if (addedName) autoQueuedFilenames.delete(fKey);
+      throw postErr;
+    }
+    if (created?.job) {
+      lastKnownJobs = [created.job, ...lastKnownJobs.filter((j) => j?.id !== created.job.id)];
+    }
+    if (created?.deduplicated) {
+      await claimStreamUrls(relatedUrls, created?.job?.id, tabId);
+      setAutoEvent(tabId, 'skipped', `Auto skipped: ${created.reason || 'already queued'}`);
+      return;
+    }
+    await claimStreamUrls(relatedUrls, created?.job?.id, tabId);
     if (tabStreams.get(tabId) === bucket) {
       bucket.set(normUrl, mergeCandidate(candidate, { autoQueued: true }));
       void persistTab(tabId);
@@ -532,6 +605,10 @@ async function maybeAutoDownload(tabId, normUrl) {
     setAutoEvent(tabId, 'error', `Auto error: ${err?.message || String(err)}`);
   } finally {
     autoInFlight.delete(normUrl);
+    releaseChain();
+    if (pageAutoChains.get(pageKey) === nextChain) {
+      pageAutoChains.delete(pageKey);
+    }
   }
 }
 
@@ -1010,6 +1087,9 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           method: 'POST',
           body: JSON.stringify(msg.job),
         });
+        if (res?.job) {
+          lastKnownJobs = [res.job, ...lastKnownJobs.filter((j) => j?.id !== res.job.id)];
+        }
         await claimStreamUrls([msg.job.sourceUrl, msg.job.video?.url], res?.job?.id, msg.tabId);
         return { ok: true, ...res };
       }

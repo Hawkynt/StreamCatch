@@ -1,6 +1,6 @@
 // Per-domain and global stream filter engine (spec §4).
 
-import { extractUrlExtension } from './streams.js';
+import { extractUrlExtension, normalizeStreamUrl } from './streams.js';
 
 export const DEFAULT_GLOBAL_FILTER = Object.freeze({
   enabled: true,
@@ -189,12 +189,54 @@ export function shouldAutoDownload(candidate, rule, context = {}, seenUrls = new
   if (!candidate?.url) return { auto: false, reason: 'missing url' };
   if (candidate.drm) return { auto: false, reason: 'DRM-protected streams cannot be downloaded' };
   if (candidate.isLive) return { auto: false, reason: 'live streams require explicit recording' };
-  if (seenUrls instanceof Set && seenUrls.has(candidate.url)) {
-    return { auto: false, reason: 'already queued' };
+  if (seenUrls instanceof Set) {
+    const norm = normalizeStreamUrl(candidate.url);
+    if (seenUrls.has(candidate.url) || seenUrls.has(norm)) {
+      return { auto: false, reason: 'already queued' };
+    }
+    if (Array.isArray(candidate.variants)) {
+      for (const v of candidate.variants) {
+        if (v?.url && (seenUrls.has(v.url) || seenUrls.has(normalizeStreamUrl(v.url)))) {
+          return { auto: false, reason: 'already queued' };
+        }
+      }
+    }
   }
   const verdict = evaluateFilter(candidate, rule, context);
   if (!verdict.accepted) return { auto: false, reason: verdict.reason };
   return { auto: true, reason: null };
+}
+
+const ACTIVE_JOB_STATES = new Set(['queued', 'probing', 'downloading', 'recording', 'muxing']);
+
+export function findDuplicateJob(candidateJob, existingJobs = [], { includeDone = false } = {}) {
+  if (!candidateJob || !Array.isArray(existingJobs) || existingJobs.length === 0) return null;
+  const targetUrls = new Set();
+  for (const raw of [candidateJob.sourceUrl, candidateJob.videoUrl, candidateJob.video?.url]) {
+    if (raw) targetUrls.add(normalizeStreamUrl(raw));
+  }
+  const targetName = String(candidateJob.filename || '').trim().toLowerCase();
+  const targetContainer = String(candidateJob.container || 'mkv').trim().toLowerCase();
+
+  for (const j of existingJobs) {
+    if (!j) continue;
+    const isMatchableState = ACTIVE_JOB_STATES.has(j.state) || (includeDone && j.state === 'done');
+    if (!isMatchableState) continue;
+
+    for (const raw of [j.sourceUrl, j.videoUrl]) {
+      if (raw && targetUrls.has(normalizeStreamUrl(raw))) {
+        return j;
+      }
+    }
+    if (targetName && j.filename) {
+      const jName = String(j.filename).trim().toLowerCase();
+      const jCont = String(j.container || 'mkv').trim().toLowerCase();
+      if (jName === targetName && jCont === targetContainer) {
+        return j;
+      }
+    }
+  }
+  return null;
 }
 
 export function deriveSimilarDomainRule(candidate = {}) {

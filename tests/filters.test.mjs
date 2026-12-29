@@ -6,6 +6,7 @@ import {
   evaluateFilter,
   deriveSimilarDomainRule,
   shouldAutoDownload,
+  findDuplicateJob,
 } from '../extension/src/domain/filters.js';
 
 test('resolveEffectiveFilter prioritizes exact host over specific wildcard over parent wildcard over global', () => {
@@ -301,5 +302,49 @@ test('shouldAutoDownload requires opt-in rule, passing filter, non-DRM, non-live
   assert.equal(
     shouldAutoDownload({ ...goodStream, variants: [{ width: 256, height: 144, codecs: 'avc1,mp4a' }] }, autoRule, {}, new Set()).auto,
     false,
+  );
+  // Deduplicates normalized URLs (ignoring #hash) and variant URLs already queued
+  const seenChild = new Set(['https://cdn.example/ep1/1080p.m3u8']);
+  assert.equal(
+    shouldAutoDownload(
+      { ...goodStream, url: 'https://cdn.example/ep1/master.m3u8#frag', variants: [{ url: 'https://cdn.example/ep1/1080p.m3u8', height: 1080, codecs: 'avc1,mp4a' }] },
+      autoRule,
+      {},
+      seenChild,
+    ).auto,
+    false,
+  );
+});
+
+test('findDuplicateJob detects duplicate active/done downloads by URL or filename+container and ignores cancelled jobs', () => {
+  const jobs = [
+    { id: 'j1', state: 'downloading', sourceUrl: 'https://cdn.example/ep3/master.m3u8', videoUrl: 'https://cdn.example/ep3/v1.m3u8', filename: 'Example Show S04E03', container: 'mkv' },
+    { id: 'j2', state: 'done', sourceUrl: 'https://cdn.example/ep2/master.m3u8', videoUrl: 'https://cdn.example/ep2/v1.m3u8', filename: 'Example Show S04E02', container: 'mkv' },
+    { id: 'j3', state: 'cancelled', sourceUrl: 'https://cdn.example/ep1/master.m3u8', videoUrl: 'https://cdn.example/ep1/v1.m3u8', filename: 'Example Show S04E01', container: 'mkv' },
+  ];
+
+  // Matches active job by child videoUrl even when sourceUrl differs
+  assert.equal(
+    findDuplicateJob({ sourceUrl: 'https://cdn.example/ep3/v1.m3u8', filename: 'Different', container: 'mkv' }, jobs)?.id,
+    'j1',
+  );
+  // Matches active job by case-insensitive filename + container even when signed token URL changed
+  assert.equal(
+    findDuplicateJob({ sourceUrl: 'https://cdn.example/ep3/master.m3u8?token=new', filename: 'example show s04e03', container: 'MKV' }, jobs)?.id,
+    'j1',
+  );
+  // Done job is ignored unless includeDone=true (used by auto-download)
+  assert.equal(
+    findDuplicateJob({ sourceUrl: 'https://cdn.example/ep2/master.m3u8?token=2', filename: 'Example Show S04E02', container: 'mkv' }, jobs, { includeDone: false }),
+    null,
+  );
+  assert.equal(
+    findDuplicateJob({ sourceUrl: 'https://cdn.example/ep2/master.m3u8?token=2', filename: 'Example Show S04E02', container: 'mkv' }, jobs, { includeDone: true })?.id,
+    'j2',
+  );
+  // Cancelled job never blocks re-download
+  assert.equal(
+    findDuplicateJob({ sourceUrl: 'https://cdn.example/ep1/master.m3u8', filename: 'Example Show S04E01', container: 'mkv' }, jobs, { includeDone: true }),
+    null,
   );
 });

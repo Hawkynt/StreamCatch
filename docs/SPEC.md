@@ -159,7 +159,7 @@ map of per-domain rules (`domains`), keyed by lowercase hostname or wildcard (`e
 | `requireVideo` | `boolean` | `false` | When `true`, reject audio-only and subtitle-only candidates. |
 | `requireAudio` | `boolean` | `false` | When `true`, reject streams known to have no audio track (neither muxed audio nor separate audio renditions). |
 | `minHeight` | `number` | `0` | Minimum video height in pixels (e.g. `240`, `720`, `1080`). Candidates with known maximum variant height below `minHeight` are rejected. |
-| `autoDownload` | `boolean` | `false` | Opt-in per-domain rule: when `true` and a newly detected stream passes this domain's filter, is non-DRM, non-live, and not already queued, StreamCatch automatically probes it and queues a download using the domain's ordered preferences and filename template. |
+| `autoDownload` | `boolean` | `false` | Opt-in per-domain rule: when `true` and a newly detected stream passes this domain's filter, is non-DRM, non-live, and not already queued, StreamCatch serializes per-page probing, probes it, and queues a download using the domain's ordered preferences and filename template. Master and child variant URLs and target `(filename, container)` are deduplicated so the same episode is never auto-queued twice. |
 | `hideDrm` | `boolean` | `false` | When `false` (default), DRM streams stay visible with a `DRM (unsupported)` badge so the owner knows why a stream cannot be saved; when `true`, they are hidden. |
 
 ### 4.2 Domain matching and inheritance
@@ -335,7 +335,7 @@ HTTP endpoints:
 | `GET /status` | `{ ok, version, platform, ffmpeg, ffprobe, ytdlp, outputDir, settings, activeJobs }` |
 | `POST /probe` | `{ url, headers?, useExtractor? }` → `{ ok, streamType, drm, drmReason?, title?, durationSeconds?, variants, audioTracks, subtitleTracks }` |
 | `GET /jobs` | `{ jobs: [...] }` — all jobs newest first with live progress (`bytesDownloaded`, `totalBytes`, `segmentsDone`, `segmentsTotal`, `segmentStates`: `[{ start, span, done, state }]` bounded to ≤ 64 slices for visual progress bars, `speedBps`, `etaSeconds`, `state`, `outputPath`, `error?`). |
-| `POST /jobs` | Enqueue a download job (§6). Rejects `drm: true` streams with HTTP `400 { error: "DRM-protected streams cannot be downloaded" }`. Answers `201 { job }`. |
+| `POST /jobs` | Enqueue a download job (§6). Rejects `drm: true` streams with HTTP `400 { error: "DRM-protected streams cannot be downloaded" }`. Deduplicates against active jobs matching normalized `sourceUrl`/`video.url` or `(filename, container)` (and, when `auto: true`, against `done` jobs and non-empty existing output files) by returning `200 { job, deduplicated: true, reason }` unless `allowDuplicate: true`. Otherwise answers `201 { job, deduplicated: false }`. |
 | `POST /jobs/<id>/stop` | Stop an active live recording cleanly and mux all captured segments into the final `.mkv`/`.mp4`. |
 | `POST /jobs/<id>/cancel` | Cancel a queued or running job and discard partial data. |
 | `DELETE /jobs/<id>` | Remove a finished/failed/cancelled job from the list. |

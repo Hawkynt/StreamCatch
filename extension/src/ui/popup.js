@@ -524,7 +524,11 @@ async function quickDownload(stream, container) {
     subtitles: pickedSubs,
   };
   const res = await api.runtime.sendMessage({ type: 'startDownload', tabId: currentState?.tab?.id, job });
-  setStatus(res?.ok ? `Queued ${job.filename}.${container}` : `Error: ${res?.error || 'failed'}`);
+  setStatus(
+    res?.ok
+      ? (res.deduplicated ? `Already in queue: ${job.filename}.${container}` : `Queued ${job.filename}.${container}`)
+      : `Error: ${res?.error || 'failed'}`,
+  );
   if (res?.ok) {
     const fresh = await api.runtime.sendMessage({ type: 'getTabState', tabId: currentState?.tab?.id });
     if (fresh?.ok) render(fresh);

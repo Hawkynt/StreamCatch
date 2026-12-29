@@ -986,7 +986,7 @@ class CompanionTests(unittest.TestCase):
                 pass
 
             def do_GET(self):
-                if self.path == "/slow.m3u8":
+                if self.path.startswith("/slow.m3u8"):
                     self.send_response(200)
                     self.send_header("Content-Type", "application/vnd.apple.mpegurl")
                     self.send_header("Content-Length", str(len(playlist)))
@@ -1024,7 +1024,7 @@ class CompanionTests(unittest.TestCase):
             })
             _, r2 = api_request(base, "POST", "/jobs", body={
                 "container": "mkv", "filename": "SlowQueued", "connections": 4,
-                "video": {"url": f"{slow_url}/slow.m3u8", "type": "hls"},
+                "video": {"url": f"{slow_url}/slow.m3u8?ep=2", "type": "hls"},
             })
             id1, id2 = r1["job"]["id"], r2["job"]["id"]
 
@@ -1070,6 +1070,125 @@ class CompanionTests(unittest.TestCase):
             srv.server_close()
             slow_srv.shutdown()
             slow_srv.server_close()
+
+    def test_duplicate_jobs_are_deduplicated_and_cancelled_can_be_redownloaded(self):
+        import streamcatch
+        playlist = (
+            "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n"
+            "#EXTINF:1.0,\n/seg0.ts\n#EXT-X-ENDLIST\n"
+        ).encode("utf-8")
+
+        class SlowDedupHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_GET(self):
+                if self.path.startswith("/ep3"):
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+                    self.send_header("Content-Length", str(len(playlist)))
+                    self.end_headers()
+                    self.wfile.write(playlist)
+                    return
+                if self.path.startswith("/seg"):
+                    total = 40 * 4096
+                    self.send_response(200)
+                    self.send_header("Content-Type", "video/mp2t")
+                    self.send_header("Content-Length", str(total))
+                    self.end_headers()
+                    try:
+                        for _ in range(40):
+                            self.wfile.write(b"Y" * 4096)
+                            self.wfile.flush()
+                            time.sleep(0.05)
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        pass
+                    return
+                self.send_error(404)
+
+        media_srv = ThreadedHTTPServer(("127.0.0.1", 0), SlowDedupHandler)
+        threading.Thread(target=media_srv.serve_forever, daemon=True).start()
+        media_url = f"http://127.0.0.1:{media_srv.server_address[1]}"
+
+        app = streamcatch.CompanionApp(output_dir=self.out_dir, max_concurrent_jobs=2)
+        srv = streamcatch.create_http_server("127.0.0.1", 0, app)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        try:
+            # First submission creates a job (201)
+            st1, r1 = api_request(base, "POST", "/jobs", body={
+                "sourceUrl": f"{media_url}/ep3-master.m3u8",
+                "container": "mkv",
+                "filename": "Example Show S04E03",
+                "connections": 2,
+                "auto": True,
+                "video": {"url": f"{media_url}/ep3-v1.m3u8", "type": "hls"},
+            })
+            self.assertEqual(st1, 201)
+            self.assertFalse(r1.get("deduplicated"))
+            job1_id = r1["job"]["id"]
+
+            # Second submission with child variant URL as sourceUrl -> deduplicated (200, same job id)
+            st2, r2 = api_request(base, "POST", "/jobs", body={
+                "sourceUrl": f"{media_url}/ep3-v1.m3u8",
+                "container": "mkv",
+                "filename": "Different Name",
+                "connections": 2,
+                "auto": True,
+                "video": {"url": f"{media_url}/ep3-v1.m3u8", "type": "hls"},
+            })
+            self.assertEqual(st2, 200)
+            self.assertTrue(r2.get("deduplicated"))
+            self.assertEqual(r2["job"]["id"], job1_id)
+
+            # Third submission with fresh signed token URL but identical filename+container -> deduplicated
+            st3, r3 = api_request(base, "POST", "/jobs", body={
+                "sourceUrl": f"{media_url}/ep3-master.m3u8?token=fresh",
+                "container": "mkv",
+                "filename": "example show s04e03",
+                "connections": 2,
+                "auto": True,
+                "video": {"url": f"{media_url}/ep3-v1.m3u8?token=fresh", "type": "hls"},
+            })
+            self.assertEqual(st3, 200)
+            self.assertTrue(r3.get("deduplicated"))
+            self.assertEqual(r3["job"]["id"], job1_id)
+
+            _, listing = api_request(base, "GET", "/jobs")
+            self.assertEqual(len(listing["jobs"]), 1)
+
+            # Auto-download also skips when a non-empty target file already exists on disk
+            existing = self.out_dir / "Already Saved S04E02.mkv"
+            existing.write_bytes(b"0" * 1024)
+            st_disk, r_disk = api_request(base, "POST", "/jobs", body={
+                "sourceUrl": f"{media_url}/ep3-other.m3u8",
+                "container": "mkv",
+                "filename": "Already Saved S04E02",
+                "connections": 2,
+                "auto": True,
+                "video": {"url": f"{media_url}/ep3-other.m3u8", "type": "hls"},
+            })
+            self.assertEqual(st_disk, 200)
+            self.assertTrue(r_disk.get("deduplicated"))
+
+            # Cancelling job 1 allows manual re-download of the same stream & filename
+            api_request(base, "POST", f"/jobs/{job1_id}/cancel", body={})
+            st4, r4 = api_request(base, "POST", "/jobs", body={
+                "sourceUrl": f"{media_url}/ep3-master.m3u8",
+                "container": "mkv",
+                "filename": "Example Show S04E03",
+                "connections": 2,
+                "video": {"url": f"{media_url}/ep3-v1.m3u8", "type": "hls"},
+            })
+            self.assertEqual(st4, 201)
+            self.assertFalse(r4.get("deduplicated"))
+            self.assertNotEqual(r4["job"]["id"], job1_id)
+            api_request(base, "POST", f"/jobs/{r4['job']['id']}/cancel", body={})
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            media_srv.shutdown()
+            media_srv.server_close()
 
 
 if __name__ == "__main__":
