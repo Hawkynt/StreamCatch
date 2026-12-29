@@ -18,6 +18,11 @@ import {
   getAutocompleteTokens,
   resolvePresetById,
 } from '../domain/templates.js';
+import {
+  exportBackupPayload,
+  parseBackupPayload,
+  applyBackup,
+} from '../domain/backup.js';
 
 const api = (globalThis.browser?.runtime?.id ? globalThis.browser : null)
   || (globalThis.chrome?.runtime?.id ? globalThis.chrome : null);
@@ -415,15 +420,18 @@ function setStatus(msg) {
 }
 
 function switchPane(paneId) {
-  for (const btn of document.querySelectorAll('.tabs button')) {
+  for (const btn of document.querySelectorAll('.tabs button[data-pane]')) {
     const active = btn.dataset.pane === paneId;
     btn.classList.toggle('active', active);
     const pane = document.getElementById(btn.dataset.pane);
     if (pane) pane.classList.toggle('hidden', !active);
   }
+  if (paneId === 'pane-backup') {
+    void refreshExportPreview();
+  }
 }
 
-for (const btn of document.querySelectorAll('.tabs button')) {
+for (const btn of document.querySelectorAll('.tabs button[data-pane]')) {
   btn.addEventListener('click', () => switchPane(btn.dataset.pane));
 }
 
@@ -1097,6 +1105,220 @@ document.getElementById('save-prefs').addEventListener('click', async () => {
     }).catch(() => {});
   }
   setStatus('Saved template, container, metadata, concurrency & User-Agent defaults.');
+});
+
+// Settings Backup & Import
+let cachedExportJson = '';
+
+function normalizeLoadedSettings(s) {
+  return {
+    defaultContainer: s.defaultContainer || 'mkv',
+    filenameTemplate: s.filenameTemplate || '{title}',
+    cleanTitle: s.cleanTitle !== false,
+    stripMetadata: s.stripMetadata !== false,
+    embedSourceUrl: s.embedSourceUrl !== false,
+    defaultVideoTitle: s.defaultVideoTitle || '',
+    defaultMetadataComment: s.defaultMetadataComment || '',
+    defaultThumbnailMode: s.defaultThumbnailMode || 'none',
+    defaultThumbnailSaveSidecar: Boolean(s.defaultThumbnailSaveSidecar),
+    defaultPresetId: s.defaultPresetId || '',
+    enableMetadataLookup: s.enableMetadataLookup !== false,
+    userPresets: Array.isArray(s.userPresets) ? s.userPresets : [],
+    connections: s.connections ?? 'auto',
+    maxConnectionsPerHost: s.maxConnectionsPerHost ?? 'auto',
+    maxConcurrentJobs: s.maxConcurrentJobs ?? 3,
+    userAgentMode: s.userAgentMode || 'browser',
+    customUserAgent: s.customUserAgent || '',
+    preferredResolutions: s.preferences?.preferredResolutions || s.preferredResolutions || ['2160p', '1080p', '720p', '480p'],
+    preferredAudioLanguages: s.preferences?.preferredAudioLanguages || s.preferredAudioLanguages || ['deu', 'eng'],
+    preferredSubtitleLanguages: s.preferences?.preferredSubtitleLanguages || s.preferredSubtitleLanguages || ['deu', 'eng'],
+  };
+}
+
+function buildDemoBackup() {
+  return exportBackupPayload({
+    settings: {
+      ...prefs,
+      preferences: {
+        preferredResolutions: prefs.preferredResolutions,
+        preferredAudioLanguages: prefs.preferredAudioLanguages,
+        preferredSubtitleLanguages: prefs.preferredSubtitleLanguages,
+        selectAllPreferredAudio: true,
+        selectAllPreferredSubtitles: true,
+      },
+    },
+    filterConfig: config,
+    companionSettings: {
+      maxConcurrentJobs: prefs.maxConcurrentJobs,
+      maxConnectionsPerJob: prefs.connections,
+      maxConnectionsPerHost: prefs.maxConnectionsPerHost,
+      hostLimits: {},
+    },
+  });
+}
+
+async function fetchBackupObject() {
+  if (api) {
+    const res = await api.runtime.sendMessage({ type: 'exportBackup' });
+    if (res?.ok && res.backup) return res.backup;
+  }
+  return buildDemoBackup();
+}
+
+async function refreshExportPreview() {
+  const out = document.getElementById('bk-export-text');
+  const sum = document.getElementById('bk-export-summary');
+  if (!out || !sum) return;
+  try {
+    const backup = await fetchBackupObject();
+    cachedExportJson = `${JSON.stringify(backup, null, 2)}\n`;
+    out.value = cachedExportJson;
+    const domCount = Object.keys(backup.filterConfig?.domains || {}).length;
+    const presetCount = (backup.settings?.userPresets || []).length;
+    const hostCount = Object.keys(backup.companion?.hostLimits || {}).length;
+    sum.textContent = `Includes ${domCount} domain rule${domCount === 1 ? '' : 's'}, ${presetCount} custom preset${presetCount === 1 ? '' : 's'}, ${hostCount} hoster limit${hostCount === 1 ? '' : 's'}, global filter defaults, and extension preferences.`;
+  } catch (err) {
+    sum.textContent = `Could not generate backup preview: ${err?.message || err}`;
+  }
+}
+
+function validateImportText() {
+  const txt = document.getElementById('bk-import-text')?.value || '';
+  const prev = document.getElementById('bk-import-preview');
+  const applyBtn = document.getElementById('bk-apply-btn');
+  if (!prev || !applyBtn) return null;
+  if (!txt.trim()) {
+    prev.textContent = 'Paste or load a backup JSON to validate before importing.';
+    prev.style.color = '';
+    applyBtn.disabled = true;
+    return null;
+  }
+  const parsed = parseBackupPayload(txt);
+  if (!parsed.ok) {
+    prev.textContent = `Invalid backup: ${parsed.error}`;
+    prev.style.color = 'var(--danger)';
+    applyBtn.disabled = true;
+    return null;
+  }
+  const s = parsed.summary;
+  const bits = [
+    `${s.domainCount} domain rule${s.domainCount === 1 ? '' : 's'}`,
+    `${s.userPresetCount} custom preset${s.userPresetCount === 1 ? '' : 's'}`,
+  ];
+  if (s.hostLimitCount > 0) bits.push(`${s.hostLimitCount} hoster limit${s.hostLimitCount === 1 ? '' : 's'}`);
+  if (s.hasGlobalFilter) bits.push('global filter defaults');
+  if (s.hasSettings) bits.push('extension preferences');
+  const stamp = s.exportedAt ? ` (exported ${s.exportedAt.slice(0, 10)})` : '';
+  prev.textContent = `Valid backup${stamp}: ${bits.join(', ')}.`;
+  prev.style.color = 'var(--ok)';
+  applyBtn.disabled = false;
+  return parsed;
+}
+
+document.getElementById('bk-refresh-btn')?.addEventListener('click', () => {
+  void refreshExportPreview();
+});
+
+document.getElementById('bk-download-btn')?.addEventListener('click', async () => {
+  const backup = await fetchBackupObject();
+  const json = `${JSON.stringify(backup, null, 2)}\n`;
+  cachedExportJson = json;
+  const out = document.getElementById('bk-export-text');
+  if (out) out.value = json;
+  const datePart = new Date().toISOString().slice(0, 10);
+  const blob = new Blob([json], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `streamcatch-backup-${datePart}.json`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  setStatus(`Downloaded streamcatch-backup-${datePart}.json.`);
+});
+
+document.getElementById('bk-copy-btn')?.addEventListener('click', async () => {
+  if (!cachedExportJson) await refreshExportPreview();
+  const btn = document.getElementById('bk-copy-btn');
+  const toast = document.getElementById('bk-copy-toast');
+  try {
+    await navigator.clipboard.writeText(cachedExportJson);
+  } catch {
+    const out = document.getElementById('bk-export-text');
+    if (out) {
+      out.select();
+      document.execCommand?.('copy');
+    }
+  }
+  btn?.classList.add('copied');
+  toast?.classList.add('show');
+  setTimeout(() => {
+    btn?.classList.remove('copied');
+    toast?.classList.remove('show');
+  }, 1800);
+  setStatus('Copied settings backup JSON to clipboard.');
+});
+
+document.getElementById('bk-file-input')?.addEventListener('change', async (e) => {
+  const file = e.target.files?.[0];
+  if (!file) return;
+  try {
+    const text = await file.text();
+    const area = document.getElementById('bk-import-text');
+    if (area) area.value = text;
+    validateImportText();
+  } catch (err) {
+    setStatus(`Failed to read file: ${err?.message || err}`);
+  }
+});
+
+document.getElementById('bk-import-text')?.addEventListener('input', validateImportText);
+
+document.getElementById('bk-clear-btn')?.addEventListener('click', () => {
+  const area = document.getElementById('bk-import-text');
+  const fi = document.getElementById('bk-file-input');
+  if (area) area.value = '';
+  if (fi) fi.value = '';
+  validateImportText();
+});
+
+document.getElementById('bk-apply-btn')?.addEventListener('click', async () => {
+  const parsed = validateImportText();
+  if (!parsed) return;
+  const mode = document.querySelector('input[name="bk-mode"]:checked')?.value === 'replace' ? 'replace' : 'merge';
+  const raw = document.getElementById('bk-import-text').value;
+  if (api) {
+    const res = await api.runtime.sendMessage({ type: 'importBackup', payload: raw, mode });
+    if (!res?.ok) {
+      setStatus(`Import failed: ${res?.error || 'unknown error'}`);
+      return;
+    }
+    if (res.filterConfig) config = res.filterConfig;
+    if (res.settings) {
+      prefs = normalizeLoadedSettings(res.settings);
+      activePresetId = prefs.defaultPresetId || 'bilingual-de-en';
+    }
+    renderAll();
+    if (!selectedDomainKey) loadDomainRuleIntoForm('', {}, '');
+    await refreshExportPreview();
+    const compNote = res.companionSynced ? ' Companion limits synced.' : '';
+    setStatus(`Imported backup (${mode}): ${res.summary.domainCount} domain rules, ${res.summary.userPresetCount} custom presets.${compNote}`);
+  } else {
+    const applied = applyBackup({
+      currentSettings: prefs,
+      currentFilterConfig: config,
+      backup: parsed.backup,
+      mode,
+    });
+    config = applied.filterConfig;
+    prefs = normalizeLoadedSettings(applied.settings);
+    activePresetId = prefs.defaultPresetId || 'bilingual-de-en';
+    renderAll();
+    if (!selectedDomainKey) loadDomainRuleIntoForm('', {}, '');
+    await refreshExportPreview();
+    setStatus(`Imported backup (${mode}) in preview mode: ${parsed.summary.domainCount} domain rules, ${parsed.summary.userPresetCount} custom presets.`);
+  }
 });
 
 if (api) {

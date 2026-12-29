@@ -15,6 +15,7 @@
       <button class="active" id="tab-domains" data-pane="pane-domains">Per-Domain Rules (<span id="domain-count">0</span>)</button>
       <button id="tab-global" data-pane="pane-global">Global Defaults</button>
       <button id="tab-prefs" data-pane="pane-prefs">Template Builder &amp; Defaults</button>
+      <button id="tab-backup" data-pane="pane-backup">Backup &amp; Import</button>
     </div>
 
     <div class="status-msg" id="status"></div>
@@ -451,6 +452,57 @@
         <label><input type="checkbox" id="pref-embed-url" checked> Embed source URL metadata</label>
         <label><input type="checkbox" id="pref-thumb-sidecar"> Save .jpg thumbnail sidecar</label>
         <button class="btn" id="save-prefs" style="margin-left:auto;">Save defaults</button>
+      </div>
+    </div>
+
+    <!-- PANE 4: Settings Backup & Import -->
+    <div id="pane-backup" class="panel hidden">
+      <h2>Settings Backup &amp; Import (JSON)</h2>
+      <div class="grid-2">
+        <div class="section-box">
+          <h4>Export Current Configuration</h4>
+          <div class="muted">Exports global defaults, all per-domain filter rules, custom template presets, container/metadata/User-Agent preferences, and companion concurrency/hoster limits as portable JSON.</div>
+          <div class="preview-box" id="bk-export-summary">Ready to export.</div>
+          <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+            <button type="button" class="btn" id="bk-download-btn">Download Backup (.json)</button>
+            <div class="copy-wrap">
+              <button type="button" class="btn secondary icon-btn" id="bk-copy-btn" title="Copy backup JSON to clipboard" aria-label="Copy backup JSON to clipboard">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
+                  <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+                </svg>
+              </button>
+              <span class="copy-toast" id="bk-copy-toast">Copied backup JSON!</span>
+            </div>
+            <button type="button" class="btn sm secondary" id="bk-refresh-btn" style="margin-left:auto;">Refresh preview</button>
+          </div>
+          <div class="field">
+            <label for="bk-export-text">Backup JSON preview (read-only)</label>
+            <textarea id="bk-export-text" rows="10" readonly spellcheck="false" style="font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px;"></textarea>
+          </div>
+        </div>
+
+        <div class="section-box">
+          <h4>Import Backup</h4>
+          <div class="muted">Load a previously exported <code>.json</code> file or paste backup JSON below. Review the detected contents before applying.</div>
+          <div class="field">
+            <label for="bk-file-input">Choose backup file (.json)</label>
+            <input id="bk-file-input" type="file" accept=".json,application/json">
+          </div>
+          <div class="field">
+            <label for="bk-import-text">Or paste backup JSON</label>
+            <textarea id="bk-import-text" rows="8" spellcheck="false" placeholder="Paste a StreamCatch backup JSON here or select a .json file above…" style="font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px;"></textarea>
+          </div>
+          <div class="preview-box" id="bk-import-preview">Paste or load a backup JSON to validate before importing.</div>
+          <div style="display:flex; flex-direction:column; gap:5px;">
+            <label><input type="radio" name="bk-mode" value="merge" checked> <strong>Merge</strong> — keep existing domain rules &amp; custom presets, add or update imported entries</label>
+            <label><input type="radio" name="bk-mode" value="replace"> <strong>Replace</strong> — overwrite all domain rules, custom presets &amp; settings with this backup</label>
+          </div>
+          <div style="display:flex; gap:8px; justify-content:flex-end; align-items:center;">
+            <button type="button" class="btn sm secondary" id="bk-clear-btn">Clear</button>
+            <button type="button" class="btn" id="bk-apply-btn" disabled>Import Backup</button>
+          </div>
+        </div>
       </div>
     </div>
   </div>

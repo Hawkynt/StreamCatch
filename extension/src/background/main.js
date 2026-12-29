@@ -4,6 +4,7 @@ import { sniffManifestText } from '../domain/manifests.js';
 import { DEFAULT_GLOBAL_FILTER, resolveEffectiveFilter, evaluateFilter, shouldAutoDownload, findDuplicateJob } from '../domain/filters.js';
 import { deriveFilename, selectFilenameContext, samePageUrl } from '../domain/naming.js';
 import { resolvePresetById, applyMediaPreset } from '../domain/templates.js';
+import { exportBackupPayload, parseBackupPayload, applyBackup } from '../domain/backup.js';
 import { DEFAULT_PREFERENCES, pickPreferredVariant, pickPreferredTracks } from '../domain/preferences.js';
 import { computeBadgeState, isDocumentNavigation, claimedUrlSetFromJobs, excludeClaimedStreams } from '../domain/badge.js';
 import { COMPANION_HEADER, DEFAULT_PORT, validateDownloadJob, resolveEffectiveUserAgent } from '../domain/protocol.js';
@@ -1344,6 +1345,84 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const next = { ...cur, ...(msg.settings || {}) };
         await api.storage.local.set({ settings: next });
         return { ok: true, settings: next };
+      }
+
+      case 'exportBackup': {
+        const [settings, filterConfig, compStatus] = await Promise.all([
+          getSettings(),
+          getFilterConfig(),
+          companionFetch('/status', {}, false).catch(() => null),
+        ]);
+        const backup = exportBackupPayload({
+          settings,
+          filterConfig,
+          companionSettings: compStatus?.settings || null,
+        });
+        return { ok: true, backup };
+      }
+
+      case 'importBackup': {
+        const parsed = parseBackupPayload(msg.payload);
+        if (!parsed.ok) return { ok: false, error: parsed.error };
+        const mode = msg.mode === 'replace' ? 'replace' : 'merge';
+        const [currentSettings, currentFilterConfig] = await Promise.all([
+          getSettings(),
+          getFilterConfig(),
+        ]);
+        const applied = applyBackup({
+          currentSettings,
+          currentFilterConfig,
+          backup: parsed.backup,
+          mode,
+        });
+        const nextSettings = {
+          ...DEFAULT_SETTINGS,
+          ...applied.settings,
+          preferences: {
+            ...DEFAULT_SETTINGS.preferences,
+            ...(applied.settings?.preferences || {}),
+          },
+        };
+        await api.storage.local.set({
+          settings: nextSettings,
+          filterConfig: applied.filterConfig,
+        });
+        let companionSynced = false;
+        if (applied.companion && Object.keys(applied.companion).length > 0) {
+          try {
+            const payload = { ...applied.companion };
+            if (mode === 'replace') {
+              const curStatus = await companionFetch('/status', {}, false).catch(() => null);
+              const existingHosts = Object.keys(curStatus?.settings?.hostLimits || {});
+              const nextHosts = { ...(payload.hostLimits || {}) };
+              for (const h of existingHosts) {
+                if (!(h in nextHosts)) nextHosts[h] = null;
+              }
+              payload.hostLimits = nextHosts;
+            }
+            const cRes = await companionFetch('/settings', {
+              method: 'POST',
+              body: JSON.stringify(payload),
+            }, false);
+            companionSynced = Boolean(cRes?.ok);
+          } catch {
+            // companion offline: extension settings and filters are still restored
+          }
+        }
+        try {
+          const allTabs = await api.tabs.query({});
+          await Promise.all(allTabs.map((t) => updateTabBadge(t.id)));
+        } catch {
+          // ignore
+        }
+        return {
+          ok: true,
+          mode,
+          summary: parsed.summary,
+          companionSynced,
+          settings: nextSettings,
+          filterConfig: applied.filterConfig,
+        };
       }
 
       case 'openManager': {

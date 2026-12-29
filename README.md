@@ -73,10 +73,12 @@ third-party cloud relays.
   plateaus, highlighting auto-derived limits (`⚡`) with tooltips explaining why. Visualizes
   partitioned multi-segment progress (start + middle + end) and supports immediate socket-abort
   cancellation, restoring cancelled streams back to the detected list.
-- **Configurable User-Agent spoofing & Native Messaging autostart** — clone the active browser's
-  `User-Agent`, pass through captured request headers, use the companion default, or set a custom
-  UA. Native Messaging autostarts the companion automatically, detects outdated companion versions,
-  and provides copyable `sh` / `pwsh` / `cmd` start, restart, and missing-component (`ffmpeg` /
+- **Configurable User-Agent spoofing, Settings Backup/Import & Native Messaging autostart** — clone
+  the active browser's `User-Agent`, pass through captured request headers, use the companion
+  default, or set a custom UA. Export and import all per-domain rules, global defaults, custom
+  template presets, and hoster concurrency limits as portable JSON (**Merge** or **Replace** mode).
+  Native Messaging autostarts the companion automatically, detects outdated companion versions, and
+  provides copyable `sh` / `pwsh` / `cmd` start, restart, and missing-component (`ffmpeg` /
   `yt-dlp`) install commands with clipboard feedback.
 
 ## ⚡ One-Step Local Install

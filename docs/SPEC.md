@@ -412,11 +412,15 @@ HTTP endpoints:
     selected tabs), and **Downloads** (live queue with multi-segment progress bars, **Stop & Save**,
     **Cancel**, and **Clear finished**).
 - **Per-domain & global filters editor (`src/ui/filters.html`):**
-  - Tabbed layout (**Per-Domain Rules** | **Global Defaults** | **Filename Template & Preferences**).
+  - Tabbed layout (**Per-Domain Rules** | **Global Defaults** | **Template Builder & Defaults**).
   - Selectable per-domain rules grid where clicking any row loads it into the rule editor below,
     with search filtering, inline **Clone to domain…** workflow, audio stream count rule picker
     (`inherit`, `any`, `none (0)`, `exact N`, `at least N`, `at most N`, `between min–max`),
     rename-safe saving, and live filename template preview.
+  - **Settings Backup & Import (`streamcatch.settings.v1`):** export all settings, global/per-domain
+    filter rules, custom user template presets, and companion concurrency/hoster limits to a portable
+    JSON file (or clipboard), and import from file or pasted JSON in **Merge** (non-destructive) or
+    **Replace** mode with pre-import validation and item-count preview.
   - Outside the extension (plain HTTP / `file://`), all UI pages render deterministic demo data for
     `tools/screenshots.sh`.
 
