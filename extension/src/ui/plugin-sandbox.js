@@ -52,6 +52,7 @@
           headers: opts.headers || {},
           body: typeof opts.body === 'string' ? opts.body : undefined,
           credentials: opts.credentials === 'omit' ? 'omit' : 'include',
+          ...(typeof opts.referrer === 'string' && opts.referrer ? { referrer: opts.referrer } : {}),
         } : {},
       }, '*');
     });

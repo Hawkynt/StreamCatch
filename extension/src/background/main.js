@@ -1731,6 +1731,9 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             if (typeof k === 'string' && typeof v === 'string') reqHeaders[k] = v;
           }
         }
+        const effReferrer = (typeof opts.referrer === 'string' && opts.referrer)
+          ? opts.referrer
+          : (reqHeaders.Referer || reqHeaders.referer || '');
         const resp = await fetch(targetUrl.toString(), {
           method,
           headers: reqHeaders,
@@ -1738,8 +1741,8 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           credentials: opts.credentials === 'omit' ? 'omit' : 'include',
           // Some engines drop a forbidden Referer header set via headers; the
           // standard referrer option applies the same value on both engines.
-          ...(typeof opts.referrer === 'string' && opts.referrer
-            ? { referrer: opts.referrer, referrerPolicy: 'unsafe-url' }
+          ...(effReferrer
+            ? { referrer: effReferrer, referrerPolicy: 'unsafe-url' }
             : {}),
         });
         const text = (await resp.text()).slice(0, 32_000_000);
