@@ -10,7 +10,7 @@ import {
   sanitizeUserPlugins,
   sanitizeCatalogPreferencesMap,
 } from '../domain/plugins.js';
-import { runPluginDiscover, runPluginResolve } from './plugin-runner.js';
+import { runPluginDiscover, runPluginResolve, isBuiltinSitePlugin } from './plugin-runner.js';
 import {
   evaluateCompanionStatus,
   detectShellProfile,
@@ -181,6 +181,13 @@ let popupCatalogServicePrefs = null;
 const popupCatalogSelected = new Set();
 const popupCatalogStatus = new Map(); // ep.id -> { cls, text, title }
 
+// Plugins the popup may auto-scan for the series panel: matched user plugins plus
+// matched built-in site providers (SerienStream, Anime-Loads). JSON-LD stays manual.
+function getPopupSitePlugins() {
+  const matched = currentState?.matchingPlugins || [];
+  return matched.filter((p) => !p.builtin || isBuiltinSitePlugin(p));
+}
+
 function createPopupHosterFaviconEl(hoster) {
   if (!hoster) return null;
   const fav = resolveHosterFavicon({
@@ -275,8 +282,8 @@ function renderPopupSeriesPanel() {
   const actEl = document.getElementById('series-actions');
   if (!panel) return;
 
-  const customMatched = (currentState?.matchingPlugins || []).filter((p) => !p.builtin);
-  if (customMatched.length === 0 && !popupCatalog) {
+  const sitePlugins = getPopupSitePlugins();
+  if (sitePlugins.length === 0 && !popupCatalog) {
     panel.classList.add('hidden');
     return;
   }
@@ -284,7 +291,7 @@ function renderPopupSeriesPanel() {
 
   if (!popupCatalog || popupCatalog.totalEpisodes === 0) {
     if (kindEl) kindEl.textContent = 'PLUGIN';
-    if (titleEl) titleEl.textContent = customMatched[0]?.name || 'Site Plugin';
+    if (titleEl) titleEl.textContent = sitePlugins[0]?.name || 'Site Plugin';
     controlsEl?.classList.add('hidden');
     listEl?.classList.add('hidden');
     actEl?.classList.add('hidden');
@@ -401,12 +408,12 @@ function renderPopupSeriesPanel() {
 
 async function scanPopupCatalog({ force = false } = {}) {
   const stEl = document.getElementById('series-status');
-  const customMatched = (currentState?.matchingPlugins || []).filter((p) => !p.builtin);
-  if (customMatched.length === 0) return;
+  const sitePlugins = getPopupSitePlugins();
+  if (sitePlugins.length === 0) return;
   if (!api) {
     if (currentState?.demoCatalog) {
       popupCatalog = currentState.demoCatalog;
-      popupCatalogPlugin = customMatched[0];
+      popupCatalogPlugin = sitePlugins[0];
       popupCatalogSelected.clear();
       popupCatalogSelected.add('s1e1');
       popupCatalogSelected.add('s1e2');
@@ -421,12 +428,17 @@ async function scanPopupCatalog({ force = false } = {}) {
     renderPopupSeriesPanel();
     return;
   }
-  if (stEl) stEl.textContent = `Scanning with ${customMatched[0].name}…`;
+  const chosen = sitePlugins[0];
+  if (stEl) stEl.textContent = `Scanning with ${chosen.name}…`;
   const [plugRes, docRes] = await Promise.all([
     api.runtime.sendMessage({ type: 'getPlugins' }),
     api.runtime.sendMessage({ type: 'getTabDocument', tabId: currentState?.tab?.id }),
   ]);
-  const fullPlugin = sanitizeUserPlugins(plugRes?.plugins).find((p) => p.id === customMatched[0].id);
+  // Built-in site providers carry their meta on the matched plugin; user plugins
+  // are looked up by id to get their stored code.
+  const fullPlugin = chosen.builtin
+    ? chosen
+    : sanitizeUserPlugins(plugRes?.plugins).find((p) => p.id === chosen.id);
   const prefsMap = sanitizeCatalogPreferencesMap(plugRes?.catalogPreferences);
   popupCatalogServicePrefs = fullPlugin ? (prefsMap[fullPlugin.id] || null) : null;
   if (!fullPlugin || !docRes?.ok) {
@@ -931,7 +943,7 @@ function render(state) {
     setStatus(state.autoEvent.text);
   }
   renderPopupSeriesPanel();
-  if ((state.matchingPlugins || []).some((p) => !p.builtin)) {
+  if (getPopupSitePlugins().length > 0) {
     void scanPopupCatalog({ force: false });
   }
   if (state.demoJobs) renderPopupDownloads(state.demoJobs);

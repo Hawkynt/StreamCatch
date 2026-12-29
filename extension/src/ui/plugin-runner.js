@@ -19,6 +19,11 @@ const BUILTIN_DRIVERS = new Map([
   [BUILTIN_ANIMELOADS_PLUGIN_META.id, { discover: discoverAnimeLoadsCatalog, resolve: resolveAnimeLoadsEpisode }],
 ]);
 
+// True for built-ins that ship a site scraper driver (everything except JSON-LD).
+export function isBuiltinSitePlugin(plugin) {
+  return Boolean(plugin?.builtin && BUILTIN_DRIVERS.has(plugin?.id));
+}
+
 function buildBuiltinCtx({ url = '', html = '', title = '' } = {}, fetchRpc = null) {
   const rpc = async (u, opts) => {
     if (typeof fetchRpc !== 'function') throw new Error('Network fetch RPC unavailable in preview mode.');
