@@ -660,7 +660,7 @@ async function maybeAutoDownload(tabId, normUrl) {
       container,
       cleanTitle: settings.cleanTitle !== false,
       domain: finalCtx.domain || host,
-      template: settings.filenameTemplate,
+      template: effective.filenameTemplate || settings.filenameTemplate,
     });
 
     let containerTitle = filename;
@@ -1244,7 +1244,7 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           container: settings.defaultContainer || 'mkv',
           cleanTitle: settings.cleanTitle !== false,
           domain: evalRes.host,
-          template: settings.filenameTemplate,
+          template: evalRes.effective?.filenameTemplate || settings.filenameTemplate,
         });
 
         return {
@@ -1366,7 +1366,7 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             container: settings.defaultContainer || 'mkv',
             cleanTitle: settings.cleanTitle !== false,
             domain: ev.host,
-            template: settings.filenameTemplate,
+            template: ev.effective?.filenameTemplate || settings.filenameTemplate,
           });
           items.push({
             tabId: t.id,

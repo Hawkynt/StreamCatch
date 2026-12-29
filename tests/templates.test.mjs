@@ -102,3 +102,77 @@ test('tokenizeTemplate colors known vs unknown tokens and getAutocompleteTokens 
   assert.ok(ac.items.some((t) => t.token === '{ger-name}'));
   assert.equal(getAutocompleteTokens('plain text', 5).active, false);
 });
+
+test('renderTemplate supports numeric :0000 formats and text :lang, :len, and :lang,len ellipsis modifiers', () => {
+  const ctx = {
+    kind: 'movie',
+    name: 'Die Hard: With a Vengeance',
+    year: 1995,
+    season: 4,
+    episode: 7,
+    episodename: 'A Very Long Episode Title Here',
+    titles: {
+      eng: 'Die Hard: With a Vengeance',
+      us: 'Die Hard with a Vengeance',
+      ger: 'Stirb langsam: Jetzt erst recht',
+      jpn: 'ダイ・ハード3',
+    },
+    episodeTitles: {
+      eng: 'A Very Long Episode Title Here',
+      ger: 'Ein sehr langer Episodentitel',
+    },
+    ext: 'mkv',
+  };
+
+  // Numeric format padding
+  assert.equal(renderTemplate('{year:0000}', ctx), '1995');
+  assert.equal(renderTemplate('{year:0000}', { ...ctx, year: 88 }), '0088');
+  assert.equal(renderTemplate('S{season:00}E{episode:000}', ctx), 'S04E007');
+
+  // Text language alias selector
+  assert.equal(renderTemplate('{name:ger}', ctx), 'Stirb langsam: Jetzt erst recht');
+  assert.equal(renderTemplate('{name:us}', ctx), 'Die Hard with a Vengeance');
+  assert.equal(renderTemplate('{name:jp}', ctx), 'ダイ・ハード3');
+  assert.equal(renderTemplate('{episodename:ger}', ctx), 'Ein sehr langer Episodentitel');
+
+  // Text max-length truncation with ellipsis (…)
+  const trunc15 = renderTemplate('{name:15}', ctx);
+  assert.ok(trunc15.endsWith('…'), `expected ellipsis, got "${trunc15}"`);
+  assert.ok(trunc15.length <= 15, `expected <= 15 chars, got ${trunc15.length}: "${trunc15}"`);
+  assert.equal(renderTemplate('{name:50}', { name: 'Short Title' }), 'Short Title');
+
+  // Combined language + length in either order
+  const us15 = renderTemplate('{name:us,15}', ctx);
+  assert.equal(us15, 'Die Hard with…');
+  assert.ok(us15.length <= 15);
+  const ger15 = renderTemplate('{name:ger,15}', ctx);
+  assert.ok(ger15.startsWith('Stirb langsam'));
+  assert.ok(ger15.endsWith('…'));
+  assert.ok(ger15.length <= 15);
+  assert.equal(renderTemplate('{name:15,us}', ctx), us15);
+
+  // Tokenizer classifies valid modifier tokens and flags malformed modifiers
+  const tokParts = tokenizeTemplate('{year:0000} {name:ger} {name:15} {name:us,15} {year:ger}');
+  const tokMap = tokParts.filter((p) => p.type === 'token').map((p) => [p.raw, p.category]);
+  assert.deepEqual(tokMap, [
+    ['{year:0000}', 'core'],
+    ['{name:ger}', 'localized'],
+    ['{name:15}', 'core'],
+    ['{name:us,15}', 'localized'],
+    ['{year:ger}', 'invalid'],
+  ]);
+
+  // Context-aware autocomplete after ':' for numeric and text fields with live sample values
+  const acYear = getAutocompleteTokens('{name} ({year:', '{name} ({year:'.length, ctx);
+  assert.ok(acYear.active);
+  assert.ok(acYear.items.some((i) => i.token === '{year:0000}'));
+
+  const acText = getAutocompleteTokens('{name:', '{name:'.length, ctx);
+  assert.ok(acText.active);
+  assert.ok(acText.items.some((i) => i.token === '{name:ger}' && i.example === 'Stirb langsam: Jetzt erst recht'));
+  assert.ok(acText.items.some((i) => i.token === '{name:us,15}' && i.example === 'Die Hard with…'));
+
+  const acTextLen = getAutocompleteTokens('{name:us,', '{name:us,'.length, ctx);
+  assert.ok(acTextLen.active);
+  assert.ok(acTextLen.items.some((i) => i.token === '{name:us,15}' && i.example === 'Die Hard with…'));
+});

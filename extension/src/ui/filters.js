@@ -41,6 +41,7 @@ const DEMO_CONFIG = {
       requireAudio: true,
       autoDownload: true,
       allowedTypes: ['hls'],
+      templatePresetId: 'bilingual-de-en',
     },
     'dual-audio.example.net': {
       enabled: true,
@@ -182,9 +183,17 @@ function attachTemplateAutocomplete(inp) {
   });
 }
 
+function getCurrentBuilderSampleCtx() {
+  const sel = document.getElementById('tb-sample-select');
+  const sample = exampleSamples.find((s) => s.id === sel?.value)
+    || exampleSamples.find((s) => s.kind === activeBuilderKind)
+    || exampleSamples[0];
+  return sample ? { ...sample, kind: activeBuilderKind, container: prefs.defaultContainer || 'mkv' } : null;
+}
+
 function showAutocompleteFor(inp) {
   closeAutocomplete();
-  const ac = getAutocompleteTokens(inp.value, inp.selectionStart ?? inp.value.length);
+  const ac = getAutocompleteTokens(inp.value, inp.selectionStart ?? inp.value.length, getCurrentBuilderSampleCtx());
   if (!ac.active) return;
   const host = inp.closest('.tpl-input-wrap') || inp.parentElement;
   if (!host) return;
@@ -274,6 +283,48 @@ function renderPresetSelectors() {
   if (saveBtn) saveBtn.textContent = currentPreset.builtin ? 'Save as user copy' : 'Save preset';
   const defCb = document.getElementById('tb-set-default');
   if (defCb) defCb.checked = prefs.defaultPresetId === activePresetId;
+  renderDomainBindingsForActivePreset();
+}
+
+function renderDomainBindingsForActivePreset() {
+  const box = document.getElementById('tb-domain-bindings-list');
+  if (!box) return;
+  box.innerHTML = '';
+  const bound = Object.entries(config.domains || {})
+    .filter(([, r]) => r && r.templatePresetId === activePresetId)
+    .map(([pat]) => pat);
+  if (bound.length === 0) {
+    const m = document.createElement('span');
+    m.className = 'muted';
+    m.textContent = 'None (global only)';
+    box.appendChild(m);
+    return;
+  }
+  for (const pat of bound) {
+    const chip = document.createElement('span');
+    chip.className = 'chip-btn';
+    chip.style.display = 'inline-flex';
+    chip.style.alignItems = 'center';
+    chip.style.gap = '4px';
+    chip.textContent = pat;
+    const x = document.createElement('button');
+    x.type = 'button';
+    x.style.border = '0';
+    x.style.background = 'transparent';
+    x.style.color = 'inherit';
+    x.style.cursor = 'pointer';
+    x.style.padding = '0 2px';
+    x.textContent = '×';
+    x.title = `Unbind preset from ${pat}`;
+    x.onclick = async () => {
+      if (config.domains?.[pat]) {
+        delete config.domains[pat].templatePresetId;
+        await persist(`Unbound preset from ${pat}.`);
+      }
+    };
+    chip.appendChild(x);
+    box.appendChild(chip);
+  }
 }
 
 function renderStreamRuleList(boxId, rules, kindField) {
@@ -536,6 +587,7 @@ function loadDomainRuleIntoForm(pattern, rule = {}, bannerMsg = '') {
   document.getElementById('d-allow-patterns').value = (rule.allowedUrlPatterns || []).join('\n');
   document.getElementById('d-block-patterns').value = (rule.blockedUrlPatterns || []).join('\n');
   document.getElementById('d-preset').value = rule.templatePresetId || '';
+  document.getElementById('d-filename-tpl').value = rule.filenameTemplate || '';
   document.getElementById('d-vcodecs').value = (rule.allowedVideoCodecs || []).join(', ');
   document.getElementById('d-acodecs').value = (rule.allowedAudioCodecs || []).join(', ');
   document.getElementById('d-min-bitrate').value = rule.minBitrateKbps ? String(rule.minBitrateKbps) : '';
@@ -724,6 +776,10 @@ function renderAll() {
 
 function applyQueryPrefill() {
   const qs = new URLSearchParams(location.search);
+  const tab = (qs.get('tab') || '').trim().toLowerCase();
+  if (tab === 'prefs' || tab === 'templates') switchPane('pane-prefs');
+  else if (tab === 'global') switchPane('pane-global');
+  else if (tab === 'backup') switchPane('pane-backup');
   const domain = (qs.get('domain') || '').trim().toLowerCase();
   const rawDraft = qs.get('draft');
   if (!domain && !rawDraft) return;
@@ -892,6 +948,8 @@ document.getElementById('save-domain-btn').addEventListener('click', async () =>
   if (dAud.length > 0) rule.preferredAudioLanguages = dAud;
   const dPreset = document.getElementById('d-preset').value;
   if (dPreset) rule.templatePresetId = dPreset;
+  const dFnTpl = document.getElementById('d-filename-tpl').value.trim();
+  if (dFnTpl) rule.filenameTemplate = dFnTpl;
   const dVc = document.getElementById('d-vcodecs').value.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
   if (dVc.length > 0) rule.allowedVideoCodecs = dVc;
   const dAc = document.getElementById('d-acodecs').value.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
@@ -931,9 +989,24 @@ document.getElementById('save-global').addEventListener('click', async () => {
 for (const b of document.querySelectorAll('#tb-kind-tabs button')) {
   b.addEventListener('click', () => loadBuilderKind(b.dataset.tbKind));
 }
-for (const id of ['tb-filename', 'tb-container-title', 'tb-video-title', 'pref-template']) {
+for (const id of ['tb-filename', 'tb-container-title', 'tb-video-title', 'pref-template', 'd-filename-tpl']) {
   attachTemplateAutocomplete(document.getElementById(id));
 }
+
+document.getElementById('tb-bind-domain-btn')?.addEventListener('click', async () => {
+  const inp = document.getElementById('tb-bind-domain-input');
+  const pat = normalizeHostPattern(inp?.value || '');
+  if (!pat) {
+    setStatus('Enter a domain or wildcard (e.g. *.example.org) to bind this preset.');
+    inp?.focus();
+    return;
+  }
+  const existing = config.domains?.[pat] ? { ...config.domains[pat] } : { enabled: true };
+  existing.templatePresetId = activePresetId;
+  config.domains[pat] = existing;
+  if (inp) inp.value = '';
+  await persist(`Bound preset "${editingPresetDraft.name}" to ${pat}.`);
+});
 document.getElementById('tb-filename').addEventListener('input', (e) => {
   editingPresetDraft[activeBuilderKind].filename = e.target.value;
   renderBuilderPreview();

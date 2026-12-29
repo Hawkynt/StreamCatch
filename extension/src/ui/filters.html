@@ -176,11 +176,17 @@
 
           <div class="section-box">
             <h4>Domain Track Selection &amp; Codec / Preset Rules</h4>
-            <div class="field">
-              <label for="d-preset">Template preset for this domain</label>
-              <select id="d-preset">
-                <option value="">Inherit global preset</option>
-              </select>
+            <div class="grid-2">
+              <div class="field">
+                <label for="d-preset">Template preset for this domain</label>
+                <select id="d-preset">
+                  <option value="">Inherit global preset</option>
+                </select>
+              </div>
+              <div class="field tpl-input-wrap">
+                <label for="d-filename-tpl">Domain filename template override (optional)</label>
+                <input id="d-filename-tpl" type="text" data-tpl-input="1" placeholder="e.g. {name:us,25} ({year:0000}).{ext}">
+              </div>
             </div>
             <div class="grid-2">
               <div class="field">
@@ -298,6 +304,12 @@
           <label><input type="checkbox" id="tb-set-default"> Use active preset as global default</label>
           <label><input type="checkbox" id="pref-meta-lookup" checked> Auto-lookup Movie/Show metadata &amp; localized titles (TVmaze / IMDb / Wikidata)</label>
         </div>
+        <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap; padding-top:4px; border-top:1px dashed var(--line);">
+          <span class="muted" style="font-weight:600;">Bound domains:</span>
+          <div id="tb-domain-bindings-list" style="display:flex; gap:5px; flex-wrap:wrap; align-items:center;"></div>
+          <input id="tb-bind-domain-input" type="text" placeholder="Bind to domain (e.g. *.example.org)…" style="min-width:210px; padding:4px 8px; border-radius:6px; border:1px solid var(--line); background:var(--input-bg); color:var(--fg); font-size:12px; margin-left:auto;">
+          <button type="button" class="btn sm secondary" id="tb-bind-domain-btn">Bind domain</button>
+        </div>
       </div>
 
       <div class="tabs" role="tablist" id="tb-kind-tabs" style="padding-bottom:6px;">
@@ -306,7 +318,7 @@
       </div>
 
       <div class="section-box">
-        <h4>Clickable Token Palette (hover for tooltip · click to insert · or type <code>{</code> for autocomplete)</h4>
+        <h4>Clickable Token Palette (numeric <code>:0000</code>/<code>:00</code> · text <code>:ger</code>, <code>:15</code>, <code>:us,15</code> ellipsis · type <code>{</code> or <code>:</code> for autocomplete)</h4>
         <div class="token-palette" id="tb-token-palette"></div>
       </div>
 

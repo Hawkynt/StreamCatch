@@ -236,18 +236,26 @@ priority titles or fallback) if, case-insensitively:
   `{episodename}`, `{year}`, `{domain}`, `{resolution}`, `{width}`, `{height}`, `{vcodec}` (`h264`,
   `hevc`, `av1`, `vp9`), `{acodec}` (`aac`, `opus`, `ac3`, `eac3`), `{channels}` (`5.1`, `2.0`),
   `{bitrate}`, `{fps}`, `{lang}`, `{date}`, localized title tokens (`{ger-name}`, `{eng-name}`,
-  `{ger-showname}`, `{eng-showname}`, `{ger-episodename}`, `{eng-episodename}`, or any 3-letter ISO
-  code), and optional trailing `{ext}` (stripped from basename before muxing so extensions are never
-  doubled).
-- **Template Presets (Movie + Show) & Stream Naming:** A preset stores separate templates for
-  **Movie** vs. **Show / Episode** items: output `filename`, container `title`, `videoTitle`,
-  `videoLanguage`, and ordered per-track `audioRules` / `subtitleRules` (`[{ language, title }]`,
-  e.g. Track 1 `deu` → `{ger-name}` / `{ger-episodename}`, Track 2 `eng` → `{eng-name}` /
-  `{eng-episodename}`). Users can select built-in presets, save/clone/delete custom presets, and
-  bind a preset per domain.
-- **Interactive Template Builder:** Provides syntax-colored token highlighting, `{` live
-  autocomplete with tooltips, preset management, and live preview rendered against recently fetched
-  videos or sample Movie/Show metadata.
+  `{ger-showname}`, `{eng-showname}`, `{ger-episodename}`, `{eng-episodename}`), and optional
+  trailing `{ext}` (stripped from basename before muxing so extensions are never doubled).
+- **Field format, language alias & length modifiers (`:` syntax):**
+  - Numeric fields (`{year}`, `{season}`, `{episode}`, `{width}`, `{height}`, `{fps}`) accept a
+    zero-padding format after `:` (e.g. `{year:0000}`, `{episode:00}`, `{season:000}`).
+  - Text fields (`{name}`, `{showname}`, `{show}`, `{episodename}`, `{title}`, etc.) accept a
+    language/region alias and/or maximum character length separated by `,` after `:` (e.g.
+    `{name:ger}`, `{name:15}`, `{name:us,15}`, `{episodename:ger,20}`). Language/region aliases
+    (`ger`/`deu`/`de`, `eng`/`en`/`us`/`uk`, `fra`/`fr`, `spa`/`es`, `jpn`/`jp`, `ita`/`it`, etc.)
+    select the localized title from online metadata databases, and lengths shorten longer strings
+    using an ellipsis (`…`).
+- **Template Presets (Movie + Show), Domain Binding & Stream Naming:** A preset stores separate
+  templates for **Movie** vs. **Show / Episode** items: output `filename`, container `title`,
+  `videoTitle`, `videoLanguage`, and ordered per-track `audioRules` / `subtitleRules`
+  (`[{ language, title }]`, e.g. Track 1 `deu` → `{name:ger}` / `{episodename:ger}`, Track 2 `eng`
+  → `{name:us}` / `{episodename:us}`). Presets and fallback filename templates can be configured
+  globally or bound directly to specific domains / wildcards.
+- **Interactive Template Builder:** Provides syntax-colored token & modifier highlighting,
+  context-aware `{` and `:` live autocomplete with tooltips and rendered samples from fetched/demo
+  videos, preset management, domain binding controls, and live preview.
 - Numeric zero-padding specifiers (`{episode:00}` -> `01`, `{season:00}` -> `04`) are supported.
   Empty optional tokens collapse surrounding brackets/parentheses/dots cleanly (e.g.
   `"{title} [{resolution}]"` with no resolution becomes `"{title}"`).

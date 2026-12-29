@@ -1,32 +1,108 @@
-// Rich media template engine, Movie/Show presets, syntax tokenizer & autocomplete (spec §5).
+// Rich media template engine, field modifiers, Movie/Show presets, syntax tokenizer & autocomplete (spec §5).
 import { sanitizeFilename, normalizeVideoCodec, normalizeAudioCodec, normalizeChannels } from './naming.js';
+
+export const NUMERIC_FIELDS = Object.freeze(new Set(['year', 'season', 'episode', 'width', 'height', 'fps']));
+export const LOCALIZABLE_TEXT_FIELDS = Object.freeze(new Set(['name', 'showname', 'show', 'episodename', 'title']));
+
+export const LANG_ALIAS = Object.freeze({
+  de: 'ger',
+  at: 'ger',
+  ch: 'ger',
+  deu: 'ger',
+  ger: 'ger',
+  en: 'eng',
+  us: 'eng',
+  uk: 'eng',
+  gb: 'eng',
+  au: 'eng',
+  ca: 'eng',
+  eng: 'eng',
+  fr: 'fra',
+  fre: 'fra',
+  fra: 'fra',
+  es: 'spa',
+  esp: 'spa',
+  mx: 'spa',
+  spa: 'spa',
+  ja: 'jpn',
+  jp: 'jpn',
+  jpn: 'jpn',
+  it: 'ita',
+  ita: 'ita',
+  ko: 'kor',
+  kr: 'kor',
+  kor: 'kor',
+  pt: 'por',
+  br: 'por',
+  por: 'por',
+  ru: 'rus',
+  rus: 'rus',
+  nl: 'nld',
+  dut: 'nld',
+  nld: 'nld',
+  pl: 'pol',
+  pol: 'pol',
+  zh: 'zho',
+  cn: 'zho',
+  tw: 'zho',
+  chi: 'zho',
+  zho: 'zho',
+});
+
+const LANG_LABEL = Object.freeze({
+  ger: 'German',
+  deu: 'German',
+  de: 'German',
+  eng: 'English',
+  en: 'English',
+  us: 'US English',
+  uk: 'UK English',
+  fra: 'French',
+  fr: 'French',
+  spa: 'Spanish',
+  es: 'Spanish',
+  jpn: 'Japanese',
+  jp: 'Japanese',
+  ita: 'Italian',
+  it: 'Italian',
+  kor: 'Korean',
+  kr: 'Korean',
+  por: 'Portuguese',
+  rus: 'Russian',
+  nld: 'Dutch',
+  pol: 'Polish',
+  zho: 'Chinese',
+});
 
 export const TEMPLATE_TOKENS = Object.freeze([
   // Core
-  { token: '{name}', key: 'name', category: 'core', desc: 'Clean movie or show name (e.g. Die Hard)', example: 'Die Hard' },
-  { token: '{title}', key: 'title', category: 'core', desc: 'Full cleaned tab/media title', example: 'Dexter S04E01' },
+  { token: '{name}', key: 'name', category: 'core', desc: 'Clean movie or show name (supports :lang and :len)', example: 'Die Hard' },
+  { token: '{name:ger}', key: 'name', fmt: 'ger', category: 'localized', desc: 'Localized German name from online DB', example: 'Stirb langsam' },
+  { token: '{name:15}', key: 'name', fmt: '15', category: 'core', desc: 'Shorten name to 15 chars with ellipsis (…)', example: 'Die Hard with…' },
+  { token: '{name:us,15}', key: 'name', fmt: 'us,15', category: 'localized', desc: 'US title alias shortened to 15 chars with ellipsis (…)', example: 'Die Hard with…' },
+  { token: '{title}', key: 'title', category: 'core', desc: 'Full cleaned tab/media title (supports :len)', example: 'Dexter S04E01' },
   { token: '{year}', key: 'year', category: 'core', desc: 'Release or premiere year (e.g. 1988)', example: '1988' },
+  { token: '{year:0000}', key: 'year', fmt: '0000', category: 'core', desc: '4-digit zero-padded release year', example: '1988' },
   { token: '{ext}', key: 'ext', category: 'core', desc: 'Container extension (mkv, mp4, avi, …)', example: 'mkv' },
   { token: '{domain}', key: 'domain', category: 'core', desc: 'Website hostname without www.', example: 'videos.example.org' },
   { token: '{date}', key: 'date', category: 'core', desc: 'UTC download date (YYYY-MM-DD)', example: '2026-12-29' },
   // Show / Episode
-  { token: '{showname}', key: 'showname', category: 'show', desc: 'Series / show title (e.g. Dexter)', example: 'Dexter' },
+  { token: '{showname}', key: 'showname', category: 'show', desc: 'Series / show title (supports :lang,:len)', example: 'Dexter' },
   { token: '{show}', key: 'show', category: 'show', desc: 'Alias for {showname}', example: 'Dexter' },
   { token: '{season}', key: 'season', category: 'show', desc: 'Season number (unpadded, e.g. 4)', example: '4' },
   { token: '{season:00}', key: 'season', fmt: '00', category: 'show', desc: 'Zero-padded 2-digit season (e.g. 04)', example: '04' },
   { token: '{episode}', key: 'episode', category: 'show', desc: 'Episode number (unpadded, e.g. 1)', example: '1' },
   { token: '{episode:00}', key: 'episode', fmt: '00', category: 'show', desc: 'Zero-padded 2-digit episode (e.g. 01)', example: '01' },
-  { token: '{episodename}', key: 'episodename', category: 'show', desc: 'Episode title (default language)', example: 'Living the Dream' },
-  // Localized titles
-  { token: '{ger-name}', key: 'ger-name', category: 'localized', desc: 'German title (falls back to {name})', example: 'Stirb langsam' },
-  { token: '{eng-name}', key: 'eng-name', category: 'localized', desc: 'English title (falls back to {name})', example: 'Die Hard' },
-  { token: '{ger-showname}', key: 'ger-showname', category: 'localized', desc: 'German show name (falls back to {showname})', example: 'Dexter' },
-  { token: '{eng-showname}', key: 'eng-showname', category: 'localized', desc: 'English show name (falls back to {showname})', example: 'Dexter' },
-  { token: '{ger-episodename}', key: 'ger-episodename', category: 'localized', desc: 'German episode title (falls back to {episodename})', example: 'Ein Traum wird wahr' },
-  { token: '{eng-episodename}', key: 'eng-episodename', category: 'localized', desc: 'English episode title (falls back to {episodename})', example: 'Living the Dream' },
-  { token: '{fra-name}', key: 'fra-name', category: 'localized', desc: 'French title (falls back to {name})', example: 'Piège de cristal' },
-  { token: '{spa-name}', key: 'spa-name', category: 'localized', desc: 'Spanish title (falls back to {name})', example: 'Jungla de cristal' },
-  { token: '{jpn-name}', key: 'jpn-name', category: 'localized', desc: 'Japanese title (falls back to {name})', example: 'ダイ・ハード' },
+  { token: '{episodename}', key: 'episodename', category: 'show', desc: 'Episode title (supports :lang,:len)', example: 'Living the Dream' },
+  { token: '{episodename:ger}', key: 'episodename', fmt: 'ger', category: 'localized', desc: 'German episode title from online DB', example: 'Ein Traum wird wahr' },
+  { token: '{episodename:us,18}', key: 'episodename', fmt: 'us,18', category: 'localized', desc: 'US episode title shortened to 18 chars (…)', example: 'Living the Dream' },
+  // Legacy prefix localized tokens (still fully supported)
+  { token: '{ger-name}', key: 'ger-name', category: 'localized', desc: 'German title (alias for {name:ger})', example: 'Stirb langsam' },
+  { token: '{eng-name}', key: 'eng-name', category: 'localized', desc: 'English title (alias for {name:eng})', example: 'Die Hard' },
+  { token: '{ger-showname}', key: 'ger-showname', category: 'localized', desc: 'German show name (alias for {showname:ger})', example: 'Dexter' },
+  { token: '{eng-showname}', key: 'eng-showname', category: 'localized', desc: 'English show name (alias for {showname:eng})', example: 'Dexter' },
+  { token: '{ger-episodename}', key: 'ger-episodename', category: 'localized', desc: 'German episode title (alias for {episodename:ger})', example: 'Ein Traum wird wahr' },
+  { token: '{eng-episodename}', key: 'eng-episodename', category: 'localized', desc: 'English episode title (alias for {episodename:eng})', example: 'Living the Dream' },
   // Media / Probed telemetry
   { token: '{resolution}', key: 'resolution', category: 'media', desc: 'Video resolution (e.g. 1080p, 2160p)', example: '1080p' },
   { token: '{width}', key: 'width', category: 'media', desc: 'Video width in pixels (e.g. 1920)', example: '1920' },
@@ -39,28 +115,57 @@ export const TEMPLATE_TOKENS = Object.freeze([
   { token: '{lang}', key: 'lang', category: 'media', desc: 'Primary audio 3-letter ISO 639-2 code', example: 'deu' },
 ]);
 
-const KNOWN_BASE_KEYS = new Set(TEMPLATE_TOKENS.map((t) => t.key));
-const TOKEN_CATEGORY_BY_KEY = new Map(TEMPLATE_TOKENS.map((t) => [t.key, t.category]));
-const TOKEN_DESC_BY_KEY = new Map(TEMPLATE_TOKENS.map((t) => [t.key, t.desc]));
+const TOKEN_CATEGORY_BY_KEY = new Map();
+const TOKEN_DESC_BY_KEY = new Map();
+for (const t of TEMPLATE_TOKENS) {
+  if (!t.fmt && !TOKEN_CATEGORY_BY_KEY.has(t.key)) {
+    TOKEN_CATEGORY_BY_KEY.set(t.key, t.category);
+    TOKEN_DESC_BY_KEY.set(t.key, t.desc);
+  }
+}
 
 const LOCALIZED_RE = /^([a-z]{2,3})-(name|showname|episodename)$/i;
 
-const LANG_ALIAS = {
-  de: 'ger',
-  deu: 'ger',
-  ger: 'ger',
-  en: 'eng',
-  eng: 'eng',
-  fr: 'fra',
-  fre: 'fra',
-  fra: 'fra',
-  es: 'spa',
-  spa: 'spa',
-  ja: 'jpn',
-  jpn: 'jpn',
-  it: 'ita',
-  ita: 'ita',
-};
+export function parseFieldModifier(rawKey, rawFmt) {
+  const key = String(rawKey || '').toLowerCase();
+  const fmt = String(rawFmt || '').trim();
+  if (!fmt) return { valid: true, kind: 'none', padWidth: 0, lang: null, maxLen: null };
+
+  if (NUMERIC_FIELDS.has(key)) {
+    if (/^0+$/.test(fmt)) {
+      return { valid: true, kind: 'numeric', padWidth: fmt.length, lang: null, maxLen: null };
+    }
+    return { valid: false, error: `Numeric field "${key}" expects zero-padding like :00 or :0000` };
+  }
+
+  const parts = fmt.split(',').map((s) => s.trim()).filter(Boolean);
+  if (parts.length === 0 || parts.length > 2) {
+    return { valid: false, error: `Invalid modifier ":${fmt}"` };
+  }
+  let lang = null;
+  let maxLen = null;
+  for (const part of parts) {
+    if (/^[1-9]\d*$/.test(part)) {
+      if (maxLen !== null) return { valid: false, error: `Duplicate length modifier "${part}"` };
+      maxLen = parseInt(part, 10);
+    } else if (/^[a-z]{2,3}$/i.test(part)) {
+      if (lang !== null) return { valid: false, error: `Duplicate language modifier "${part}"` };
+      lang = part.toLowerCase();
+    } else {
+      return { valid: false, error: `Invalid text modifier "${part}" (use language alias and/or max length)` };
+    }
+  }
+  return { valid: true, kind: 'text', padWidth: 0, lang, maxLen };
+}
+
+export function truncateWithEllipsis(text, maxLen) {
+  const s = String(text ?? '');
+  const limit = Number(maxLen);
+  if (!Number.isInteger(limit) || limit <= 0 || s.length <= limit) return s;
+  if (limit === 1) return s.slice(0, 1);
+  const head = s.slice(0, limit - 1).replace(/[\s,]+$/, '');
+  return `${head}…`;
+}
 
 export const BUILTIN_TEMPLATE_PRESETS = Object.freeze([
   {
@@ -68,31 +173,31 @@ export const BUILTIN_TEMPLATE_PRESETS = Object.freeze([
     name: 'Bilingual DE/EN (Movie + Show)',
     builtin: true,
     movie: {
-      filename: '{name} ({year}).{ext}',
-      containerTitle: '{name} ({year})',
+      filename: '{name} ({year:0000}).{ext}',
+      containerTitle: '{name} ({year:0000})',
       videoTitle: '{name}',
       videoLanguage: 'deu',
       audioRules: [
-        { language: 'deu', title: '{ger-name}' },
-        { language: 'eng', title: '{eng-name}' },
+        { language: 'deu', title: '{name:ger}' },
+        { language: 'eng', title: '{name:us}' },
       ],
       subtitleRules: [
-        { language: 'deu', title: '{ger-name} (DE)' },
-        { language: 'eng', title: '{eng-name} (EN)' },
+        { language: 'deu', title: '{name:ger} (DE)' },
+        { language: 'eng', title: '{name:us} (EN)' },
       ],
     },
     show: {
       filename: '{showname} - S{season:00}E{episode:00}.{ext}',
-      containerTitle: '{showname} - S{season:00}E{episode:00} - {episodename}',
+      containerTitle: '{showname} - S{season:00}E{episode:00} - {episodename:30}',
       videoTitle: '{showname} - S{season:00}E{episode:00}',
       videoLanguage: 'deu',
       audioRules: [
-        { language: 'deu', title: '{ger-episodename}' },
-        { language: 'eng', title: '{eng-episodename}' },
+        { language: 'deu', title: '{episodename:ger}' },
+        { language: 'eng', title: '{episodename:us}' },
       ],
       subtitleRules: [
-        { language: 'deu', title: '{ger-episodename} (DE)' },
-        { language: 'eng', title: '{eng-episodename} (EN)' },
+        { language: 'deu', title: '{episodename:ger} (DE)' },
+        { language: 'eng', title: '{episodename:us} (EN)' },
       ],
     },
   },
@@ -101,13 +206,13 @@ export const BUILTIN_TEMPLATE_PRESETS = Object.freeze([
     name: 'Plex / Jellyfin Library',
     builtin: true,
     movie: {
-      filename: '{name} ({year}) [{resolution}].{ext}',
-      containerTitle: '{name} ({year})',
+      filename: '{name} ({year:0000}) [{resolution}].{ext}',
+      containerTitle: '{name} ({year:0000})',
       videoTitle: '{name} [{resolution} {vcodec}]',
       videoLanguage: 'eng',
       audioRules: [
-        { language: 'eng', title: '{eng-name} ({acodec} {channels})' },
-        { language: 'deu', title: '{ger-name} ({acodec} {channels})' },
+        { language: 'eng', title: '{name:us} ({acodec} {channels})' },
+        { language: 'deu', title: '{name:ger} ({acodec} {channels})' },
       ],
       subtitleRules: [
         { language: 'eng', title: 'English' },
@@ -115,13 +220,13 @@ export const BUILTIN_TEMPLATE_PRESETS = Object.freeze([
       ],
     },
     show: {
-      filename: '{showname} - S{season:00}E{episode:00} - {episodename}.{ext}',
+      filename: '{showname} - S{season:00}E{episode:00} - {episodename:35}.{ext}',
       containerTitle: '{showname} - S{season:00}E{episode:00} - {episodename}',
       videoTitle: '{showname} S{season:00}E{episode:00} [{resolution}]',
       videoLanguage: 'eng',
       audioRules: [
-        { language: 'eng', title: '{eng-episodename}' },
-        { language: 'deu', title: '{ger-episodename}' },
+        { language: 'eng', title: '{episodename:us}' },
+        { language: 'deu', title: '{episodename:ger}' },
       ],
       subtitleRules: [
         { language: 'eng', title: 'English' },
@@ -134,8 +239,8 @@ export const BUILTIN_TEMPLATE_PRESETS = Object.freeze([
     name: 'Technical Codec / Channels',
     builtin: true,
     movie: {
-      filename: '{name} ({year}) ({vcodec}).{channels}.{ext}',
-      containerTitle: '{name} ({year})',
+      filename: '{name} ({year:0000}) ({vcodec}).{channels}.{ext}',
+      containerTitle: '{name} ({year:0000})',
       videoTitle: '{name} ({vcodec})',
       videoLanguage: '',
       audioRules: [
@@ -150,8 +255,8 @@ export const BUILTIN_TEMPLATE_PRESETS = Object.freeze([
       videoTitle: '{showname} {season}x{episode:00} ({vcodec})',
       videoLanguage: '',
       audioRules: [
-        { language: 'deu', title: '{ger-episodename} ({acodec} {channels})' },
-        { language: 'eng', title: '{eng-episodename} ({acodec} {channels})' },
+        { language: 'deu', title: '{episodename:ger} ({acodec} {channels})' },
+        { language: 'eng', title: '{episodename:us} ({acodec} {channels})' },
       ],
       subtitleRules: [],
     },
@@ -191,8 +296,8 @@ export const DEMO_TEMPLATE_SAMPLES = Object.freeze([
     season: 4,
     episode: 1,
     episodename: 'Living the Dream',
-    titles: { eng: 'Dexter', ger: 'Dexter', deu: 'Dexter' },
-    episodeTitles: { eng: 'Living the Dream', ger: 'Ein Traum wird wahr', deu: 'Ein Traum wird wahr' },
+    titles: { eng: 'Dexter', us: 'Dexter', ger: 'Dexter', deu: 'Dexter' },
+    episodeTitles: { eng: 'Living the Dream', us: 'Living the Dream', ger: 'Ein Traum wird wahr', deu: 'Ein Traum wird wahr' },
     resolution: '1080p',
     width: 1920,
     height: 1080,
@@ -216,7 +321,7 @@ export const DEMO_TEMPLATE_SAMPLES = Object.freeze([
     season: null,
     episode: null,
     episodename: '',
-    titles: { eng: 'Die Hard', ger: 'Stirb langsam', deu: 'Stirb langsam', fra: 'Piège de cristal', spa: 'Jungla de cristal' },
+    titles: { eng: 'Die Hard', us: 'Die Hard', ger: 'Stirb langsam', deu: 'Stirb langsam', fra: 'Piège de cristal', spa: 'Jungla de cristal', jpn: 'ダイ・ハード' },
     episodeTitles: {},
     resolution: '2160p',
     width: 3840,
@@ -281,27 +386,39 @@ export function renderTemplate(template, ctx = {}, { forFilename = false, now = 
     ext,
   };
 
+  const resolveLocalizedField = (field, langCode, fallback) => {
+    if (field === 'episodename') {
+      return lookupLocalized(ctx.episodeTitles, langCode, fallback || episodename || name);
+    }
+    return lookupLocalized(ctx.titles, langCode, fallback);
+  };
+
   const resolveKey = (rawKey, fmt) => {
     const key = String(rawKey || '').toLowerCase();
+    const mod = parseFieldModifier(key, fmt);
     let val = values[key];
     if (val === undefined) {
       const lm = LOCALIZED_RE.exec(key);
       if (lm) {
         const [, langCode, field] = lm;
-        if (field === 'episodename') {
-          val = lookupLocalized(ctx.episodeTitles, langCode, episodename || name);
-        } else if (field === 'showname') {
-          val = lookupLocalized(ctx.titles, langCode, showname);
-        } else {
-          val = lookupLocalized(ctx.titles, langCode, name);
-        }
+        val = resolveLocalizedField(field, langCode, field === 'showname' ? showname : (field === 'episodename' ? (episodename || name) : name));
       }
+    } else if (mod.valid && mod.kind === 'text' && mod.lang && LOCALIZABLE_TEXT_FIELDS.has(key)) {
+      const targetField = key === 'show' ? 'showname' : key;
+      val = resolveLocalizedField(targetField, mod.lang, String(val));
     }
+
     if (val === undefined || val === null || val === '') return '';
-    if (fmt && /^0+$/.test(fmt) && Number.isFinite(Number(val))) {
-      return String(val).padStart(fmt.length, '0');
+
+    if (mod.valid && mod.kind === 'numeric' && mod.padWidth > 0 && Number.isFinite(Number(val))) {
+      return String(Math.trunc(Number(val))).padStart(mod.padWidth, '0');
     }
-    return String(val);
+
+    let strVal = String(val);
+    if (mod.valid && mod.kind === 'text' && mod.maxLen) {
+      strVal = truncateWithEllipsis(strVal, mod.maxLen);
+    }
+    return strVal;
   };
 
   let base = String(template || '');
@@ -398,6 +515,7 @@ export function tokenizeTemplate(template = '') {
     }
     const raw = m[0];
     const key = m[1].toLowerCase();
+    const fmt = m[2] || '';
     let category = TOKEN_CATEGORY_BY_KEY.get(key) || null;
     let desc = TOKEN_DESC_BY_KEY.get(key) || '';
     if (!category && LOCALIZED_RE.test(key)) {
@@ -408,8 +526,27 @@ export function tokenizeTemplate(template = '') {
     if (!category) {
       category = 'invalid';
       desc = `Unknown token ${raw}`;
+    } else if (fmt) {
+      const mod = parseFieldModifier(key, fmt);
+      if (!mod.valid) {
+        category = 'invalid';
+        desc = mod.error;
+      } else if (mod.kind === 'numeric') {
+        desc = `${desc} — zero-padded to ${mod.padWidth} digits`;
+      } else if (mod.kind === 'text') {
+        const modNotes = [];
+        if (mod.lang) {
+          category = 'localized';
+          const lbl = LANG_LABEL[mod.lang] || mod.lang.toUpperCase();
+          modNotes.push(`${lbl} title alias`);
+        }
+        if (mod.maxLen) {
+          modNotes.push(`max ${mod.maxLen} chars (ellipsis …)`);
+        }
+        if (modNotes.length > 0) desc = `${desc} — ${modNotes.join(', ')}`;
+      }
     }
-    out.push({ type: 'token', raw, key, fmt: m[2] || '', category, desc });
+    out.push({ type: 'token', raw, key, fmt, category, desc });
     last = re.lastIndex;
   }
   if (last < src.length) {
@@ -418,7 +555,93 @@ export function tokenizeTemplate(template = '') {
   return out;
 }
 
-export function getAutocompleteTokens(text = '', cursorPos = text.length) {
+function buildModifierSuggestions(key, afterColon, sampleCtx) {
+  const baseCat = TOKEN_CATEGORY_BY_KEY.get(key) || 'core';
+  const ctx = sampleCtx || DEMO_TEMPLATE_SAMPLES[0];
+  const makeExample = (tok) => renderTemplate(tok, ctx, { forFilename: false }) || tok;
+
+  if (NUMERIC_FIELDS.has(key)) {
+    const pads = key === 'year'
+      ? [
+          { fmt: '0000', desc: '4-digit zero-padded year' },
+          { fmt: '00', desc: '2-digit padded year' },
+        ]
+      : key === 'width' || key === 'height'
+        ? [
+            { fmt: '0000', desc: '4-digit padded pixels' },
+          ]
+        : [
+            { fmt: '00', desc: `2-digit zero-padded ${key}` },
+            { fmt: '000', desc: `3-digit zero-padded ${key}` },
+            { fmt: '0000', desc: `4-digit zero-padded ${key}` },
+          ];
+    const q = afterColon.toLowerCase();
+    return pads
+      .filter((p) => !q || p.fmt.startsWith(q))
+      .map((p) => {
+        const token = `{${key}:${p.fmt}}`;
+        return { token, key, fmt: p.fmt, category: baseCat, desc: p.desc, example: makeExample(token) };
+      });
+  }
+
+  const isLocalizable = LOCALIZABLE_TEXT_FIELDS.has(key);
+  const commaIdx = afterColon.indexOf(',');
+  if (commaIdx >= 0) {
+    const first = afterColon.slice(0, commaIdx).trim().toLowerCase();
+    const rest = afterColon.slice(commaIdx + 1).trim().toLowerCase();
+    const lengths = ['10', '15', '20', '25', '30', '40'];
+    return lengths
+      .filter((len) => !rest || len.startsWith(rest))
+      .map((len) => {
+        const fmt = `${first},${len}`;
+        const token = `{${key}:${fmt}}`;
+        const lbl = LANG_LABEL[first] || first.toUpperCase();
+        return {
+          token,
+          key,
+          fmt,
+          category: /^[a-z]{2,3}$/i.test(first) ? 'localized' : baseCat,
+          desc: `${lbl} alias, max ${len} chars with ellipsis (…)`,
+          example: makeExample(token),
+        };
+      });
+  }
+
+  const q = afterColon.trim().toLowerCase();
+  const candidates = [];
+  if (isLocalizable) {
+    for (const [code, label] of [
+      ['ger', 'German title alias'],
+      ['eng', 'English title alias'],
+      ['us', 'US title alias'],
+      ['uk', 'UK title alias'],
+      ['fra', 'French title alias'],
+      ['spa', 'Spanish title alias'],
+      ['jpn', 'Japanese title alias'],
+      ['ita', 'Italian title alias'],
+    ]) {
+      candidates.push({ fmt: code, category: 'localized', desc: label });
+    }
+    candidates.push(
+      { fmt: 'ger,15', category: 'localized', desc: 'German alias, max 15 chars (…)' },
+      { fmt: 'us,15', category: 'localized', desc: 'US alias, max 15 chars (…)' },
+      { fmt: 'ger,25', category: 'localized', desc: 'German alias, max 25 chars (…)' },
+      { fmt: 'us,25', category: 'localized', desc: 'US alias, max 25 chars (…)' },
+    );
+  }
+  for (const len of ['15', '20', '30', '40']) {
+    candidates.push({ fmt: len, category: baseCat, desc: `Shorten to max ${len} chars with ellipsis (…)` });
+  }
+
+  return candidates
+    .filter((c) => !q || c.fmt.includes(q) || c.desc.toLowerCase().includes(q))
+    .map((c) => {
+      const token = `{${key}:${c.fmt}}`;
+      return { token, key, fmt: c.fmt, category: c.category, desc: c.desc, example: makeExample(token) };
+    });
+}
+
+export function getAutocompleteTokens(text = '', cursorPos = text.length, sampleCtx = null) {
   const src = String(text || '');
   const pos = Math.max(0, Math.min(src.length, Number(cursorPos) || 0));
   const before = src.slice(0, pos);
@@ -427,12 +650,33 @@ export function getAutocompleteTokens(text = '', cursorPos = text.length) {
   const closeIdx = before.lastIndexOf('}');
   if (closeIdx > openIdx) return { active: false, replaceStart: -1, replaceEnd: pos, query: '', items: [] };
 
-  const query = before.slice(openIdx + 1).toLowerCase();
-  const items = TEMPLATE_TOKENS.filter((t) =>
-    t.token.toLowerCase().includes(query)
-    || t.key.toLowerCase().includes(query)
-    || t.desc.toLowerCase().includes(query),
-  );
+  const inside = before.slice(openIdx + 1);
+  const colonIdx = inside.indexOf(':');
+  if (colonIdx > 0) {
+    const key = inside.slice(0, colonIdx).toLowerCase();
+    if (TOKEN_CATEGORY_BY_KEY.has(key) || LOCALIZED_RE.test(key)) {
+      const afterColon = inside.slice(colonIdx + 1);
+      const items = buildModifierSuggestions(key, afterColon, sampleCtx);
+      return {
+        active: items.length > 0,
+        replaceStart: openIdx,
+        replaceEnd: pos,
+        query: inside.toLowerCase(),
+        items,
+      };
+    }
+  }
+
+  const query = inside.toLowerCase();
+  const items = TEMPLATE_TOKENS
+    .filter((t) =>
+      t.token.toLowerCase().includes(query)
+      || t.key.toLowerCase().includes(query)
+      || t.desc.toLowerCase().includes(query),
+    )
+    .map((t) => (sampleCtx
+      ? { ...t, example: renderTemplate(t.token, sampleCtx, { forFilename: false }) || t.example }
+      : t));
   return {
     active: items.length > 0,
     replaceStart: openIdx,

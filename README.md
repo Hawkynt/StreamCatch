@@ -41,26 +41,29 @@ third-party cloud relays.
   (including RFC 8216 `AES-128` clear-key transport encryption), static and dynamic MPEG-DASH, and
   optional `yt-dlp` extraction for adaptive non-DRM sites such as YouTube. Live recordings stream
   continuously until **Stop & Save** (or stream end) and mux directly to disk.
-- **First-block `ffprobe` telemetry** — as soon as the first segment or byte range arrives, the
-  companion probes it with `ffprobe` to surface real codecs (`HEVC`, `AV1`, `H264`, `EAC3`, `AAC`,
-  `OPUS`), bitrate, channels (`5.1`, `2.0`), resolution and framerate directly in the live download
-  queue and for codec/bitrate/channel filter rules.
-- **Multi-container muxing & exact track picking** — remux selected video, multiple audio tracks and
-  multiple subtitle tracks directly into **MKV**, **MP4**, **WebM**, **MOV**, **AVI**, **TS** or
-  **FLV** (with automatic codec transcode fallback when stream copy is incompatible). Every video,
-  audio and subtitle track has a flag + 3-letter ISO 639-2 language picker and editable MKV/MP4
-  stream name.
+- **First-block `ffprobe` telemetry & internal-stream filtering** — probes the first segment or a
+  bounded byte range (`Range: bytes=0-524287`) with `ffprobe` both automatically when domain/global
+  filters depend on internal stream properties (codecs, bitrate, audio channels, duration, track
+  counts) and as soon as the first block of any download arrives, surfacing `HEVC`, `AV1`, `H264`,
+  `EAC3`, `AAC`, `OPUS`, bitrate, channels (`5.1`, `2.0`), resolution and framerate live.
+- **Multi-container muxing, exact track picking & live metadata editing** — remux selected video,
+  multiple audio tracks and multiple subtitle tracks directly into **MKV**, **MP4**, **WebM**,
+  **MOV**, **AVI**, **TS** or **FLV** (with automatic codec transcode fallback when stream copy is
+  incompatible). Every video, audio and subtitle track has a flag + 3-letter ISO 639-2 language
+  picker and editable MKV/MP4 stream name — and queued or running downloads expose retrieved
+  metadata and remain live-editable right up until muxing begins.
 - **Metadata cleaning, source URL embedding & cover art thumbnails** — strips dirty container/stream
   tags (`-map_metadata -1`), sets clean container & stream titles, embeds the originating page URL
   (`purl` + `comment`), and attaches thumbnails either fetched from the website (`<video poster>`,
   `og:image`, JSON-LD) or generated via FFmpeg frame capture (embedded cover art in MKV/MP4/MOV plus
   optional `.jpg` sidecar).
 - **Movie / Show metadata lookup & Interactive Template Builder** — queries open public metadata APIs
-  (TVmaze, IMDb suggest, Wikidata) to distinguish Movies vs. TV Episodes and pull localized titles
-  (`{ger-name}`, `{eng-name}`, `{ger-episodename}`, `{eng-episodename}`). Includes a syntax-colored
-  **Template Builder** with `{` live autocomplete, hover tooltips, built-in and custom user presets
-  (naming the output file, video stream, audio tracks #1/#2 and subtitles differently for Movies vs.
-  Shows), and live preview against recently fetched videos.
+  (TVmaze, IMDb suggest, Wikidata) to distinguish Movies vs. TV Episodes and pull localized titles.
+  Supports numeric zero-padding (`{year:0000}`, `{episode:00}`), language/region aliases
+  (`{name:ger}`, `{episodename:us}`), and ellipsis truncation (`{name:15}`, `{name:us,15}`). Includes
+  a syntax-colored **Template Builder** with context-aware `{` and `:` live autocomplete + rendered
+  samples, hover tooltips, built-in and custom user presets (global or bound per domain), and live
+  preview against recently fetched videos.
 - **Master-detail per-domain filters & opt-in auto-download** — selectable rule grid with search,
   one-click **Clone to domain…**, right-click *"Filter domain to similar items only"*, audio track
   count rules (`none (0)`, `exact N`, `at least N`, `at most N`, `range`), resolution/codec/bitrate/
@@ -130,9 +133,13 @@ python3 companion/streamcatch.py status
 
 ## 🖼️ Screenshots
 
-| Toolbar popup | Track picker & downloads | Domain filters & template builder |
-|---|---|---|
-| ![The toolbar popup](screenshots/popup.png) | ![The track picker and download manager](screenshots/manager.png) | ![Per-domain filter rules](screenshots/filters.png) |
+| Toolbar popup | Track picker & downloads |
+|---|---|
+| ![The toolbar popup](screenshots/popup.png) | ![The track picker and download manager](screenshots/manager.png) |
+
+| Per-domain filter rules | Interactive Template Builder |
+|---|---|
+| ![Per-domain filter rules](screenshots/filters.png) | ![Interactive Template Builder](screenshots/template-builder.png) |
 
 ## 🏗️ Architecture
 
@@ -254,7 +261,7 @@ All fields, rules and wire endpoints are specified in [docs/SPEC.md](docs/SPEC.m
 ## 🛠️ Building & Testing
 
 ```bash
-npm test                 # 60 node:test + 19 Python unittest cases (Node 22+, Python 3.9+, FFmpeg)
+npm test                 # 66 node:test + 22 Python unittest cases (Node 22+, Python 3.9+, FFmpeg)
 node tools/build.mjs     # dist/: unpacked Chromium & Firefox builds, CRX, ZIP, XPI, companion
 bash tools/screenshots.sh # regenerate screenshots/*.png via headless Firefox
 ```

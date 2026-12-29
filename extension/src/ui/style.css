@@ -636,11 +636,16 @@ table.rules.selectable tbody tr.selected {
   display: flex;
   align-items: center;
   gap: 6px;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+}
+.stream-rule-row .lang-select {
+  max-width: 138px;
+  flex: 0 1 138px;
 }
 .stream-rule-row input[type="text"] {
   flex: 1;
-  min-width: 160px;
+  min-width: 100px;
+  width: 100%;
 }
 .preview-grid {
   display: grid;
