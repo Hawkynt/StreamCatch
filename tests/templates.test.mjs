@@ -213,13 +213,30 @@ test('resolveStreamMetadataPlan sets domain default audio/video languages and lo
   });
 
   assert.equal(plan.videoLanguage, 'deu');
-  assert.equal(plan.filename, 'Dexter - S4E01');
+  assert.equal(plan.filename, 'Dexter - S04E01');
   assert.equal(plan.videoTitle, 'Dexter - S04E01');
   assert.equal(plan.containerTitle, 'Dexter - S04E01 - Ein Traum wird wahr');
   assert.equal(plan.audioTracks[0].language, 'deu');
   assert.equal(plan.audioTracks[0].title, 'Ein Traum wird wahr');
   assert.equal(plan.audioTracks[1].language, 'eng');
   assert.equal(plan.audioTracks[1].title, 'Living the Dream');
+
+  // Active global preset with {Showname} - S{season:00}E{episode:00} overrides fallback global filenameTemplate
+  const presetPlan = resolveStreamMetadataPlan({
+    resolvedMeta: { ...dexterMeta, season: 3, episode: 5 },
+    preset: {
+      id: 'user-custom',
+      show: { filename: '{Showname} - S{season:00}E{episode:00}' },
+      movie: { filename: '{name} ({year:0000})' },
+    },
+    domainRule: {},
+    settings: { filenameTemplate: '{show} - S{season}E{episode:00}.{ext}' },
+    audioTracks: [],
+    subtitleTracks: [],
+    fallbackFilename: 'Dexter 3x05',
+    container: 'mkv',
+  });
+  assert.equal(presetPlan.filename, 'Dexter - S03E05');
 
   // Muxed-audio stream (no separate audioTracks) sets videoAudioLanguage & videoAudioTitle from domain language
   const muxedPlan = resolveStreamMetadataPlan({

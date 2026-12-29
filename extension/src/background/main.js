@@ -47,7 +47,7 @@ const DEFAULT_SETTINGS = {
   defaultMetadataComment: '',
   defaultThumbnailMode: 'none',
   defaultThumbnailSaveSidecar: false,
-  defaultPresetId: '',
+  defaultPresetId: 'bilingual-de-en',
   enableMetadataLookup: true,
   enableBuiltinJsonLd: true,
   userPresets: [],
@@ -75,6 +75,31 @@ function applyUserAgentPolicy(headers, settings) {
   });
   if (effectiveUA) out['User-Agent'] = effectiveUA;
   return out;
+}
+
+function buildTemplateSpec({ effective = {}, settings = {}, prefs = {}, domain = '', overrideAudioLangs = null } = {}) {
+  const activePresetId = effective?.templatePresetId || settings?.defaultPresetId || '';
+  const activePreset = activePresetId ? resolvePresetById(activePresetId, settings?.userPresets || []) : null;
+  const audioLangs = (Array.isArray(overrideAudioLangs) && overrideAudioLangs.length > 0)
+    ? overrideAudioLangs
+    : ((Array.isArray(effective?.defaultAudioLanguages) && effective.defaultAudioLanguages.length > 0)
+      ? effective.defaultAudioLanguages
+      : (Array.isArray(settings?.defaultAudioLanguages) ? settings.defaultAudioLanguages : []));
+  return {
+    activePreset,
+    templateSpec: {
+      domain: domain || '',
+      domainFilenameTemplate: effective?.filenameTemplate || '',
+      globalFilenameTemplate: (settings?.filenameTemplate && settings.filenameTemplate !== '{title}') ? settings.filenameTemplate : '',
+      defaultVideoLanguage: effective?.defaultVideoLanguage || settings?.defaultVideoLanguage || '',
+      defaultAudioLanguages: audioLangs,
+      defaultSubtitleLanguages: (Array.isArray(effective?.defaultSubtitleLanguages) && effective.defaultSubtitleLanguages.length > 0)
+        ? effective.defaultSubtitleLanguages
+        : (Array.isArray(settings?.defaultSubtitleLanguages) ? settings.defaultSubtitleLanguages : []),
+      preferredAudioLanguages: prefs?.preferredAudioLanguages || [],
+      ...(activePreset ? { movie: activePreset.movie, show: activePreset.show } : {}),
+    },
+  };
 }
 
 const tabStreams = new Map(); // tabId -> Map<normalizedUrl, candidate>
@@ -678,8 +703,12 @@ async function maybeAutoDownload(tabId, normUrl) {
     });
 
     const resolvedThumbUrl = finalCtx.pageMeta?.thumbnailUrl || '';
-    const activePresetId = effective.templatePresetId || settings.defaultPresetId || '';
-    const activePreset = activePresetId ? resolvePresetById(activePresetId, settings.userPresets || []) : null;
+    const { activePreset, templateSpec } = buildTemplateSpec({
+      effective,
+      settings,
+      prefs,
+      domain: finalCtx.domain || host,
+    });
 
     // Apply local default languages & initial template immediately so the download starts right away
     // into a temporary staging file while companion resolves online metadata & first-block ffprobe in parallel.
@@ -707,20 +736,6 @@ async function maybeAutoDownload(tabId, normUrl) {
     const videoAudioTitle = plan.videoAudioTitle;
     const finalAudio = plan.audioTracks;
     const finalSubs = plan.subtitleTracks;
-
-    const templateSpec = {
-      domain: finalCtx.domain || host,
-      filenameTemplate: effective.filenameTemplate || (settings.filenameTemplate && settings.filenameTemplate !== '{title}' ? settings.filenameTemplate : ''),
-      defaultVideoLanguage: effective.defaultVideoLanguage || settings.defaultVideoLanguage || '',
-      defaultAudioLanguages: (Array.isArray(effective.defaultAudioLanguages) && effective.defaultAudioLanguages.length > 0)
-        ? effective.defaultAudioLanguages
-        : (Array.isArray(settings.defaultAudioLanguages) ? settings.defaultAudioLanguages : []),
-      defaultSubtitleLanguages: (Array.isArray(effective.defaultSubtitleLanguages) && effective.defaultSubtitleLanguages.length > 0)
-        ? effective.defaultSubtitleLanguages
-        : (Array.isArray(settings.defaultSubtitleLanguages) ? settings.defaultSubtitleLanguages : []),
-      preferredAudioLanguages: prefs.preferredAudioLanguages || [],
-      ...(activePreset ? { movie: activePreset.movie, show: activePreset.show } : {}),
-    };
 
     const metadataQuery = {
       title: finalCtx.pageMeta?.videoTitle || finalCtx.pageMeta?.ogTitle || finalCtx.tabTitle || filename,
@@ -1331,24 +1346,52 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       }
 
       case 'startDownload': {
-        const settings = await getSettings();
+        const [settings, filterCfg] = await Promise.all([getSettings(), getFilterConfig()]);
         let tabFav = msg.job?.faviconUrl || '';
         let tabPageHost = msg.job?.pageHost || '';
-        if ((!tabFav || !tabPageHost) && Number.isInteger(msg.tabId)) {
+        let tabUrl = msg.job?.metadata?.sourceUrl || '';
+        let tabTitle = '';
+        if (Number.isInteger(msg.tabId)) {
           try {
             const t = await api.tabs.get(msg.tabId);
             if (!tabFav && t?.favIconUrl) tabFav = t.favIconUrl;
             if (!tabPageHost && t?.url) tabPageHost = tabHost(t.url);
+            if (!tabUrl && t?.url) tabUrl = t.url;
+            if (t?.title) tabTitle = t.title;
           } catch {
             // ignore
           }
         }
         const refHost = tabHost(msg.job?.headers?.Referer || msg.job?.headers?.Origin || '');
+        const effectiveHost = tabPageHost || refHost || tabHost(msg.job?.sourceUrl || '');
+        const effective = resolveEffectiveFilter(effectiveHost, filterCfg);
+        const prefs = {
+          ...DEFAULT_PREFERENCES,
+          ...(settings.preferences || {}),
+          ...(Array.isArray(effective.preferredAudioLanguages) && effective.preferredAudioLanguages.length
+            ? { preferredAudioLanguages: effective.preferredAudioLanguages }
+            : {}),
+        };
+        const { templateSpec } = buildTemplateSpec({
+          effective,
+          settings,
+          prefs,
+          domain: effectiveHost,
+        });
+        const wantLookup = settings.enableMetadataLookup !== false && !msg.job?.resolvedMeta && !msg.job?.metadataQuery;
         const payload = {
           ...msg.job,
           ...(tabFav ? { faviconUrl: tabFav } : {}),
           ...(tabPageHost ? { pageHost: tabPageHost } : {}),
           ...(refHost && !msg.job?.hosterHost ? { hosterHost: refHost } : {}),
+          ...(!msg.job?.templateSpec ? { templateSpec } : {}),
+          ...(wantLookup ? {
+            metadataQuery: {
+              title: tabTitle || msg.job?.filename || '',
+              pageUrl: tabUrl || '',
+              online: true,
+            },
+          } : {}),
           headers: applyUserAgentPolicy(msg.job?.headers, settings),
         };
         const check = validateDownloadJob(payload);
@@ -1766,8 +1809,13 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           template: eff.filenameTemplate || settings.filenameTemplate,
         });
 
-        const presetId = eff.templatePresetId || settings.defaultPresetId || '';
-        const preset = presetId ? resolvePresetById(presetId, settings.userPresets || []) : null;
+        const { activePreset: preset, templateSpec } = buildTemplateSpec({
+          effective: eff,
+          settings,
+          prefs,
+          domain: pageHost,
+          overrideAudioLangs: item.language ? [item.language] : null,
+        });
         const baseMeta = {
           kind: epMeta.season != null && epMeta.episode != null ? 'show' : (epMeta.kind === 'movie' ? 'movie' : 'show'),
           name: epMeta.title || fallbackName,
@@ -1779,18 +1827,15 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           posterUrl: epMeta.posterUrl || '',
         };
         const streamPlan = resolveStreamMetadataPlan({
+          resolvedMeta: baseMeta,
           preset,
-          meta: baseMeta,
+          domainRule: item.language ? { ...eff, defaultAudioLanguages: [item.language] } : eff,
+          settings,
           audioTracks: pickedAudio,
           subtitleTracks: pickedSubs,
           domain: pageHost,
           container,
-          defaultVideoLanguage: eff.defaultVideoLanguage || settings.defaultVideoLanguage || '',
-          defaultAudioLanguages: (item.language ? [item.language] : null)
-            || (Array.isArray(eff.defaultAudioLanguages) && eff.defaultAudioLanguages.length ? eff.defaultAudioLanguages : settings.defaultAudioLanguages || []),
-          defaultSubtitleLanguages: settings.defaultSubtitleLanguages || [],
           fallbackFilename: fallbackName,
-          defaultVideoTitle: settings.defaultVideoTitle || '',
         });
 
         const refHost = tabHost(headers.Referer || headers.Origin || '');
@@ -1815,6 +1860,7 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           ...(streamPlan.videoLanguage ? { videoLanguage: streamPlan.videoLanguage } : {}),
           ...(streamPlan.videoAudioLanguage ? { videoAudioLanguage: streamPlan.videoAudioLanguage } : {}),
           ...(streamPlan.videoAudioTitle ? { videoAudioTitle: streamPlan.videoAudioTitle } : {}),
+          templateSpec,
           metadata: {
             stripExisting: settings.stripMetadata !== false,
             title: streamPlan.containerTitle || streamPlan.filename || fallbackName,
@@ -1830,10 +1876,6 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
                 : (epMeta.title || fallbackName),
               pageUrl: item.pageUrl || '',
               online: true,
-              ...(preset ? { preset } : {}),
-              defaultVideoLanguage: eff.defaultVideoLanguage || settings.defaultVideoLanguage || '',
-              defaultAudioLanguages: (item.language ? [item.language] : null)
-                || (Array.isArray(eff.defaultAudioLanguages) && eff.defaultAudioLanguages.length ? eff.defaultAudioLanguages : settings.defaultAudioLanguages || []),
             },
           } : {}),
         };

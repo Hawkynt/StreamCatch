@@ -1468,8 +1468,11 @@ document.getElementById('tb-save-as-confirm').addEventListener('click', async ()
   prefs.userPresets = [...(prefs.userPresets || []).filter((p) => p.id !== id), copy];
   activePresetId = id;
   editingPresetDraft = structuredClone(copy);
+  if (!prefs.defaultPresetId || document.getElementById('tb-set-default')?.checked) {
+    prefs.defaultPresetId = id;
+  }
   document.getElementById('tb-save-as-bar').classList.add('hidden');
-  await persistUserPresets(`Created user preset "${name}".`);
+  await persistUserPresets(`Created user preset "${name}"${prefs.defaultPresetId === id ? ' and set as global default' : ''}.`);
 });
 document.getElementById('tb-save-preset-btn').addEventListener('click', async () => {
   const existing = resolvePresetById(activePresetId, prefs.userPresets || []);
@@ -1496,6 +1499,14 @@ document.getElementById('pref-clean').addEventListener('change', updateTemplateP
 document.getElementById('pref-container').addEventListener('change', updateTemplatePreview);
 
 document.getElementById('save-prefs').addEventListener('click', async () => {
+  const existingPreset = resolvePresetById(activePresetId, prefs.userPresets || []);
+  if (existingPreset && !existingPreset.builtin && editingPresetDraft?.id === existingPreset.id) {
+    const flushed = { ...structuredClone(editingPresetDraft), builtin: false };
+    prefs.userPresets = (prefs.userPresets || []).map((p) => (p.id === flushed.id ? flushed : p));
+  }
+  if (document.getElementById('tb-set-default')?.checked && activePresetId) {
+    prefs.defaultPresetId = activePresetId;
+  }
   const parseConn = (id) => {
     const s = document.getElementById(id).value.trim().toLowerCase();
     if (!s || s === 'auto') return 'auto';

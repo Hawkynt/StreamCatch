@@ -2179,9 +2179,46 @@ class CompanionTests(unittest.TestCase):
             app._recompute_job_metadata_locked(job_id)
             updated = dict(app._jobs[job_id])
 
-        self.assertEqual(updated["filename"], "Dexter - S5E04")
+        self.assertEqual(updated["filename"], "Dexter - S05E04")
         self.assertEqual(updated["videoAudioLanguage"], "deu")
         self.assertEqual(updated["videoAudioTitle"], "Der Mörder und das Biest")
+
+        # Global preset branch.filename ({Showname} - S{season:00}E{episode:00}) MUST beat globalFilenameTemplate fallback,
+        # while an explicit domainFilenameTemplate still overrides the preset.
+        job_id2 = "ep_preset_prec"
+        payload2 = {
+            "filename": "Dexter S03E05",
+            "container": "mkv",
+            "metadata": {"stripExisting": True, "title": "Dexter S03E05"},
+            "templateSpec": {
+                "domain": "host.example",
+                "domainFilenameTemplate": "",
+                "globalFilenameTemplate": "{show} - S{season}E{episode:00}.{ext}",
+                "show": {"filename": "{Showname} - S{season:00}E{episode:00}"},
+            },
+            "resolvedMeta": {
+                "ok": True,
+                "kind": "show",
+                "name": "Dexter",
+                "showname": "Dexter",
+                "season": 3,
+                "episode": 5,
+                "episodename": "Turning Biminese",
+            },
+        }
+        with app._lock:
+            app._jobs[job_id2] = {"id": job_id2, "state": "downloading", "filename": payload2["filename"], "container": "mkv", "host": "host.example"}
+            app._job_payloads[job_id2] = payload2
+            app._job_user_edited[job_id2] = set()
+            app._recompute_job_metadata_locked(job_id2)
+            updated2 = dict(app._jobs[job_id2])
+        self.assertEqual(updated2["filename"], "Dexter - S03E05")
+
+        payload2["templateSpec"]["domainFilenameTemplate"] = "{show} {season:00}x{episode:00}"
+        with app._lock:
+            app._recompute_job_metadata_locked(job_id2)
+            updated3 = dict(app._jobs[job_id2])
+        self.assertEqual(updated3["filename"], "Dexter 03x05")
 
     def test_pause_and_resume_preserves_completed_segments_and_finishes_cleanly(self):
         import streamcatch

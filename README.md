@@ -78,7 +78,7 @@ third-party cloud relays.
   optional `.jpg` sidecar).
 - **Movie / Show metadata lookup & Interactive Template Builder** — queries open public metadata APIs
   (TVmaze, IMDb suggest, Wikidata) to classify Movies vs. TV Episodes and pull localized titles
-  (defaulting resolved episodes to `{show} - S{season}E{episode:00}.{ext}` and movies to
+  (defaulting resolved episodes to `{show} - S{season:00}E{episode:00}.{ext}` and movies to
   `{name} ({year:0000}).{ext}`). Supports numeric zero-padding (`{year:0000}`, `{episode:00}`),
   language/region aliases (`{name:ger}`, `{episodename:us}`), and ellipsis truncation (`{name:15}`,
   `{name:us,15}`). Includes a syntax-colored **Template Builder** with context-aware `{` and `:`

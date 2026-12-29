@@ -2884,10 +2884,15 @@ class CompanionApp:
             return render_template_str(f"{{name:{lc}}}" if lc else "{name}", meta_ctx)
 
         if "filename" not in edited:
-            fn_tpl = (spec or {}).get("filenameTemplate") or (branch or {}).get("filename")
+            fn_tpl = (
+                (spec or {}).get("domainFilenameTemplate")
+                or (branch or {}).get("filename")
+                or (spec or {}).get("globalFilenameTemplate")
+                or (spec or {}).get("filenameTemplate")
+            )
             if not fn_tpl and has_real_meta:
                 if is_show and meta_ctx.get("season") not in (None, "") and meta_ctx.get("episode") not in (None, ""):
-                    fn_tpl = "{show} - S{season}E{episode:00}.{ext}"
+                    fn_tpl = "{show} - S{season:00}E{episode:00}.{ext}"
                 else:
                     fn_tpl = "{name} ({year:0000}).{ext}"
             if fn_tpl:
