@@ -213,6 +213,7 @@ test('resolveStreamMetadataPlan sets domain default audio/video languages and lo
   });
 
   assert.equal(plan.videoLanguage, 'deu');
+  assert.equal(plan.filename, 'Dexter - S4E01');
   assert.equal(plan.videoTitle, 'Dexter - S04E01');
   assert.equal(plan.containerTitle, 'Dexter - S04E01 - Ein Traum wird wahr');
   assert.equal(plan.audioTracks[0].language, 'deu');

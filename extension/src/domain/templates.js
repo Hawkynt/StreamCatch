@@ -778,11 +778,15 @@ export function resolveStreamMetadataPlan({
 
   // Filename resolution
   let filename = fallbackFilename;
-  if (domainRule?.filenameTemplate) {
-    const fn = renderTemplate(domainRule.filenameTemplate, metaCtx, { forFilename: true });
-    if (fn) filename = fn;
-  } else if (branch?.filename) {
-    const fn = renderTemplate(branch.filename, metaCtx, { forFilename: true });
+  const customGlobalTpl = settings?.filenameTemplate && settings.filenameTemplate !== '{title}' ? settings.filenameTemplate : '';
+  const defaultMetaTpl = hasRealMeta
+    ? (isShow && metaCtx.season !== null && metaCtx.season !== undefined && metaCtx.season !== '' && metaCtx.episode !== null && metaCtx.episode !== undefined && metaCtx.episode !== ''
+      ? '{show} - S{season}E{episode:00}.{ext}'
+      : '{name} ({year:0000}).{ext}')
+    : '';
+  const activeFnTpl = domainRule?.filenameTemplate || branch?.filename || customGlobalTpl || defaultMetaTpl;
+  if (activeFnTpl) {
+    const fn = renderTemplate(activeFnTpl, metaCtx, { forFilename: true });
     if (fn) filename = fn;
   }
 

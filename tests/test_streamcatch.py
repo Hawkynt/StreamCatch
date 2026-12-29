@@ -2145,6 +2145,44 @@ class CompanionTests(unittest.TestCase):
         finally:
             streamcatch._http_get_json = orig
 
+    def test_recompute_job_metadata_updates_episode_filename_even_without_preset_or_custom_template(self):
+        import streamcatch
+
+        app = streamcatch.CompanionApp(output_dir=self.out_dir, max_concurrent_jobs=2)
+        job_id = "ep_fn_test"
+        payload = {
+            "filename": "Dexter S05E04 Der Moerder und das Biest",
+            "container": "mkv",
+            "metadata": {"stripExisting": True, "title": "Dexter S05E04 Der Moerder und das Biest"},
+            "templateSpec": {
+                "domain": "host.example",
+                "filenameTemplate": "",
+                "defaultVideoLanguage": "deu",
+                "defaultAudioLanguages": ["deu"],
+            },
+            "resolvedMeta": {
+                "ok": True,
+                "kind": "show",
+                "name": "Dexter",
+                "showname": "Dexter",
+                "season": 5,
+                "episode": 4,
+                "episodename": "Beauty and the Beast",
+                "titles": {"eng": "Dexter", "ger": "Dexter", "deu": "Dexter"},
+                "episodeTitles": {"eng": "Beauty and the Beast", "ger": "Der Mörder und das Biest", "deu": "Der Mörder und das Biest"},
+            },
+        }
+        with app._lock:
+            app._jobs[job_id] = {"id": job_id, "state": "downloading", "filename": payload["filename"], "container": "mkv", "host": "host.example"}
+            app._job_payloads[job_id] = payload
+            app._job_user_edited[job_id] = set()
+            app._recompute_job_metadata_locked(job_id)
+            updated = dict(app._jobs[job_id])
+
+        self.assertEqual(updated["filename"], "Dexter - S5E04")
+        self.assertEqual(updated["videoAudioLanguage"], "deu")
+        self.assertEqual(updated["videoAudioTitle"], "Der Mörder und das Biest")
+
     def test_pause_and_resume_preserves_completed_segments_and_finishes_cleanly(self):
         import streamcatch
 

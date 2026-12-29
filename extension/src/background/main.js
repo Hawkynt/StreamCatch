@@ -699,7 +699,7 @@ async function maybeAutoDownload(tabId, normUrl) {
 
     const templateSpec = {
       domain: finalCtx.domain || host,
-      filenameTemplate: effective.filenameTemplate || '',
+      filenameTemplate: effective.filenameTemplate || (settings.filenameTemplate && settings.filenameTemplate !== '{title}' ? settings.filenameTemplate : ''),
       defaultVideoLanguage: effective.defaultVideoLanguage || settings.defaultVideoLanguage || '',
       defaultAudioLanguages: (Array.isArray(effective.defaultAudioLanguages) && effective.defaultAudioLanguages.length > 0)
         ? effective.defaultAudioLanguages

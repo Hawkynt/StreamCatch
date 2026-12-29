@@ -2871,6 +2871,11 @@ class CompanionApp:
 
         if "filename" not in edited:
             fn_tpl = (spec or {}).get("filenameTemplate") or (branch or {}).get("filename")
+            if not fn_tpl and has_real_meta:
+                if is_show and meta_ctx.get("season") not in (None, "") and meta_ctx.get("episode") not in (None, ""):
+                    fn_tpl = "{show} - S{season}E{episode:00}.{ext}"
+                else:
+                    fn_tpl = "{name} ({year:0000}).{ext}"
             if fn_tpl:
                 new_fn = render_template_str(fn_tpl, meta_ctx, for_filename=True)
                 if new_fn:
