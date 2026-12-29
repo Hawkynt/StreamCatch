@@ -180,6 +180,13 @@ map of per-domain rules (`domains`), keyed by lowercase hostname or wildcard (`e
   `"below minimum duration (4s < 10s)"`, `"blocked stream type: segment"`, `"matched blocked pattern: /ads/"`,
   `"domain muted"`). The UI offers a "Show filtered" toggle displaying rejected candidates and their
   exact reason so the owner can refine a domain rule in one click.
+- **Automatic first-block inspection for internal filters:** When an active global or per-domain rule
+  filters on stream internals (`allowedVideoCodecs`, `allowedAudioCodecs`, `minBitrateKbps`,
+  `minAudioChannels`, `minHeight`, `minDurationSeconds`, `requireVideo`, or audio track count) and
+  the detected candidate does not yet carry those fields, the background worker automatically probes
+  the manifest and/or the first blocks (`Range: bytes=0-524287` on progressive URLs or first segment
+  on HLS/DASH via `POST /probe` with `probeSample: true`), merges `mediaInfo`, re-evaluates the
+  filter, and updates the tab badge and stream list immediately.
 
 ## 5. Filename auto-detection
 

@@ -1628,6 +1628,318 @@ class CompanionTests(unittest.TestCase):
         self.assertTrue((fake_home / ".mozilla" / "native-messaging-hosts" / "io.github.hawkynt.streamcatch.json").exists())
         self.assertFalse((fake_home / ".config" / "google-chrome" / "NativeMessagingHosts" / "io.github.hawkynt.streamcatch.json").exists())
 
+    def test_strict_concurrency_never_exceeds_effective_active_chunks(self):
+        import streamcatch
+
+        seg_data = b"S" * 8192
+        num_segs = 24
+        lock = threading.Lock()
+        in_flight = 0
+        max_in_flight = 0
+        early_indices: list[int] = []
+
+        class SlowHlsHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_GET(self):
+                nonlocal in_flight, max_in_flight
+                if self.path == "/media.m3u8":
+                    lines = ["#EXTM3U", "#EXT-X-VERSION:3", "#EXT-X-TARGETDURATION:2", "#EXT-X-MEDIA-SEQUENCE:0"]
+                    for i in range(num_segs):
+                        lines.append("#EXTINF:2.0,")
+                        lines.append(f"/seg_{i:02d}.ts")
+                    lines.append("#EXT-X-ENDLIST")
+                    body = ("\n".join(lines) + "\n").encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if self.path.startswith("/seg_") and self.path.endswith(".ts"):
+                    idx = int(self.path[5:7])
+                    with lock:
+                        in_flight += 1
+                        if in_flight > max_in_flight:
+                            max_in_flight = in_flight
+                        if len(early_indices) < 4:
+                            early_indices.append(idx)
+                    try:
+                        time.sleep(0.06)
+                        self.send_response(200)
+                        self.send_header("Content-Type", "video/mp2t")
+                        self.send_header("Content-Length", str(len(seg_data)))
+                        self.end_headers()
+                        self.wfile.write(seg_data)
+                    finally:
+                        with lock:
+                            in_flight -= 1
+                    return
+                self.send_error(404)
+
+        m_srv = ThreadedHTTPServer(("127.0.0.1", 0), SlowHlsHandler)
+        threading.Thread(target=m_srv.serve_forever, daemon=True).start()
+        m_url = f"http://127.0.0.1:{m_srv.server_address[1]}"
+
+        max_active_slots = 0
+
+        def on_segs(states):
+            nonlocal max_active_slots
+            active_now = sum(1 for s in states if s.get("state") == "active")
+            if active_now > max_active_slots:
+                max_active_slots = active_now
+
+        try:
+            dl = streamcatch.MultiHostDownloader(max_connections_per_job="auto", max_connections_per_host=16)
+            ctrl = streamcatch.AdaptiveConcurrencyController(requested="auto", hard_max=32)
+            ctrl.apply_external_cap(4, "Auto-limited to 4 concurrent segments")
+            segs = [{"url": f"{m_url}/seg_{i:02d}.ts", "sequence": i} for i in range(num_segs)]
+            dest = self.work / "strict_out.ts"
+            dl.download_segments(segs, dest, connections="auto", on_segments=on_segs, job_ctrl=ctrl)
+            self.assertLessEqual(max_in_flight, 4, f"HTTP concurrency exceeded limit 4: {max_in_flight}")
+            self.assertLessEqual(max_active_slots, 4, f"Progress bar active chunks exceeded limit 4: {max_active_slots}")
+            self.assertTrue(any(i == 0 for i in early_indices), f"Expected start chunk in first wave: {early_indices}")
+            self.assertTrue(any(i >= num_segs // 2 for i in early_indices), f"Expected middle chunk in first wave: {early_indices}")
+        finally:
+            m_srv.shutdown()
+            m_srv.server_close()
+
+    def test_running_job_exposes_retrieved_meta_and_live_metadata_edit_before_mux(self):
+        import streamcatch
+
+        v_src = self.work / "live_edit_v.mp4"
+        a_src = self.work / "live_edit_a.m4a"
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "testsrc=duration=1.5:size=160x120:rate=15",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(v_src),
+            ],
+            check=True,
+        )
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=1.5",
+                "-c:a", "aac", "-movflags", "+faststart", str(a_src),
+            ],
+            check=True,
+        )
+        v_bytes = v_src.read_bytes()
+        a_bytes = a_src.read_bytes()
+        sub_bytes = b"WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nHello world\n"
+        gate_release = threading.Event()
+        entered_download = threading.Event()
+
+        class GatedHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_HEAD(self):
+                if self.path == "/v.mp4":
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(v_bytes)))
+                    self.end_headers()
+                    return
+                self.send_error(404)
+
+            def do_GET(self):
+                if self.path == "/v.mp4":
+                    entered_download.set()
+                    gate_release.wait(timeout=8)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "video/mp4")
+                    self.send_header("Content-Length", str(len(v_bytes)))
+                    self.end_headers()
+                    self.wfile.write(v_bytes)
+                    return
+                if self.path == "/a.m4a":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "audio/mp4")
+                    self.send_header("Content-Length", str(len(a_bytes)))
+                    self.end_headers()
+                    self.wfile.write(a_bytes)
+                    return
+                if self.path == "/s.vtt":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/vtt")
+                    self.send_header("Content-Length", str(len(sub_bytes)))
+                    self.end_headers()
+                    self.wfile.write(sub_bytes)
+                    return
+                self.send_error(404)
+
+        m_srv = ThreadedHTTPServer(("127.0.0.1", 0), GatedHandler)
+        threading.Thread(target=m_srv.serve_forever, daemon=True).start()
+        m_url = f"http://127.0.0.1:{m_srv.server_address[1]}"
+
+        app = streamcatch.CompanionApp(output_dir=self.out_dir, max_concurrent_jobs=2)
+        srv = streamcatch.create_http_server("127.0.0.1", 0, app)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+
+        try:
+            st, created = api_request(base, "POST", "/jobs", body={
+                "container": "mkv",
+                "filename": "Initial Name",
+                "connections": 1,
+                "video": {"url": f"{m_url}/v.mp4", "type": "progressive"},
+                "audio": [{"url": f"{m_url}/a.m4a", "type": "progressive", "language": "eng", "title": "Old Audio"}],
+                "subtitles": [{"url": f"{m_url}/s.vtt", "format": "vtt", "language": "eng", "title": "Old Sub"}],
+                "videoLanguage": "eng",
+                "metadata": {
+                    "stripExisting": True,
+                    "title": "Initial Title",
+                    "videoTitle": "Old Video",
+                    "sourceUrl": "https://site.example/ep1",
+                    "embedSourceUrl": True,
+                },
+                "resolvedMeta": {
+                    "kind": "show",
+                    "showname": "Dexter",
+                    "season": 4,
+                    "episode": 1,
+                    "episodename": "Living the Dream",
+                    "titles": {"eng": "Dexter", "ger": "Dexter"},
+                    "episodeTitles": {"eng": "Living the Dream", "ger": "Ein Traum wird wahr"},
+                    "source": "tvmaze",
+                },
+            })
+            self.assertEqual(st, 201)
+            job_id = created["job"]["id"]
+            self.assertTrue(entered_download.wait(timeout=5), "download did not start")
+
+            # Verify running job exposes retrieved metadata and stream metadata
+            _, listing = api_request(base, "GET", "/jobs")
+            running = next(x for x in listing["jobs"] if x["id"] == job_id)
+            self.assertTrue(running.get("metadataEditable"))
+            self.assertEqual(running["resolvedMeta"]["showname"], "Dexter")
+            self.assertEqual(running["metadata"]["title"], "Initial Title")
+            self.assertEqual(running["audioTracks"][0]["title"], "Old Audio")
+
+            # Edit metadata live while downloading!
+            st_edit, edited = api_request(base, "POST", f"/jobs/{job_id}/metadata", body={
+                "filename": "Dexter - S04E01 Edited",
+                "videoLanguage": "deu",
+                "metadata": {
+                    "title": "Dexter - S04E01 - Ein Traum wird wahr",
+                    "videoTitle": "Dexter 1080p",
+                    "comment": "Live edited note",
+                },
+                "audioTracks": [{"index": 0, "language": "deu", "title": "Ein Traum wird wahr"}],
+                "subtitleTracks": [{"index": 0, "language": "deu", "title": "Deutsch SDH"}],
+            })
+            self.assertEqual(st_edit, 200)
+            self.assertEqual(edited["job"]["filename"], "Dexter - S04E01 Edited")
+            self.assertEqual(edited["job"]["audioTracks"][0]["title"], "Ein Traum wird wahr")
+
+            gate_release.set()
+            deadline = time.time() + 15
+            done_job = None
+            while time.time() < deadline:
+                _, listing = api_request(base, "GET", "/jobs")
+                j = next(x for x in listing["jobs"] if x["id"] == job_id)
+                if j["state"] in ("done", "failed", "cancelled"):
+                    done_job = j
+                    break
+                time.sleep(0.1)
+            self.assertEqual(done_job["state"], "done", f"job failed: {done_job.get('error')}")
+            self.assertIn("Dexter - S04E01 Edited.mkv", done_job["outputPath"])
+            self.assertFalse(done_job.get("metadataEditable"))
+
+            probe = json.loads(subprocess.check_output([
+                "ffprobe", "-v", "error", "-show_format", "-show_streams", "-of", "json", done_job["outputPath"],
+            ], text=True))
+            fmt_tags = {k.lower(): v for k, v in (probe.get("format", {}).get("tags") or {}).items()}
+            self.assertEqual(fmt_tags.get("title"), "Dexter - S04E01 - Ein Traum wird wahr")
+            v_tags = {k.lower(): v for k, v in next(s for s in probe["streams"] if s["codec_type"] == "video").get("tags", {}).items()}
+            a_tags = {k.lower(): v for k, v in next(s for s in probe["streams"] if s["codec_type"] == "audio").get("tags", {}).items()}
+            s_tags = {k.lower(): v for k, v in next(s for s in probe["streams"] if s["codec_type"] == "subtitle").get("tags", {}).items()}
+            self.assertEqual(v_tags.get("language"), "deu")
+            self.assertEqual(v_tags.get("title"), "Dexter 1080p")
+            self.assertEqual(a_tags.get("language"), "deu")
+            self.assertEqual(a_tags.get("title"), "Ein Traum wird wahr")
+            self.assertEqual(s_tags.get("language"), "deu")
+            self.assertEqual(s_tags.get("title"), "Deutsch SDH")
+
+            # Editing after completion is rejected with 409
+            st_late, _ = api_request(base, "POST", f"/jobs/{job_id}/metadata", body={"filename": "Too Late"})
+            self.assertEqual(st_late, 409)
+        finally:
+            gate_release.set()
+            srv.shutdown()
+            srv.server_close()
+            m_srv.shutdown()
+            m_srv.server_close()
+
+    def test_probe_progressive_uses_bounded_range_request_for_internals(self):
+        import streamcatch
+
+        src = self.work / "prog_probe.mp4"
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "testsrc=duration=2:size=320x240:rate=15",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-movflags", "+faststart",
+                str(src),
+            ],
+            check=True,
+        )
+        # Pad file to 2 MiB so a full GET would be visibly larger than a bounded 512 KiB range probe
+        raw_mp4 = src.read_bytes()
+        padded = raw_mp4 + (b"\x00" * max(0, 2 * 1024 * 1024 - len(raw_mp4)))
+        seen_ranges: list[str] = []
+        bytes_sent = 0
+
+        class RangeProbeHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_GET(self):
+                nonlocal bytes_sent
+                rng = self.headers.get("Range")
+                seen_ranges.append(rng or "FULL")
+                if rng and rng.startswith("bytes="):
+                    lo_s, hi_s = rng[6:].split("-", 1)
+                    lo = int(lo_s)
+                    hi = min(len(padded) - 1, int(hi_s) if hi_s else len(padded) - 1)
+                    chunk = padded[lo:hi + 1]
+                    bytes_sent += len(chunk)
+                    self.send_response(206)
+                    self.send_header("Content-Type", "video/mp4")
+                    self.send_header("Content-Range", f"bytes {lo}-{hi}/{len(padded)}")
+                    self.send_header("Content-Length", str(len(chunk)))
+                    self.end_headers()
+                    self.wfile.write(chunk)
+                    return
+                bytes_sent += len(padded)
+                self.send_response(200)
+                self.send_header("Content-Type", "video/mp4")
+                self.send_header("Content-Length", str(len(padded)))
+                self.end_headers()
+                self.wfile.write(padded)
+
+        m_srv = ThreadedHTTPServer(("127.0.0.1", 0), RangeProbeHandler)
+        threading.Thread(target=m_srv.serve_forever, daemon=True).start()
+        m_url = f"http://127.0.0.1:{m_srv.server_address[1]}"
+        app = streamcatch.CompanionApp(output_dir=self.out_dir, max_concurrent_jobs=2)
+        try:
+            res = app.probe_url(f"{m_url}/movie.mp4", probe_sample=True)
+            self.assertTrue(res.get("ok"))
+            self.assertEqual(res.get("sizeBytes"), len(padded))
+            self.assertTrue(all(r.startswith("bytes=0-") for r in seen_ranges), f"Expected only bounded Range requests, saw {seen_ranges}")
+            self.assertLessEqual(bytes_sent, 524288, f"Probe downloaded too many bytes: {bytes_sent}")
+            mi = res.get("mediaInfo") or {}
+            self.assertEqual(mi.get("vcodec"), "h264")
+            self.assertEqual(mi.get("acodec"), "aac")
+            self.assertTrue(mi.get("hasVideo"))
+            self.assertGreater(mi.get("durationSeconds", 0), 1.0)
+        finally:
+            m_srv.shutdown()
+            m_srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

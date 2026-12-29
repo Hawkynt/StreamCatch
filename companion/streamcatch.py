@@ -8,7 +8,9 @@ See docs/SPEC.md (§6, §7, §8) for the authoritative protocol and behaviour.
 from __future__ import annotations
 
 import argparse
+import collections
 import concurrent.futures
+import copy
 import hashlib
 import http.server
 import json
@@ -31,7 +33,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 VERSION = "0.1.0"
-PROTOCOL_VERSION = 5
+PROTOCOL_VERSION = 6
 DEFAULT_PORT = 8770
 COMPANION_HEADER = "X-StreamCatch"
 NATIVE_HOST_NAME = "io.github.hawkynt.streamcatch"
@@ -674,6 +676,10 @@ class DynamicPermitGate:
         with self._cond:
             return self._active
 
+    def over_limit(self) -> bool:
+        with self._cond:
+            return self._active > self._limit
+
     def set_limit(self, new_limit: int) -> None:
         with self._cond:
             self._limit = max(1, min(128, int(new_limit)))
@@ -997,6 +1003,7 @@ class MultiHostDownloader:
         cancel_event: Optional[threading.Event] = None,
         on_chunk: Optional[Callable[[int], None]] = None,
         job_ctrl: Optional[AdaptiveConcurrencyController] = None,
+        skip_job_gate: bool = False,
     ) -> Tuple[bytes, Dict[str, str]]:
         hdrs = {"User-Agent": f"StreamCatch/{VERSION}"}
         if headers:
@@ -1015,7 +1022,7 @@ class MultiHostDownloader:
             host_acquired = False
             host_active = 1
             try:
-                if job_ctrl is not None:
+                if job_ctrl is not None and not skip_job_gate:
                     job_ctrl.gate.acquire(cancel_event)
                     job_acquired = True
                 host_active = host_gate.acquire(cancel_event)
@@ -1193,53 +1200,95 @@ class MultiHostDownloader:
         with prog_lock:
             emit_segments_locked()
 
-        def worker(item: Tuple[int, int, int]) -> None:
+        def strided_indices(n: int) -> List[int]:
+            if n <= 1:
+                return list(range(n))
+            order: List[int] = [0]
+            seen = {0}
+            step = n
+            while len(order) < n:
+                half = max(1, step // 2)
+                for i in range(half, n, step):
+                    if i not in seen:
+                        seen.add(i)
+                        order.append(i)
+                if half == 1:
+                    for i in range(n):
+                        if i not in seen:
+                            seen.add(i)
+                            order.append(i)
+                    break
+                step = half
+            return order
+
+        work_queue = collections.deque(strided_indices(len(ranges)))
+        abort_err = threading.Event()
+
+        def worker() -> None:
             nonlocal done_chunks
-            idx, start, end = item
-            with prog_lock:
-                chunk_states[idx] = "active"
-                emit_segments_locked()
-
-            def on_piece(n: int) -> None:
+            while True:
+                if cancel_event and cancel_event.is_set():
+                    raise CancelledError("download cancelled")
+                if abort_err.is_set():
+                    return
                 with prog_lock:
-                    chunk_received[idx] = min(chunk_totals[idx], chunk_received[idx] + n)
-                    if on_progress:
-                        on_progress(sum(chunk_received), total_bytes, done_chunks, len(ranges))
-                    emit_segments_locked()
-
-            try:
-                data, _ = self.fetch_bytes(
-                    url,
-                    headers=headers,
-                    byte_range=(start, end),
-                    cancel_event=cancel_event,
-                    on_chunk=on_piece,
-                    job_ctrl=ctrl,
-                )
-            except Exception:
-                with prog_lock:
-                    chunk_states[idx] = "error"
-                    emit_segments_locked()
-                raise
-
-            part = dest.parent / f"{dest.name}.chunk_{idx:04d}.part"
-            part.write_bytes(data)
-            if idx == 0 and on_first_block:
+                    if not work_queue:
+                        return
+                ctrl.gate.acquire(cancel_event)
                 try:
-                    on_first_block(part)
-                except Exception:
-                    pass
-            with prog_lock:
-                chunk_paths[idx] = part
-                chunk_received[idx] = chunk_totals[idx]
-                chunk_states[idx] = "done"
-                done_chunks += 1
-                if on_progress:
-                    on_progress(sum(chunk_received), total_bytes, done_chunks, len(ranges))
-                emit_segments_locked()
+                    with prog_lock:
+                        if abort_err.is_set() or not work_queue:
+                            return
+                        idx = work_queue.popleft()
+                        _, start, end = ranges[idx]
+                        chunk_states[idx] = "active"
+                        emit_segments_locked()
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=len(ranges)) as pool:
-            futs = [pool.submit(worker, r) for r in ranges]
+                    def on_piece(n: int, c_idx: int = idx) -> None:
+                        with prog_lock:
+                            chunk_received[c_idx] = min(chunk_totals[c_idx], chunk_received[c_idx] + n)
+                            if on_progress:
+                                on_progress(sum(chunk_received), total_bytes, done_chunks, len(ranges))
+                            emit_segments_locked()
+
+                    try:
+                        data, _ = self.fetch_bytes(
+                            url,
+                            headers=headers,
+                            byte_range=(start, end),
+                            cancel_event=cancel_event,
+                            on_chunk=on_piece,
+                            job_ctrl=ctrl,
+                            skip_job_gate=True,
+                        )
+                    except Exception:
+                        abort_err.set()
+                        with prog_lock:
+                            chunk_states[idx] = "error"
+                            emit_segments_locked()
+                        raise
+
+                    part = dest.parent / f"{dest.name}.chunk_{idx:04d}.part"
+                    part.write_bytes(data)
+                    if idx == 0 and on_first_block:
+                        try:
+                            on_first_block(part)
+                        except Exception:
+                            pass
+                    with prog_lock:
+                        chunk_paths[idx] = part
+                        chunk_received[idx] = chunk_totals[idx]
+                        chunk_states[idx] = "done"
+                        done_chunks += 1
+                        if on_progress:
+                            on_progress(sum(chunk_received), total_bytes, done_chunks, len(ranges))
+                        emit_segments_locked()
+                finally:
+                    ctrl.gate.release()
+
+        pool_size = max(1, min(len(ranges), ctrl.target_cap, 32))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=pool_size) as pool:
+            futs = [pool.submit(worker) for _ in range(pool_size)]
             for f in concurrent.futures.as_completed(futs):
                 f.result()
 
@@ -1291,7 +1340,7 @@ class MultiHostDownloader:
         done_segs = 0
         total_segs = len(segments)
         probed_first = {"done": False}
-        num_parts = min(max(4, ctrl.effective, min(16, ctrl.target_cap)), max(1, total_segs))
+        num_parts = min(max(ctrl.effective, min(16, ctrl.target_cap)), max(1, total_segs))
         partitions: List[Tuple[int, int]] = []
         for p in range(num_parts):
             lo = (p * total_segs) // num_parts
@@ -1321,83 +1370,139 @@ class MultiHostDownloader:
         with prog_lock:
             emit_part_states_locked()
 
-        def run_partition(p_idx: int, lo: int, hi: int) -> None:
+        def strided_part_order(n: int) -> List[int]:
+            if n <= 1:
+                return list(range(n))
+            order: List[int] = [0]
+            seen = {0}
+            step = n
+            while len(order) < n:
+                half = max(1, step // 2)
+                for i in range(half, n, step):
+                    if i not in seen:
+                        seen.add(i)
+                        order.append(i)
+                if half == 1:
+                    for i in range(n):
+                        if i not in seen:
+                            seen.add(i)
+                            order.append(i)
+                    break
+                step = half
+            return order
+
+        work_queue = collections.deque(
+            (p_idx, partitions[p_idx][0], partitions[p_idx][1])
+            for p_idx in strided_part_order(len(partitions))
+        )
+        abort_err = threading.Event()
+
+        def worker_loop() -> None:
             nonlocal done_bytes, done_segs
-            with prog_lock:
-                part_state[p_idx] = "active"
-                emit_part_states_locked()
-            for idx in range(lo, hi):
+            while True:
                 if cancel_event and cancel_event.is_set():
                     raise CancelledError("download cancelled")
-                seg = segments[idx]
-                byte_range: Optional[Tuple[int, int]] = None
-                if seg.get("byteRange"):
-                    br = seg["byteRange"]
-                    if "@" in br:
-                        length_s, off_s = br.split("@", 1)
-                        off = int(off_s)
-                        byte_range = (off, off + int(length_s) - 1)
-                try:
-                    raw, _ = self.fetch_bytes(
-                        seg["url"],
-                        headers=headers,
-                        byte_range=byte_range,
-                        cancel_event=cancel_event,
-                        job_ctrl=ctrl,
-                    )
-                    key_info = seg.get("key")
-                    if key_info and key_info.get("method") == "AES-128" and key_info.get("uri"):
-                        key_bytes = get_key(key_info["uri"])
-                        iv_bytes = parse_hls_iv(key_info.get("iv"), seg.get("sequence", idx))
-                        raw = aes128_cbc_decrypt(raw, key_bytes, iv_bytes)
-                except Exception:
-                    with prog_lock:
-                        part_state[p_idx] = "error"
-                        emit_part_states_locked()
-                    raise
-                part = dest.parent / f"{dest.name}.seg_{idx:06d}.part"
-                part.write_bytes(raw)
-                fire_probe_path = None
-                observe_args = None
+                if abort_err.is_set():
+                    return
                 with prog_lock:
-                    part_paths[idx] = part
-                    part_done[p_idx] += 1
-                    done_bytes += len(raw)
-                    done_segs += 1
-                    if on_first_block and not probed_first["done"] and (idx == 0 or done_segs == 1):
-                        probed_first["done"] = True
-                        if init_bytes:
-                            sample = dest.parent / f"{dest.name}.probe_sample.part"
-                            sample.write_bytes(init_bytes + raw)
-                            fire_probe_path = sample
-                        else:
-                            fire_probe_path = part
-                    win_state["bytes"] += len(raw)
-                    now_m = time.monotonic()
-                    dt = now_m - win_state["t"]
-                    if dt >= 0.8 and win_state["bytes"] > 0:
-                        observe_args = (win_state["bytes"], dt)
-                        win_state["t"] = now_m
-                        win_state["bytes"] = 0
-                    if on_progress:
-                        on_progress(done_bytes, 0, done_segs, total_segs)
-                    emit_part_states_locked()
-                if fire_probe_path is not None:
-                    try:
-                        on_first_block(fire_probe_path)
-                    except Exception:
-                        pass
-                    finally:
-                        if fire_probe_path.name.endswith(".probe_sample.part"):
-                            fire_probe_path.unlink(missing_ok=True)
-                if observe_args is not None:
-                    ctrl.observe_throughput(*observe_args)
-            with prog_lock:
-                part_state[p_idx] = "done"
-                emit_part_states_locked()
+                    if not work_queue:
+                        return
+                ctrl.gate.acquire(cancel_event)
+                try:
+                    with prog_lock:
+                        if abort_err.is_set() or not work_queue:
+                            return
+                        p_idx, cur_idx, hi = work_queue.popleft()
+                        part_state[p_idx] = "active"
+                        emit_part_states_locked()
+                    idx = cur_idx
+                    while idx < hi:
+                        if cancel_event and cancel_event.is_set():
+                            raise CancelledError("download cancelled")
+                        if abort_err.is_set():
+                            return
+                        seg = segments[idx]
+                        byte_range: Optional[Tuple[int, int]] = None
+                        if seg.get("byteRange"):
+                            br = seg["byteRange"]
+                            if "@" in br:
+                                length_s, off_s = br.split("@", 1)
+                                off = int(off_s)
+                                byte_range = (off, off + int(length_s) - 1)
+                        try:
+                            raw, _ = self.fetch_bytes(
+                                seg["url"],
+                                headers=headers,
+                                byte_range=byte_range,
+                                cancel_event=cancel_event,
+                                job_ctrl=ctrl,
+                                skip_job_gate=True,
+                            )
+                            key_info = seg.get("key")
+                            if key_info and key_info.get("method") == "AES-128" and key_info.get("uri"):
+                                key_bytes = get_key(key_info["uri"])
+                                iv_bytes = parse_hls_iv(key_info.get("iv"), seg.get("sequence", idx))
+                                raw = aes128_cbc_decrypt(raw, key_bytes, iv_bytes)
+                        except Exception:
+                            abort_err.set()
+                            with prog_lock:
+                                part_state[p_idx] = "error"
+                                emit_part_states_locked()
+                            raise
+                        part = dest.parent / f"{dest.name}.seg_{idx:06d}.part"
+                        part.write_bytes(raw)
+                        fire_probe_path = None
+                        observe_args = None
+                        with prog_lock:
+                            part_paths[idx] = part
+                            part_done[p_idx] += 1
+                            done_bytes += len(raw)
+                            done_segs += 1
+                            if on_first_block and not probed_first["done"] and (idx == 0 or done_segs == 1):
+                                probed_first["done"] = True
+                                if init_bytes:
+                                    sample = dest.parent / f"{dest.name}.probe_sample.part"
+                                    sample.write_bytes(init_bytes + raw)
+                                    fire_probe_path = sample
+                                else:
+                                    fire_probe_path = part
+                            win_state["bytes"] += len(raw)
+                            now_m = time.monotonic()
+                            dt = now_m - win_state["t"]
+                            if dt >= 0.8 and win_state["bytes"] > 0:
+                                observe_args = (win_state["bytes"], dt)
+                                win_state["t"] = now_m
+                                win_state["bytes"] = 0
+                            if on_progress:
+                                on_progress(done_bytes, 0, done_segs, total_segs)
+                            emit_part_states_locked()
+                        if fire_probe_path is not None:
+                            try:
+                                on_first_block(fire_probe_path)
+                            except Exception:
+                                pass
+                            finally:
+                                if fire_probe_path.name.endswith(".probe_sample.part"):
+                                    fire_probe_path.unlink(missing_ok=True)
+                        if observe_args is not None:
+                            ctrl.observe_throughput(*observe_args)
+                        idx += 1
+                        if idx < hi and ctrl.gate.over_limit():
+                            with prog_lock:
+                                part_state[p_idx] = "pending"
+                                work_queue.appendleft((p_idx, idx, hi))
+                                emit_part_states_locked()
+                            break
+                    else:
+                        with prog_lock:
+                            part_state[p_idx] = "done"
+                            emit_part_states_locked()
+                finally:
+                    ctrl.gate.release()
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(partitions))) as pool:
-            futs = [pool.submit(run_partition, p_idx, lo, hi) for p_idx, (lo, hi) in enumerate(partitions)]
+        pool_size = max(1, len(partitions))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=pool_size) as pool:
+            futs = [pool.submit(worker_loop) for _ in range(pool_size)]
             for f in concurrent.futures.as_completed(futs):
                 f.result()
 
@@ -1544,6 +1649,7 @@ def probe_media_file(ffprobe_bin: Optional[str], path: Path) -> Optional[Dict[st
 
     primary_audio = audio_list[0] if audio_list else {}
     return {
+        "hasVideo": bool(v_stream),
         "vcodec": _normalize_vcodec(v_stream.get("codec_name") or "") if v_stream else "",
         "width": int(v_stream.get("width") or 0) if v_stream else 0,
         "height": int(v_stream.get("height") or 0) if v_stream else 0,
@@ -1960,6 +2066,7 @@ class CompanionApp:
         self.ytdlp = shutil.which("yt-dlp")
         self._lock = threading.Lock()
         self._jobs: Dict[str, Dict[str, Any]] = {}
+        self._job_payloads: Dict[str, Dict[str, Any]] = {}
         self._cancel_events: Dict[str, threading.Event] = {}
         self._stop_events: Dict[str, threading.Event] = {}
         self._job_ctrls: Dict[str, AdaptiveConcurrencyController] = {}
@@ -2051,10 +2158,29 @@ class CompanionApp:
     def probe_url(self, url: str, headers: Optional[Dict[str, str]] = None, use_extractor: bool = False, probe_sample: bool = False) -> Dict[str, Any]:
         if use_extractor:
             return probe_with_ytdlp(url, ytdlp_bin=self.ytdlp)
-        raw, resp_hdrs = self.downloader.fetch_bytes(url, headers=headers)
-        ctype = resp_hdrs.get("content-type", "").lower()
         lower_url = url.lower().split("?", 1)[0]
-        if lower_url.endswith(".m3u8") or "mpegurl" in ctype or raw.lstrip().startswith(b"#EXTM3U"):
+        is_manifest_ext = lower_url.endswith(".m3u8") or lower_url.endswith(".mpd")
+        if is_manifest_ext:
+            raw, resp_hdrs = self.downloader.fetch_bytes(url, headers=headers)
+        else:
+            # Use a bounded first-block Range request so probing progressive streams never downloads the whole file.
+            raw, resp_hdrs = self.downloader.fetch_bytes(url, headers=headers, byte_range=(0, 524287))
+
+        ctype = resp_hdrs.get("content-type", "").lower()
+        cr = resp_hdrs.get("content-range", "")
+        total_size = 0
+        m_cr = re.search(r"/(\d+)\s*$", cr)
+        if m_cr:
+            total_size = int(m_cr.group(1))
+        elif resp_hdrs.get("content-length", "").isdigit():
+            total_size = int(resp_hdrs["content-length"])
+
+        is_hls = lower_url.endswith(".m3u8") or "mpegurl" in ctype or raw.lstrip().startswith(b"#EXTM3U")
+        is_dash = lower_url.endswith(".mpd") or "dash+xml" in ctype or b"<MPD" in raw[:512]
+        if (is_hls or is_dash) and not is_manifest_ext and total_size > len(raw):
+            raw, resp_hdrs = self.downloader.fetch_bytes(url, headers=headers)
+
+        if is_hls:
             parsed = parse_hls_manifest(raw.decode("utf-8", errors="replace"), url)
             out = {"ok": True, **parsed}
             if probe_sample and not parsed.get("drm"):
@@ -2062,7 +2188,7 @@ class CompanionApp:
                 if mi:
                     out["mediaInfo"] = mi
             return out
-        if lower_url.endswith(".mpd") or "dash+xml" in ctype or b"<MPD" in raw[:512]:
+        if is_dash:
             parsed = parse_dash_manifest(raw.decode("utf-8", errors="replace"), url)
             out = {"ok": True, **parsed}
             if probe_sample and not parsed.get("drm"):
@@ -2075,16 +2201,68 @@ class CompanionApp:
             "streamType": "progressive",
             "drm": False,
             "drmReason": None,
-            "sizeBytes": len(raw),
+            "sizeBytes": total_size or len(raw),
             "variants": [{"id": "prog_0", "type": "progressive", "url": url, "width": 0, "height": 0}],
             "audioTracks": [],
             "subtitleTracks": [],
         }
-        if probe_sample:
-            mi = self._probe_first_sample("progressive", out, url, headers)
-            if mi:
-                out["mediaInfo"] = mi
+        if probe_sample and raw and self.ffprobe:
+            tmp_dir = self.output_dir / ".streamcatch-tmp" / f"probe_{uuid.uuid4().hex[:8]}"
+            tmp_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                sample_path = tmp_dir / "sample.bin"
+                sample_path.write_bytes(raw)
+                mi = probe_media_file(self.ffprobe, sample_path)
+                if mi:
+                    out["mediaInfo"] = mi
+                    if mi.get("durationSeconds"):
+                        out["durationSeconds"] = mi["durationSeconds"]
+            finally:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
         return out
+
+    def _job_meta_view(self, payload: Dict[str, Any], state: str) -> Dict[str, Any]:
+        meta_raw = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
+        video_spec = payload.get("video") if isinstance(payload.get("video"), dict) else {}
+        audio_specs = payload.get("audio") if isinstance(payload.get("audio"), list) else []
+        sub_specs = payload.get("subtitles") if isinstance(payload.get("subtitles"), list) else []
+        video_lang = str(payload.get("videoLanguage") or video_spec.get("language") or "")
+        return {
+            "metadataEditable": state in ("queued", "probing", "downloading", "recording"),
+            "resolvedMeta": copy.deepcopy(payload.get("resolvedMeta")) if isinstance(payload.get("resolvedMeta"), dict) else None,
+            "metadata": {
+                "stripExisting": bool(meta_raw.get("stripExisting", True)),
+                "title": str(meta_raw.get("title") or ""),
+                "videoTitle": str(meta_raw.get("videoTitle") or ""),
+                "sourceUrl": str(meta_raw.get("sourceUrl") or payload.get("sourceUrl") or ""),
+                "embedSourceUrl": bool(meta_raw.get("embedSourceUrl", True)),
+                "comment": str(meta_raw.get("comment") or ""),
+            },
+            "videoLanguage": video_lang,
+            "videoAudioLanguage": str(payload.get("videoAudioLanguage") or ""),
+            "videoAudioTitle": str(payload.get("videoAudioTitle") or ""),
+            "audioTracks": [
+                {
+                    "index": idx,
+                    "name": str(a.get("name") or f"Audio {idx + 1}"),
+                    "language": str(a.get("language") or ""),
+                    "title": str(a.get("title") or a.get("name") or ""),
+                    "codec": str(a.get("codec") or ""),
+                    "channels": str(a.get("channels") or ""),
+                }
+                for idx, a in enumerate(audio_specs) if isinstance(a, dict)
+            ],
+            "subtitleTracks": [
+                {
+                    "index": idx,
+                    "name": str(s.get("name") or f"Subtitle {idx + 1}"),
+                    "language": str(s.get("language") or ""),
+                    "title": str(s.get("title") or s.get("name") or ""),
+                    "format": str(s.get("format") or "vtt"),
+                }
+                for idx, s in enumerate(sub_specs) if isinstance(s, dict)
+            ],
+        }
 
     def list_jobs(self) -> List[Dict[str, Any]]:
         with self._lock:
@@ -2129,6 +2307,7 @@ class CompanionApp:
             on_change=lambda snap: self._update_job(job_id, **snap),
         )
         snap = ctrl.snapshot()
+        stored_payload = copy.deepcopy(payload)
         job = {
             "id": job_id,
             "sourceUrl": source_url,
@@ -2153,6 +2332,7 @@ class CompanionApp:
             "error": None,
             "createdAt": now,
             "updatedAt": now,
+            **self._job_meta_view(stored_payload, "queued"),
         }
         cancel_ev = threading.Event()
         stop_ev = threading.Event()
@@ -2176,11 +2356,83 @@ class CompanionApp:
                         reason = "already active in download queue" if is_active else "already downloaded"
                         return dict(existing), True, reason
             self._jobs[job_id] = job
+            self._job_payloads[job_id] = stored_payload
             self._cancel_events[job_id] = cancel_ev
             self._stop_events[job_id] = stop_ev
             self._job_ctrls[job_id] = ctrl
-        self._executor.submit(self._run_job, job_id, payload, cancel_ev, stop_ev, ctrl)
+        self._executor.submit(self._run_job, job_id, stored_payload, cancel_ev, stop_ev, ctrl)
         return dict(job), False, None
+
+    def update_job_metadata(self, job_id: str, updates: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], int, Optional[str]]:
+        if not isinstance(updates, dict):
+            return None, 400, "metadata update payload must be an object"
+        with self._lock:
+            job = self._jobs.get(job_id)
+            payload = self._job_payloads.get(job_id)
+            if job is None or payload is None:
+                return None, 404, "unknown job"
+            if job.get("state") not in ("queued", "probing", "downloading", "recording"):
+                return None, 409, f"cannot edit metadata while job is {job.get('state')}"
+
+            if "filename" in updates and updates["filename"] is not None:
+                fn = str(updates["filename"]).strip()
+                if not fn or ".." in fn or "/" in fn or "\\" in fn:
+                    return None, 400, "invalid filename"
+                payload["filename"] = fn
+                job["filename"] = fn
+
+            if "container" in updates and updates["container"] is not None:
+                cont = str(updates["container"]).strip().lower()
+                if cont not in CONTAINERS:
+                    return None, 400, f"unsupported container: {cont}"
+                payload["container"] = cont
+                job["container"] = cont
+
+            if "videoLanguage" in updates:
+                payload["videoLanguage"] = str(updates["videoLanguage"] or "").strip()
+            if "videoAudioLanguage" in updates:
+                payload["videoAudioLanguage"] = str(updates["videoAudioLanguage"] or "").strip()
+            if "videoAudioTitle" in updates:
+                payload["videoAudioTitle"] = str(updates["videoAudioTitle"] or "")
+
+            if isinstance(updates.get("metadata"), dict):
+                cur_meta = dict(payload.get("metadata") or {})
+                for mk in ("title", "videoTitle", "sourceUrl", "comment"):
+                    if mk in updates["metadata"] and updates["metadata"][mk] is not None:
+                        cur_meta[mk] = str(updates["metadata"][mk])
+                for bk in ("stripExisting", "embedSourceUrl"):
+                    if bk in updates["metadata"] and updates["metadata"][bk] is not None:
+                        cur_meta[bk] = bool(updates["metadata"][bk])
+                payload["metadata"] = cur_meta
+
+            if isinstance(updates.get("resolvedMeta"), dict):
+                payload["resolvedMeta"] = copy.deepcopy(updates["resolvedMeta"])
+
+            if isinstance(updates.get("audioTracks"), list) and isinstance(payload.get("audio"), list):
+                for item in updates["audioTracks"]:
+                    if not isinstance(item, dict):
+                        continue
+                    idx = item.get("index")
+                    if isinstance(idx, int) and 0 <= idx < len(payload["audio"]) and isinstance(payload["audio"][idx], dict):
+                        if "language" in item:
+                            payload["audio"][idx]["language"] = str(item["language"] or "").strip()
+                        if "title" in item:
+                            payload["audio"][idx]["title"] = str(item["title"] or "")
+
+            if isinstance(updates.get("subtitleTracks"), list) and isinstance(payload.get("subtitles"), list):
+                for item in updates["subtitleTracks"]:
+                    if not isinstance(item, dict):
+                        continue
+                    idx = item.get("index")
+                    if isinstance(idx, int) and 0 <= idx < len(payload["subtitles"]) and isinstance(payload["subtitles"][idx], dict):
+                        if "language" in item:
+                            payload["subtitles"][idx]["language"] = str(item["language"] or "").strip()
+                        if "title" in item:
+                            payload["subtitles"][idx]["title"] = str(item["title"] or "")
+
+            job.update(self._job_meta_view(payload, job["state"]))
+            job["updatedAt"] = time.time()
+            return copy.deepcopy(job), 200, None
 
     def set_job_connections(self, job_id: str, value: Any) -> Optional[Dict[str, Any]]:
         with self._lock:
@@ -2241,6 +2493,7 @@ class CompanionApp:
             if job["state"] in ("queued", "probing", "downloading", "recording", "muxing"):
                 return False
             del self._jobs[job_id]
+            self._job_payloads.pop(job_id, None)
             self._cancel_events.pop(job_id, None)
             self._stop_events.pop(job_id, None)
             self._job_ctrls.pop(job_id, None)
@@ -2252,6 +2505,8 @@ class CompanionApp:
             if j is not None:
                 if j.get("state") == "cancelled":
                     return
+                if "state" in fields:
+                    fields["metadataEditable"] = fields["state"] in ("queued", "probing", "downloading", "recording")
                 j.update(fields)
                 j["updatedAt"] = time.time()
 
@@ -2704,23 +2959,33 @@ class CompanionApp:
             if cancel_ev.is_set():
                 raise CancelledError("download cancelled")
 
-            self._update_job(job_id, state="muxing")
+            # Atomically lock metadataEditable=False and snapshot any live edits made while downloading
+            with self._lock:
+                live_payload = copy.deepcopy(self._job_payloads.get(job_id) or payload)
+                j_ref = self._jobs.get(job_id)
+                if j_ref is not None and j_ref.get("state") != "cancelled":
+                    j_ref["state"] = "muxing"
+                    j_ref["metadataEditable"] = False
+                    j_ref["updatedAt"] = time.time()
             if not self.ffmpeg:
                 raise RuntimeError("ffmpeg not found on PATH")
 
-            final_path = unique_output_path(self.output_dir, payload["filename"], container, bool(payload.get("overwrite")))
+            container = str(live_payload.get("container") or container).strip().lower() or "mkv"
+            final_path = unique_output_path(self.output_dir, live_payload["filename"], container, bool(live_payload.get("overwrite")))
             part_path = final_path.with_name(f"{final_path.stem}.part.{container}")
 
+            live_audio_specs = live_payload.get("audio") if isinstance(live_payload.get("audio"), list) else audio_specs
+            live_sub_specs = live_payload.get("subtitles") if isinstance(live_payload.get("subtitles"), list) else sub_specs
             video_file = results.get("video")
-            audio_files = [(results[f"audio_{i}"], audio_specs[i]) for i in range(len(audio_specs))]
-            sub_files = [(results[f"sub_{i}"], sub_specs[i]) for i in range(len(sub_specs))]
+            audio_files = [(results[f"audio_{i}"], live_audio_specs[i]) for i in range(len(audio_specs))]
+            sub_files = [(results[f"sub_{i}"], live_sub_specs[i]) for i in range(len(sub_specs))]
 
-            thumb_cfg = payload.get("thumbnail") if isinstance(payload.get("thumbnail"), dict) else None
+            thumb_cfg = live_payload.get("thumbnail") if isinstance(live_payload.get("thumbnail"), dict) else None
             thumb_file = self._prepare_thumbnail(thumb_cfg, video_file, staging, default_headers, cancel_ev) if thumb_cfg else None
             embed_thumb = thumb_file if (thumb_file and thumb_cfg.get("embed", True)) else None
 
-            meta_cfg = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
-            video_lang = payload.get("videoLanguage") or (video_spec.get("language") if isinstance(video_spec, dict) else None)
+            meta_cfg = live_payload.get("metadata") if isinstance(live_payload.get("metadata"), dict) else {}
+            video_lang = live_payload.get("videoLanguage") or (video_spec.get("language") if isinstance(video_spec, dict) else None)
 
             def run_ffmpeg(transcode: bool) -> Tuple[int, str]:
                 cmd = build_mux_command(
@@ -2730,10 +2995,10 @@ class CompanionApp:
                     video_file=video_file,
                     audio_files=audio_files,
                     subtitle_files=sub_files,
-                    keep_video_audio=bool(payload.get("keepVideoAudio")),
+                    keep_video_audio=bool(live_payload.get("keepVideoAudio")),
                     video_language=video_lang,
-                    video_audio_language=payload.get("videoAudioLanguage"),
-                    video_audio_title=payload.get("videoAudioTitle"),
+                    video_audio_language=live_payload.get("videoAudioLanguage"),
+                    video_audio_title=live_payload.get("videoAudioTitle"),
                     metadata=meta_cfg,
                     thumbnail_file=embed_thumb,
                     transcode_fallback=transcode,
@@ -2903,6 +3168,15 @@ def create_http_server(host: str, port: int, app: CompanionApp) -> _ThreadedServ
                 updated = app.set_job_connections(m_conn.group(1), body["connections"])
                 if updated is None:
                     self._send_json(404, {"error": "unknown job"})
+                else:
+                    self._send_json(200, {"ok": True, "job": updated})
+                return
+
+            m_meta = re.match(r"^/jobs/([A-Za-z0-9_-]+)/metadata$", path)
+            if m_meta:
+                updated, status_code, err_msg = app.update_job_metadata(m_meta.group(1), body)
+                if err_msg:
+                    self._send_json(status_code, {"ok": False, "error": err_msg})
                 else:
                     self._send_json(200, {"ok": True, "job": updated})
                 return

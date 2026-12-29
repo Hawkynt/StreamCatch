@@ -11,6 +11,7 @@ import {
   normalizeAudioConstraint,
   buildAudioConstraintFields,
   cloneDomainRule,
+  filterRequiresInternalProbe,
 } from '../extension/src/domain/filters.js';
 
 test('resolveEffectiveFilter prioritizes exact host over specific wildcard over parent wildcard over global', () => {
@@ -487,4 +488,39 @@ test('evaluateFilter enforces probed mediaInfo codec, bitrate and audio channel 
 
   const stereoOnly = { ...goodProbed, mediaInfo: { ...goodProbed.mediaInfo, channels: '2.0', channelCount: 2 } };
   assert.equal(evaluateFilter(stereoOnly, rule, {}).accepted, false);
+});
+
+test('filterRequiresInternalProbe requests manifest/first-block sample only when active rules need unknown stream internals', () => {
+  const codecRule = { ...DEFAULT_GLOBAL_FILTER, allowedVideoCodecs: ['hevc'] };
+  const unprobedProg = { url: 'https://cdn.example/movie.mp4', streamType: 'progressive', sizeBytes: 5_000_000 };
+  const req1 = filterRequiresInternalProbe(codecRule, unprobedProg);
+  assert.equal(req1.needsSample, true);
+
+  // Already probed candidate does not trigger another sample download
+  const probedProg = {
+    ...unprobedProg,
+    internalProbed: true,
+    mediaInfo: { vcodec: 'hevc', acodec: 'aac', channels: '2.0', channelCount: 2, durationSeconds: 120, hasVideo: true, audioCount: 1 },
+  };
+  const req2 = filterRequiresInternalProbe(codecRule, probedProg);
+  assert.equal(req2.needsSample, false);
+  assert.equal(req2.needsManifest, false);
+
+  // Duration and requireVideo honor probed mediaInfo
+  const durRule = { ...DEFAULT_GLOBAL_FILTER, minDurationSeconds: 60, requireVideo: true };
+  assert.equal(filterRequiresInternalProbe(durRule, unprobedProg).needsSample, true);
+  assert.equal(
+    evaluateFilter({ ...unprobedProg, mediaInfo: { durationSeconds: 12, hasVideo: true } }, durRule, {}).accepted,
+    false,
+  );
+  assert.equal(
+    evaluateFilter({ ...unprobedProg, mediaInfo: { durationSeconds: 120, hasVideo: false } }, durRule, {}).accepted,
+    false,
+  );
+
+  // Candidate already rejected by cheap URL/type/size filter never triggers sample download
+  const tinyProg = { url: 'https://cdn.example/tiny.mp4', streamType: 'progressive', sizeBytes: 4096 };
+  const reqTiny = filterRequiresInternalProbe(codecRule, tinyProg);
+  assert.equal(reqTiny.needsSample, false);
+  assert.equal(reqTiny.needsManifest, false);
 });

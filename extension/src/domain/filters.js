@@ -268,15 +268,23 @@ export function evaluateFilter(candidate, rule, context = {}) {
     };
   }
 
-  if (r.minDurationSeconds > 0 && Number(candidate.durationSeconds) > 0 && candidate.durationSeconds < r.minDurationSeconds) {
+  const obsDuration = Number(candidate.durationSeconds) > 0
+    ? Number(candidate.durationSeconds)
+    : Number(candidate.mediaInfo?.durationSeconds || 0);
+  if (r.minDurationSeconds > 0 && obsDuration > 0 && obsDuration < r.minDurationSeconds) {
     return {
       accepted: false,
-      reason: `below minimum duration (${Math.round(candidate.durationSeconds)}s < ${r.minDurationSeconds}s)`,
+      reason: `below minimum duration (${Math.round(obsDuration)}s < ${r.minDurationSeconds}s)`,
     };
   }
 
   if (r.requireVideo) {
-    if (streamType === 'audio' || streamType === 'subtitle' || candidate.hasVideo === false) {
+    if (
+      streamType === 'audio'
+      || streamType === 'subtitle'
+      || candidate.hasVideo === false
+      || candidate.mediaInfo?.hasVideo === false
+    ) {
       return { accepted: false, reason: 'requires a video stream' };
     }
   }
@@ -394,6 +402,95 @@ export function evaluateFilter(candidate, rule, context = {}) {
   }
 
   return { accepted: true, reason: null };
+}
+
+export function filterRequiresInternalProbe(rule, candidate, context = {}) {
+  const none = { needsManifest: false, needsSample: false, reasons: [] };
+  if (!rule || rule.enabled === false || !candidate?.url) return none;
+  if (candidate.drm || candidate.internalProbed) return none;
+  const st = candidate.streamType || '';
+  if (st === 'subtitle' || st === 'segment' || st === 'extractor') return none;
+
+  // Never download sample blocks for streams already rejected by cheap URL/type/size rules.
+  if (!evaluateFilter(candidate, rule, context).accepted) return none;
+
+  const r = { ...DEFAULT_GLOBAL_FILTER, ...rule };
+  const mi = candidate.mediaInfo || null;
+  const isManifestType = st === 'hls' || st === 'dash';
+  const hasVariants = Array.isArray(candidate.variants) && candidate.variants.length > 0;
+  let needsManifest = false;
+  let needsSample = false;
+  const reasons = [];
+
+  if (Array.isArray(r.allowedVideoCodecs) && r.allowedVideoCodecs.length > 0) {
+    const knownV = Boolean(mi?.vcodec) || (candidate.variants || []).some((v) => Boolean(v?.codecs && normalizeVideoCodec(v.codecs)));
+    if (!knownV) {
+      if (isManifestType && !hasVariants) needsManifest = true;
+      needsSample = true;
+      reasons.push('video codec');
+    }
+  }
+
+  if (Array.isArray(r.allowedAudioCodecs) && r.allowedAudioCodecs.length > 0) {
+    const knownA = Boolean(mi?.acodec) || (candidate.audioTracks || []).some((a) => Boolean(a?.codec && normalizeAudioCodec(a.codec)));
+    if (!knownA) {
+      if (isManifestType && !hasVariants) needsManifest = true;
+      needsSample = true;
+      reasons.push('audio codec');
+    }
+  }
+
+  if (Number(r.minBitrateKbps) > 0) {
+    const knownBr = Number(mi?.bitrateKbps) > 0 || (candidate.variants || []).some((v) => Number(v?.bandwidth) > 0);
+    if (!knownBr) {
+      if (isManifestType && !hasVariants) needsManifest = true;
+      needsSample = true;
+      reasons.push('bitrate');
+    }
+  }
+
+  if (Number(r.minAudioChannels) > 0) {
+    const knownCh = Number(mi?.channelCount) > 0 || (candidate.audioTracks || []).some((a) => Boolean(a?.channels));
+    if (!knownCh) {
+      if (isManifestType && !hasVariants) needsManifest = true;
+      needsSample = true;
+      reasons.push('audio channels');
+    }
+  }
+
+  if (Number(r.minHeight) > 0) {
+    const knownH = Number(candidate.height) > 0
+      || Number(mi?.height) > 0
+      || (candidate.variants || []).some((v) => Number(v?.height) > 0);
+    if (!knownH) {
+      if (isManifestType && !hasVariants) needsManifest = true;
+      else needsSample = true;
+      reasons.push('resolution');
+    }
+  }
+
+  if (Number(r.minDurationSeconds) > 0) {
+    const knownDur = Number(candidate.durationSeconds) > 0 || Number(mi?.durationSeconds) > 0;
+    if (!knownDur) {
+      if (isManifestType && !hasVariants) needsManifest = true;
+      else needsSample = true;
+      reasons.push('duration');
+    }
+  }
+
+  if (r.requireVideo && st === 'progressive' && candidate.hasVideo === undefined && mi?.hasVideo === undefined) {
+    needsSample = true;
+    reasons.push('video presence');
+  }
+
+  const audioRule = normalizeAudioConstraint(r);
+  if (audioRule.mode !== 'any' && countCandidateAudioTracks(candidate) === null) {
+    if (isManifestType && !hasVariants) needsManifest = true;
+    else needsSample = true;
+    reasons.push('audio track count');
+  }
+
+  return { needsManifest, needsSample, reasons };
 }
 
 export function shouldAutoDownload(candidate, rule, context = {}, seenUrls = new Set()) {

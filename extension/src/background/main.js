@@ -1,7 +1,14 @@
 // StreamCatch Manifest V3 background service worker / event page (spec §3, §8, §9).
 import { classifyStream, extractRelevantHeaders, parseContentRangeTotal, normalizeStreamUrl, mergeCandidate } from '../domain/streams.js';
 import { sniffManifestText } from '../domain/manifests.js';
-import { DEFAULT_GLOBAL_FILTER, resolveEffectiveFilter, evaluateFilter, shouldAutoDownload, findDuplicateJob } from '../domain/filters.js';
+import {
+  DEFAULT_GLOBAL_FILTER,
+  resolveEffectiveFilter,
+  evaluateFilter,
+  shouldAutoDownload,
+  findDuplicateJob,
+  filterRequiresInternalProbe,
+} from '../domain/filters.js';
 import { deriveFilename, selectFilenameContext, samePageUrl } from '../domain/naming.js';
 import { resolvePresetById, applyMediaPreset } from '../domain/templates.js';
 import { exportBackupPayload, parseBackupPayload, applyBackup } from '../domain/backup.js';
@@ -64,6 +71,8 @@ const pendingHeaders = new Map(); // requestId -> relevantHeaders
 const autoQueuedUrls = new Set(); // normalized stream URLs already auto-queued
 const autoQueuedFilenames = new Set(); // normalized "filename.container" keys already auto-queued
 const autoInFlight = new Set(); // normalized stream URLs currently being probed for auto-download
+const internalInspectInFlight = new Set(); // normalized stream URLs currently being first-block probed for filters
+const internalInspectedUrls = new Set(); // normalized stream URLs already inspected for filter internals
 const pageAutoChains = new Map(); // normalized pageUrl -> Promise serializing auto-downloads per page
 const claimedStreams = new Map(); // normalized stream URL -> { jobId, tabId }
 let lastKnownJobs = [];
@@ -251,7 +260,83 @@ function recordCandidate(tabId, entry) {
   }
   void persistTab(tabId);
   void updateTabBadge(tabId);
+  void maybeInspectCandidateInternals(tabId, key);
   void maybeAutoDownload(tabId, key);
+}
+
+async function maybeInspectCandidateInternals(tabId, normUrl) {
+  if (internalInspectInFlight.has(normUrl) || internalInspectedUrls.has(normUrl)) return;
+  const bucket = tabStreams.get(tabId);
+  const candidate = bucket?.get(normUrl);
+  if (!candidate || candidate.drm || candidate.internalProbed) return;
+
+  let pageUrl = candidate.detectedContext?.pageUrl || tabUrls.get(tabId) || '';
+  if (!pageUrl) {
+    try {
+      const t = await api.tabs.get(tabId);
+      pageUrl = t?.url || '';
+    } catch {
+      return;
+    }
+  }
+  if (!pageUrl || !/^https?:\/\//i.test(pageUrl)) return;
+
+  const evalState = await evaluateTabStreams(tabId, pageUrl, bucket);
+  const req = filterRequiresInternalProbe(evalState.effective, candidate, {
+    hasManifest: evalState.hasManifest,
+    masterChildUrls: evalState.masterChildUrls,
+  });
+  if (!req.needsManifest && !req.needsSample) return;
+
+  internalInspectInFlight.add(normUrl);
+  if (tabStreams.get(tabId) === bucket) {
+    bucket.set(normUrl, { ...candidate, probingInternals: true });
+  }
+  try {
+    const settings = await getSettings();
+    const probed = await companionFetch('/probe', {
+      method: 'POST',
+      body: JSON.stringify({
+        url: candidate.url,
+        headers: applyUserAgentPolicy(candidate.headers, settings),
+        useExtractor: false,
+        probeSample: Boolean(req.needsSample),
+      }),
+    }, false);
+    if (probed?.ok) {
+      internalInspectedUrls.add(normUrl);
+      const latest = bucket.get(normUrl) || candidate;
+      const merged = mergeCandidate(latest, {
+        streamType: probed.streamType || latest.streamType,
+        drm: Boolean(probed.drm),
+        drmReason: probed.drmReason || null,
+        isLive: Boolean(probed.isLive),
+        sizeBytes: probed.sizeBytes || latest.sizeBytes,
+        durationSeconds: probed.durationSeconds || probed.mediaInfo?.durationSeconds || latest.durationSeconds,
+        variants: probed.variants?.length ? probed.variants : latest.variants,
+        audioTracks: probed.audioTracks?.length ? probed.audioTracks : latest.audioTracks,
+        subtitleTracks: probed.subtitleTracks?.length ? probed.subtitleTracks : latest.subtitleTracks,
+        mediaInfo: probed.mediaInfo || latest.mediaInfo || null,
+        internalProbed: true,
+        probingInternals: false,
+      });
+      if (tabStreams.get(tabId) === bucket) {
+        bucket.set(normUrl, merged);
+        void persistTab(tabId);
+        void updateTabBadge(tabId);
+      }
+      if (evalState.effective.autoDownload && !merged.drm && !merged.isLive) {
+        void maybeAutoDownload(tabId, normUrl);
+      }
+    }
+  } catch {
+    if (tabStreams.get(tabId) === bucket) {
+      const latest = bucket.get(normUrl);
+      if (latest) bucket.set(normUrl, { ...latest, probingInternals: false });
+    }
+  } finally {
+    internalInspectInFlight.delete(normUrl);
+  }
 }
 
 async function persistAutoQueued() {
@@ -586,13 +671,12 @@ async function maybeAutoDownload(tabId, normUrl) {
     let resolvedThumbUrl = finalCtx.pageMeta?.thumbnailUrl || '';
     let finalAudio = pickedAudio;
     let finalSubs = pickedSubs;
+    let resolvedMeta = null;
 
     const activePresetId = effective.templatePresetId || settings.defaultPresetId || '';
-    if (activePresetId) {
-      const preset = resolvePresetById(activePresetId, settings.userPresets || []);
-      let metaRes = null;
+    if (activePresetId || settings.enableMetadataLookup !== false) {
       try {
-        metaRes = await companionFetch('/metadata/lookup', {
+        const metaRes = await companionFetch('/metadata/lookup', {
           method: 'POST',
           body: JSON.stringify({
             title: finalCtx.pageMeta?.videoTitle || finalCtx.pageMeta?.ogTitle || finalCtx.tabTitle || filename,
@@ -600,11 +684,16 @@ async function maybeAutoDownload(tabId, normUrl) {
             online: settings.enableMetadataLookup !== false,
           }),
         });
+        if (metaRes?.ok) resolvedMeta = metaRes;
       } catch {
         // fallback cleanly to local title
       }
+    }
+
+    if (activePresetId) {
+      const preset = resolvePresetById(activePresetId, settings.userPresets || []);
       const applied = applyMediaPreset(preset, {
-        ...(metaRes || { name: filename, showname: filename, title: filename }),
+        ...(resolvedMeta || { name: filename, showname: filename, title: filename }),
         domain: finalCtx.domain || host,
         container,
         resolution: best?.height ? `${best.height}p` : '',
@@ -617,7 +706,7 @@ async function maybeAutoDownload(tabId, normUrl) {
       containerTitle = applied.containerTitle || filename;
       videoTitle = applied.videoTitle;
       videoLanguage = applied.videoLanguage || '';
-      if (metaRes?.posterUrl && !resolvedThumbUrl) resolvedThumbUrl = metaRes.posterUrl;
+      if (resolvedMeta?.posterUrl && !resolvedThumbUrl) resolvedThumbUrl = resolvedMeta.posterUrl;
       if (pickedAudio.length > 0) {
         finalAudio = pickedAudio.map((t, idx) => ({
           ...t,
@@ -656,6 +745,7 @@ async function maybeAutoDownload(tabId, normUrl) {
       ...(videoLanguage ? { videoLanguage } : {}),
       ...(videoAudioLanguage ? { videoAudioLanguage } : {}),
       ...(videoAudioTitle !== undefined ? { videoAudioTitle } : {}),
+      ...(resolvedMeta ? { resolvedMeta } : {}),
       metadata: {
         stripExisting: settings.stripMetadata !== false,
         title: containerTitle,
@@ -1243,6 +1333,12 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           body: JSON.stringify({ connections: msg.connections }),
         });
 
+      case 'updateJobMetadata':
+        return await companionFetch(`/jobs/${encodeURIComponent(msg.jobId)}/metadata`, {
+          method: 'POST',
+          body: JSON.stringify(msg.updates || {}),
+        });
+
       case 'updateCompanionSettings':
         return await companionFetch('/settings', {
           method: 'POST',
@@ -1330,6 +1426,12 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           await Promise.all(allTabs.map((t) => updateTabBadge(t.id)));
           for (const t of allTabs) {
             if (t?.url && /^https?:\/\//i.test(t.url)) {
+              const bucket = tabStreams.get(t.id);
+              if (bucket) {
+                for (const normUrl of bucket.keys()) {
+                  void maybeInspectCandidateInternals(t.id, normUrl);
+                }
+              }
               const eff = resolveEffectiveFilter(tabHost(t.url), msg.filterConfig);
               if (eff.autoDownload) void triggerAutoForTab(t.id);
             }

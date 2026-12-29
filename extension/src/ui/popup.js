@@ -563,12 +563,24 @@ function render(state) {
     }
 
     const best = s.variants?.[0];
+    const mi = s.mediaInfo;
     const parts = [];
     if (best?.height) parts.push(`${best.height}p`);
+    else if (mi?.height) parts.push(`${mi.height}p`);
+    if (mi?.vcodec) parts.push(mi.vcodec.toUpperCase());
+    if (mi?.acodec) parts.push(`${mi.acodec.toUpperCase()}${mi.channels ? ` ${mi.channels}` : ''}`);
+    if (mi?.bitrateKbps) parts.push(`${(mi.bitrateKbps / 1000).toFixed(1)} Mbps`);
     if (s.durationSeconds) parts.push(fmtDuration(s.durationSeconds));
+    else if (mi?.durationSeconds) parts.push(fmtDuration(mi.durationSeconds));
     if (s.sizeBytes) parts.push(fmtSize(s.sizeBytes));
     if (s.audioTracks?.length) parts.push(`${s.audioTracks.length} audio`);
     if (s.subtitleTracks?.length) parts.push(`${s.subtitleTracks.length} subs`);
+    if (s.probingInternals) {
+      const pb = document.createElement('span');
+      pb.className = 'badge muted';
+      pb.textContent = 'probing…';
+      top.appendChild(pb);
+    }
 
     const title = document.createElement('span');
     title.className = 'title';
