@@ -1682,7 +1682,7 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       }
 
       case 'getTabDocument': {
-        const tab = await resolveTab(msg.tabId);
+        const tab = await resolveTargetTab(msg.tabId);
         if (!tab?.id || !tab.url || !/^https?:\/\//i.test(tab.url)) {
           return { ok: false, error: 'Active tab is not an HTTP(S) page.' };
         }
