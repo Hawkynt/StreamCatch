@@ -1,6 +1,7 @@
 // Portable settings, filter rules, custom template presets & companion limits backup/import (spec §9).
 
 import { DEFAULT_GLOBAL_FILTER } from './filters.js';
+import { sanitizeUserPlugins } from './plugins.js';
 
 export const BACKUP_SCHEMA = 'streamcatch.settings.v1';
 export const BACKUP_VERSION = 1;
@@ -29,7 +30,9 @@ const PORTABLE_SETTINGS_KEYS = new Set([
   'defaultThumbnailSaveSidecar',
   'defaultPresetId',
   'enableMetadataLookup',
+  'enableBuiltinJsonLd',
   'userPresets',
+  'userPlugins',
   'preferences',
   'preferredResolutions',
   'preferredAudioLanguages',
@@ -85,6 +88,8 @@ function sanitizeSettings(raw) {
     if (!PORTABLE_SETTINGS_KEYS.has(k) || v === undefined || typeof v === 'function') continue;
     if (k === 'userPresets') {
       out.userPresets = sanitizePresets(v);
+    } else if (k === 'userPlugins') {
+      out.userPlugins = sanitizeUserPlugins(v);
     } else {
       out[k] = safeClone(v);
     }
@@ -225,6 +230,7 @@ export function parseBackupPayload(rawInput) {
   const summary = {
     domainCount: Object.keys(cleanDomains).length,
     userPresetCount: Array.isArray(cleanSettings.userPresets) ? cleanSettings.userPresets.length : 0,
+    userPluginCount: Array.isArray(cleanSettings.userPlugins) ? cleanSettings.userPlugins.length : 0,
     hostLimitCount: Object.keys(cleanCompanion?.hostLimits || {}).length,
     hasGlobalFilter: Boolean(cleanGlobal && Object.keys(cleanGlobal).length > 0),
     hasSettings: Object.keys(cleanSettings).length > 0,
@@ -263,7 +269,7 @@ export function applyBackup({
     ? (curSettings.port !== undefined ? { port: curSettings.port } : {})
     : { ...curSettings };
   for (const [k, v] of Object.entries(inSettings)) {
-    if (k === 'userPresets') continue;
+    if (k === 'userPresets' || k === 'userPlugins') continue;
     if (k === 'preferences' && isPlainObject(v) && !isReplace && isPlainObject(curSettings.preferences)) {
       nextSettings.preferences = { ...curSettings.preferences, ...safeClone(v) };
     } else {
@@ -282,6 +288,19 @@ export function applyBackup({
       else mergedPresets.push(preset);
     }
     nextSettings.userPresets = mergedPresets;
+  }
+
+  const incomingPlugins = sanitizeUserPlugins(inSettings.userPlugins);
+  if (isReplace) {
+    nextSettings.userPlugins = incomingPlugins;
+  } else {
+    const mergedPlugins = sanitizeUserPlugins(curSettings.userPlugins);
+    for (const plug of incomingPlugins) {
+      const idx = mergedPlugins.findIndex((p) => p.id === plug.id);
+      if (idx >= 0) mergedPlugins[idx] = plug;
+      else mergedPlugins.push(plug);
+    }
+    nextSettings.userPlugins = mergedPlugins;
   }
 
   // FilterConfig merge/replace

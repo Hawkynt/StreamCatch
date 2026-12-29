@@ -45,8 +45,11 @@ test('manifest targets Chromium service worker and Firefox background scripts wi
     assert.equal(m.action.default_popup, 'src/ui/popup.html');
   }
   assert.deepEqual(c.background, { service_worker: 'src/background/main.js', type: 'module' });
+  assert.deepEqual(c.sandbox, { pages: ['src/ui/plugin-sandbox.html'] });
+  assert.ok(c.content_security_policy?.sandbox?.includes("'unsafe-eval'"));
   assert.equal(c.browser_specific_settings, undefined);
   assert.deepEqual(f.background, { scripts: ['src/background/main.js'], type: 'module' });
+  assert.equal(f.sandbox, undefined);
   assert.equal(f.browser_specific_settings.gecko.id, 'streamcatch@hawkynt.github.io');
 });
 

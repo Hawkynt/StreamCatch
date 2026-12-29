@@ -24,6 +24,13 @@ import {
   parseBackupPayload,
   applyBackup,
 } from '../domain/backup.js';
+import {
+  BUILTIN_JSONLD_PLUGIN_META,
+  PLUGIN_STARTER_TEMPLATE,
+  extractPluginMetadata,
+  sanitizeUserPlugins,
+} from '../domain/plugins.js';
+import { validatePluginInSandbox, runPluginDiscover } from './plugin-runner.js';
 
 const api = (globalThis.browser?.runtime?.id ? globalThis.browser : null)
   || (globalThis.chrome?.runtime?.id ? globalThis.chrome : null);
@@ -97,6 +104,21 @@ let activeTemplateInput = null;
 let exampleSamples = [...DEMO_TEMPLATE_SAMPLES];
 let activeAcMenu = null;
 let activeAcIndex = 0;
+
+let userPlugins = [
+  {
+    id: 'example-catalog',
+    name: 'Example Media Catalog',
+    version: '1.0.0',
+    description: 'Extracts seasons, episodes, hosters, resolutions, and languages from example.org pages.',
+    matches: ['*://*.example.org/*', '*://example.org/*'],
+    enabled: true,
+    code: PLUGIN_STARTER_TEMPLATE,
+    updatedAt: '2026-12-29T12:00:00.000Z',
+  },
+];
+let enableBuiltinJsonLd = true;
+let editingPluginId = null;
 
 function allPresets() {
   return [...BUILTIN_TEMPLATE_PRESETS, ...(prefs.userPresets || [])];
@@ -1151,6 +1173,7 @@ function applyQueryPrefill() {
   const tab = (qs.get('tab') || '').trim().toLowerCase();
   if (tab === 'prefs' || tab === 'templates') switchPane('pane-prefs');
   else if (tab === 'global') switchPane('pane-global');
+  else if (tab === 'plugins') switchPane('pane-plugins');
   else if (tab === 'backup') switchPane('pane-backup');
   const domain = (qs.get('domain') || '').trim().toLowerCase();
   const rawDraft = qs.get('draft');
@@ -1617,7 +1640,8 @@ async function refreshExportPreview() {
     const domCount = Object.keys(backup.filterConfig?.domains || {}).length;
     const presetCount = (backup.settings?.userPresets || []).length;
     const hostCount = Object.keys(backup.companion?.hostLimits || {}).length;
-    sum.textContent = `Includes ${domCount} domain rule${domCount === 1 ? '' : 's'}, ${presetCount} custom preset${presetCount === 1 ? '' : 's'}, ${hostCount} hoster limit${hostCount === 1 ? '' : 's'}, global filter defaults, and extension preferences.`;
+  const plugCount = Array.isArray(backup?.settings?.userPlugins) ? backup.settings.userPlugins.length : 0;
+  sum.textContent = `Includes ${domCount} domain rule${domCount === 1 ? '' : 's'}, ${presetCount} custom preset${presetCount === 1 ? '' : 's'}, ${plugCount} user plugin${plugCount === 1 ? '' : 's'}, ${hostCount} hoster limit${hostCount === 1 ? '' : 's'}, global filter defaults, and extension preferences.`;
   } catch (err) {
     sum.textContent = `Could not generate backup preview: ${err?.message || err}`;
   }
@@ -1646,6 +1670,7 @@ function validateImportText() {
     `${s.domainCount} domain rule${s.domainCount === 1 ? '' : 's'}`,
     `${s.userPresetCount} custom preset${s.userPresetCount === 1 ? '' : 's'}`,
   ];
+  if (s.userPluginCount > 0) bits.push(`${s.userPluginCount} user plugin${s.userPluginCount === 1 ? '' : 's'}`);
   if (s.hostLimitCount > 0) bits.push(`${s.hostLimitCount} hoster limit${s.hostLimitCount === 1 ? '' : 's'}`);
   if (s.hasGlobalFilter) bits.push('global filter defaults');
   if (s.hasSettings) bits.push('extension preferences');
@@ -1762,13 +1787,296 @@ document.getElementById('bk-apply-btn')?.addEventListener('click', async () => {
   }
 });
 
+// ---- User Site Plugins Manager ----
+const SAMPLE_TEST_HTML = `<!doctype html><html><head><meta property="og:image" content="https://media.example.org/poster.jpg"></head><body>
+  <h1>Northern Lights</h1>
+  <a data-season="1" data-episode="1" data-title="First Light" data-stream="/streams/s01e01.m3u8" href="/watch/s01e01">S01E01</a>
+  <a data-season="1" data-episode="2" data-title="Polar Night" data-stream="/streams/s01e02.m3u8" href="/watch/s01e02">S01E02</a>
+</body></html>`;
+
+function updatePluginMetaPreview() {
+  const code = document.getElementById('pl-code')?.value || '';
+  const bar = document.getElementById('pl-meta-bar');
+  if (!bar) return;
+  const meta = extractPluginMetadata(code);
+  bar.innerHTML = '';
+  if (!meta.ok) {
+    const err = document.createElement('span');
+    err.style.color = 'var(--danger)';
+    err.textContent = meta.error;
+    bar.appendChild(err);
+    return;
+  }
+  const addChip = (text, cls = 'badge muted') => {
+    const s = document.createElement('span');
+    s.className = cls;
+    s.textContent = text;
+    bar.appendChild(s);
+  };
+  addChip(`id: ${meta.id}`);
+  addChip(`v${meta.version}`);
+  addChip(`discover()`, 'badge mp4');
+  if (meta.hasResolve) addChip(`resolve()`, 'badge mp4');
+  for (const m of meta.matches.slice(0, 4)) addChip(m, 'domain-chip-tag');
+}
+
+function loadPluginIntoEditor(plugin) {
+  const titleEl = document.getElementById('pl-editor-title');
+  const badgeEl = document.getElementById('pl-editor-badge');
+  const codeEl = document.getElementById('pl-code');
+  if (!codeEl) return;
+  if (!plugin) {
+    editingPluginId = null;
+    if (titleEl) titleEl.textContent = 'New Site Plugin';
+    if (badgeEl) { badgeEl.textContent = 'Draft'; badgeEl.className = 'badge muted'; }
+    codeEl.value = PLUGIN_STARTER_TEMPLATE;
+  } else {
+    editingPluginId = plugin.id;
+    if (titleEl) titleEl.textContent = `Editing: ${plugin.name}`;
+    if (badgeEl) { badgeEl.textContent = plugin.enabled === false ? 'Disabled' : 'Enabled'; badgeEl.className = `badge ${plugin.enabled === false ? 'drm' : 'mp4'}`; }
+    codeEl.value = plugin.code || PLUGIN_STARTER_TEMPLATE;
+  }
+  updatePluginMetaPreview();
+}
+
+function renderPluginsPane() {
+  const tbody = document.getElementById('plugin-rows');
+  const cnt = document.getElementById('plugin-count');
+  if (cnt) cnt.textContent = String(userPlugins.length + (enableBuiltinJsonLd ? 1 : 0));
+  if (!tbody) return;
+  tbody.innerHTML = '';
+
+  const all = [
+    ...userPlugins.map((p) => ({ ...p, builtin: false })),
+    { ...BUILTIN_JSONLD_PLUGIN_META, enabled: enableBuiltinJsonLd, builtin: true },
+  ];
+
+  for (const p of all) {
+    const tr = document.createElement('tr');
+    if (!p.builtin && p.id === editingPluginId) tr.className = 'selected';
+
+    const tdOn = document.createElement('td');
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.checked = p.enabled !== false;
+    cb.title = p.enabled !== false ? 'Disable plugin' : 'Enable plugin';
+    cb.onclick = async (ev) => {
+      ev.stopPropagation();
+      if (api) {
+        const res = await api.runtime.sendMessage({ type: 'togglePlugin', id: p.id, enabled: cb.checked });
+        if (res?.ok) {
+          if (p.builtin) enableBuiltinJsonLd = res.enableBuiltinJsonLd;
+          else userPlugins = sanitizeUserPlugins(res.plugins);
+        }
+      } else if (p.builtin) {
+        enableBuiltinJsonLd = cb.checked;
+      } else {
+        userPlugins = userPlugins.map((x) => (x.id === p.id ? { ...x, enabled: cb.checked } : x));
+      }
+      renderPluginsPane();
+    };
+    tdOn.appendChild(cb);
+
+    const tdName = document.createElement('td');
+    const strong = document.createElement('div');
+    strong.style.fontWeight = '600';
+    strong.textContent = `${p.name} v${p.version || '1.0.0'}`;
+    const desc = document.createElement('div');
+    desc.className = 'muted';
+    desc.textContent = p.description || p.id;
+    tdName.append(strong, desc);
+
+    const tdMatch = document.createElement('td');
+    const mCell = document.createElement('div');
+    mCell.className = 'domain-chip-cell';
+    for (const pat of (p.matches || []).slice(0, 4)) {
+      const tag = document.createElement('span');
+      tag.className = 'domain-chip-tag';
+      tag.textContent = pat;
+      mCell.appendChild(tag);
+    }
+    tdMatch.appendChild(mCell);
+
+    const tdType = document.createElement('td');
+    const tb = document.createElement('span');
+    tb.className = `badge ${p.builtin ? 'muted' : 'mp4'}`;
+    tb.textContent = p.builtin ? 'BUILT-IN' : 'USER JS';
+    tdType.appendChild(tb);
+
+    const tdAct = document.createElement('td');
+    tdAct.style.whiteSpace = 'nowrap';
+    if (!p.builtin) {
+      const editBtn = document.createElement('button');
+      editBtn.type = 'button';
+      editBtn.className = 'btn sm secondary';
+      editBtn.textContent = 'Edit';
+      editBtn.onclick = (ev) => {
+        ev.stopPropagation();
+        loadPluginIntoEditor(p);
+        renderPluginsPane();
+      };
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'btn sm danger';
+      delBtn.style.marginLeft = '4px';
+      delBtn.textContent = 'Delete';
+      delBtn.onclick = async (ev) => {
+        ev.stopPropagation();
+        if (api) {
+          const res = await api.runtime.sendMessage({ type: 'deletePlugin', id: p.id });
+          if (res?.ok) userPlugins = sanitizeUserPlugins(res.plugins);
+        } else {
+          userPlugins = userPlugins.filter((x) => x.id !== p.id);
+        }
+        if (editingPluginId === p.id) loadPluginIntoEditor(userPlugins[0] || null);
+        renderPluginsPane();
+        setStatus(`Deleted plugin "${p.name}".`);
+      };
+      tdAct.append(editBtn, delBtn);
+      tr.onclick = () => { loadPluginIntoEditor(p); renderPluginsPane(); };
+    } else {
+      const info = document.createElement('span');
+      info.className = 'muted';
+      info.textContent = 'JSON-LD';
+      tdAct.appendChild(info);
+    }
+
+    tr.append(tdOn, tdName, tdMatch, tdType, tdAct);
+    tbody.appendChild(tr);
+  }
+}
+
+document.getElementById('pl-code')?.addEventListener('input', updatePluginMetaPreview);
+
+document.getElementById('pl-new-btn')?.addEventListener('click', () => {
+  loadPluginIntoEditor(null);
+  renderPluginsPane();
+  document.getElementById('pl-code')?.focus();
+});
+
+document.getElementById('pl-template-btn')?.addEventListener('click', () => {
+  const el = document.getElementById('pl-code');
+  if (el) {
+    el.value = PLUGIN_STARTER_TEMPLATE;
+    updatePluginMetaPreview();
+  }
+});
+
+document.getElementById('pl-import-btn')?.addEventListener('click', () => {
+  document.getElementById('pl-file-input')?.click();
+});
+
+document.getElementById('pl-file-input')?.addEventListener('change', async (e) => {
+  const file = e.target.files?.[0];
+  if (!file) return;
+  const text = await file.text();
+  editingPluginId = null;
+  const codeEl = document.getElementById('pl-code');
+  if (codeEl) codeEl.value = text;
+  updatePluginMetaPreview();
+  setStatus(`Loaded ${file.name} into plugin editor — review and click Save plugin.`);
+  e.target.value = '';
+});
+
+document.getElementById('pl-export-btn')?.addEventListener('click', () => {
+  const code = document.getElementById('pl-code')?.value || '';
+  const meta = extractPluginMetadata(code);
+  const slug = meta.id || 'streamcatch-plugin';
+  const blob = new Blob([`${code.trimEnd()}\n`], { type: 'text/javascript' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `${slug}.streamcatch.js`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  setStatus(`Exported ${slug}.streamcatch.js.`);
+});
+
+document.getElementById('pl-validate-btn')?.addEventListener('click', async () => {
+  const code = document.getElementById('pl-code')?.value || '';
+  const out = document.getElementById('pl-test-output');
+  const meta = extractPluginMetadata(code);
+  if (!meta.ok) {
+    if (out) out.textContent = `Validation failed: ${meta.error}`;
+    return;
+  }
+  const sb = await validatePluginInSandbox(code);
+  if (!sb.ok) {
+    if (out) out.textContent = `Sandbox syntax/runtime error: ${sb.error}`;
+    return;
+  }
+  if (out) {
+    out.textContent = `Valid plugin "${meta.name}" (id: ${meta.id}, v${meta.version}) · ${meta.matches.length} match pattern(s) · discover(): OK · resolve(): ${meta.hasResolve ? 'OK' : 'optional (uses hoster URL)'}`;
+  }
+});
+
+document.getElementById('pl-run-test-btn')?.addEventListener('click', async () => {
+  const code = document.getElementById('pl-code')?.value || '';
+  const testUrl = document.getElementById('pl-test-url')?.value.trim() || 'https://video.example.org/shows/northern-lights';
+  const sampleHtml = document.getElementById('pl-test-html')?.value.trim() || SAMPLE_TEST_HTML;
+  const out = document.getElementById('pl-test-output');
+  if (out) out.textContent = 'Running discover(ctx) inside isolated sandbox…';
+  const fetchRpc = api ? (url, options) => api.runtime.sendMessage({ type: 'pluginFetch', url, options }) : null;
+  const res = await runPluginDiscover({ id: 'test', name: 'Test', code }, { url: testUrl, html: sampleHtml, title: 'Sample Page' }, fetchRpc);
+  if (!res.ok) {
+    if (out) out.textContent = `Error: ${res.error}`;
+    return;
+  }
+  const cat = res.catalog;
+  const epLines = cat.seasons.flatMap((s) => s.episodes.map((e) => `  • ${e.code || e.id} ${e.title} [${e.hosters.map((h) => h.name).join(', ')}]`));
+  if (out) {
+    out.textContent = `OK (${cat.kind}) "${cat.title}" — ${cat.seasons.length} season(s), ${cat.totalEpisodes} item(s):\n${epLines.slice(0, 6).join('\n')}${res.logs?.length ? `\nLogs: ${res.logs.join(' | ')}` : ''}`;
+  }
+});
+
+document.getElementById('pl-save-btn')?.addEventListener('click', async () => {
+  const code = document.getElementById('pl-code')?.value || '';
+  const meta = extractPluginMetadata(code);
+  if (!meta.ok) {
+    setStatus(`Cannot save plugin: ${meta.error}`);
+    return;
+  }
+  const payload = {
+    id: meta.id,
+    name: meta.name,
+    version: meta.version,
+    description: meta.description,
+    matches: meta.matches,
+    enabled: true,
+    code,
+  };
+  if (api) {
+    const res = await api.runtime.sendMessage({ type: 'savePlugin', plugin: payload, previousId: editingPluginId });
+    if (!res?.ok) {
+      setStatus(`Save failed: ${res?.error || 'unknown error'}`);
+      return;
+    }
+    userPlugins = sanitizeUserPlugins(res.plugins);
+    editingPluginId = res.plugin.id;
+  } else {
+    const prev = editingPluginId || payload.id;
+    userPlugins = [payload, ...userPlugins.filter((p) => p.id !== prev && p.id !== payload.id)];
+    editingPluginId = payload.id;
+  }
+  renderPluginsPane();
+  loadPluginIntoEditor(userPlugins.find((p) => p.id === editingPluginId) || null);
+  setStatus(`Saved plugin "${meta.name}" (${meta.matches.join(', ')}).`);
+});
+
 if (api) {
   Promise.all([
     api.runtime.sendMessage({ type: 'getFilterConfig' }),
     api.runtime.sendMessage({ type: 'getTabState' }),
     api.runtime.sendMessage({ type: 'getJobs' }).catch(() => null),
-  ]).then(([fRes, tRes, jRes]) => {
+    api.runtime.sendMessage({ type: 'getPlugins' }).catch(() => null),
+  ]).then(([fRes, tRes, jRes, pRes]) => {
     if (fRes?.ok && fRes.filterConfig) config = fRes.filterConfig;
+    if (pRes?.ok) {
+      userPlugins = sanitizeUserPlugins(pRes.plugins);
+      enableBuiltinJsonLd = pRes.enableBuiltinJsonLd !== false;
+    }
     if (tRes?.settings) {
       prefs = {
         defaultContainer: tRes.settings.defaultContainer || 'mkv',
@@ -1821,9 +2129,15 @@ if (api) {
       exampleSamples = [...fromJobs, ...DEMO_TEMPLATE_SAMPLES];
     }
     renderAll();
+    renderPluginsPane();
+    loadPluginIntoEditor(userPlugins[0] || null);
     applyQueryPrefill();
   });
 } else {
   renderAll();
+  renderPluginsPane();
+  loadPluginIntoEditor(userPlugins[0] || null);
+  const testHtmlEl = document.getElementById('pl-test-html');
+  if (testHtmlEl) testHtmlEl.value = SAMPLE_TEST_HTML;
   applyQueryPrefill();
 }

@@ -15,6 +15,7 @@
       <button class="active" id="tab-domains" data-pane="pane-domains">Per-Domain Rules (<span id="domain-count">0</span>)</button>
       <button id="tab-global" data-pane="pane-global">Global Defaults</button>
       <button id="tab-prefs" data-pane="pane-prefs">Template Builder &amp; Defaults</button>
+      <button id="tab-plugins" data-pane="pane-plugins">Plugins (<span id="plugin-count">0</span>)</button>
       <button id="tab-backup" data-pane="pane-backup">Backup &amp; Import</button>
     </div>
 
@@ -485,7 +486,67 @@
       </div>
     </div>
 
-    <!-- PANE 4: Settings Backup & Import -->
+    <!-- PANE 4: User Site Plugins -->
+    <div id="pane-plugins" class="hidden" style="display:flex; flex-direction:column; gap:12px;">
+      <div class="panel">
+        <div class="toolbar-row">
+          <h2 style="margin-right:auto;">Site Provider Plugins (JavaScript)</h2>
+          <button type="button" class="btn sm" id="pl-new-btn">+ New plugin</button>
+          <button type="button" class="btn sm secondary" id="pl-import-btn">Import .js file…</button>
+          <input id="pl-file-input" type="file" accept=".js,.mjs,text/javascript,application/javascript" class="hidden">
+        </div>
+        <div class="muted">
+          Drop in site-specific JavaScript provider plugins that return shows, movies, seasons, episodes, hosters, resolutions, and languages. User plugins execute inside an isolated null-origin sandbox with zero access to extension storage or APIs.
+        </div>
+        <div class="rules-grid-wrap">
+          <table class="rules selectable" aria-label="Installed site plugins">
+            <thead>
+              <tr>
+                <th style="width:1%;">On</th>
+                <th>Plugin</th>
+                <th>Match Patterns</th>
+                <th>Type</th>
+                <th style="width:1%;">Actions</th>
+              </tr>
+            </thead>
+            <tbody id="plugin-rows"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="editor-panel" id="plugin-editor">
+        <div class="editor-head">
+          <h3 id="pl-editor-title">New Site Plugin</h3>
+          <span class="badge muted" id="pl-editor-badge">Draft</span>
+          <span class="spacer" style="flex:1;"></span>
+          <button type="button" class="btn sm secondary" id="pl-template-btn">Reset starter template</button>
+          <button type="button" class="btn sm secondary" id="pl-validate-btn">Validate</button>
+          <button type="button" class="btn sm secondary" id="pl-export-btn">Export .js</button>
+          <button type="button" class="btn" id="pl-save-btn">Save plugin</button>
+        </div>
+
+        <div class="plugin-meta-bar" id="pl-meta-bar">
+          Edit or paste a plugin script exporting <code>id</code>, <code>name</code>, <code>matches</code>, <code>discover(ctx)</code>, and optional <code>resolve(episode, selection, ctx)</code>.
+        </div>
+
+        <div class="field">
+          <label for="pl-code">Plugin JavaScript source (<code>export default { id, name, matches, async discover(ctx), async resolve(ep, sel, ctx) }</code>)</label>
+          <textarea id="pl-code" class="plugin-code-editor" rows="16" spellcheck="false"></textarea>
+        </div>
+
+        <div class="section-box">
+          <h4>Sandbox Dry-Run Tester</h4>
+          <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+            <input id="pl-test-url" type="text" value="https://video.example.org/shows/northern-lights" placeholder="Test page URL (https://...)" style="flex:1; min-width:220px; padding:5px 8px; border-radius:6px; border:1px solid var(--line); background:var(--input-bg); color:var(--fg);">
+            <button type="button" class="btn sm secondary" id="pl-run-test-btn">Run discover() on sample HTML</button>
+          </div>
+          <textarea id="pl-test-html" rows="3" spellcheck="false" placeholder="Optional sample HTML for dry-run testing..." style="font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px;"></textarea>
+          <div class="preview-box" id="pl-test-output">Click "Validate" or "Run discover() on sample HTML" to test this plugin inside the isolated sandbox.</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- PANE 5: Settings Backup & Import -->
     <div id="pane-backup" class="panel hidden">
       <h2>Settings Backup &amp; Import (JSON)</h2>
       <div class="grid-2">

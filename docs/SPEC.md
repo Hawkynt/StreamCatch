@@ -470,7 +470,7 @@ HTTP endpoints:
 
 - Single source tree (`extension/`); `tools/build.mjs` emits `dist/chromium/` and `dist/firefox/`
   with target-specific Manifest V3 `manifest.json`:
-  - Chromium (`minimum_chrome_version: "116"`): `background.service_worker`, `permissions: ["webRequest", "tabs", "scripting", "storage", "downloads", "alarms", "nativeMessaging"]`, `host_permissions: ["<all_urls>"]`.
+  - Chromium (`minimum_chrome_version: "116"`): `background.service_worker`, `permissions: ["webRequest", "tabs", "scripting", "storage", "downloads", "alarms", "nativeMessaging"]`, `host_permissions: ["<all_urls>"]`, and `"sandbox": { "pages": ["src/ui/plugin-sandbox.html"] }` with sandbox CSP `"sandbox allow-scripts; script-src 'self' 'unsafe-eval'"` for isolated user plugin execution.
   - Firefox (`strict_min_version: "128.0"`): `background.scripts`, `browser_specific_settings.gecko`
     with `id: "streamcatch@hawkynt.github.io"` and `data_collection_permissions: { required: ["none"] }`.
 - **Direct browser fallback:** When the companion is offline and cannot be autostarted, progressive
@@ -497,3 +497,47 @@ HTTP endpoints:
 - **HTTP Byte-Range requests**: IETF RFC 9110 §14 (reference material; rung 3).
 - **Muxing & container metadata**: FFmpeg documentation (`ffmpeg`, `ffprobe`, LGPL/GPL external tool
   invoked as a subprocess by the user).
+
+## 12. User site plugin system & batch catalog selection
+
+StreamCatch ships zero site-specific scrapers for third-party streaming sites. Instead, users can
+author or import their own site-specific JavaScript provider plugins (`.js`) that return structured
+catalog metadata (shows, movies, seasons, episodes, hosters, resolutions, and languages), feeding
+into StreamCatch's standard selection UI, filter rules, metadata lookup, and download pipeline.
+
+### 12.1 Plugin module contract
+
+Each user plugin is a JavaScript file exporting a provider object (`export default { ... }`,
+`module.exports = { ... }`, or returning a plain object):
+
+- `id` (string, required): unique slug (auto-derived from `name` if omitted).
+- `name` (string, required): display name shown in the Plugins Manager and Catalog picker.
+- `version` (string, optional): semantic version (default `"1.0.0"`).
+- `description` (string, optional): short summary.
+- `matches` (string[], required): URL match patterns (e.g. `"*://*.example.org/*"`, `"*.example.org"`,
+  or `/regex/`).
+- `async discover(ctx)` (required): receives `{ url, html, title, parseHtml(str), resolveUrl(rel, base), fetchText(url, opts), fetchJson(url, opts), log(msg) }` and returns a catalog object:
+  - `kind`: `"series" | "movie" | "playlist"`
+  - `title`, `year?`, `posterUrl?`
+  - `seasons`: `[{ season, title?, episodes: [{ id, season?, episode?, title, url?, year?, durationSeconds?, languages?: string[], resolutions?: string[], hosters?: [{ id?, name, url?, streamType?, language?, resolution?, headers? }] }] }]`
+    (flat `episodes` or `items` arrays are also accepted and normalized into a single group).
+- `async resolve(episode, selection, ctx)` (optional): given the selected `episode` and user choice
+  `{ hoster, language, resolution, filename }`, returns `{ streamUrl, streamType?, headers?, audioTracks?, subtitleTracks?, filename?, pageUrl? }`. When omitted, StreamCatch uses the selected
+  hoster's `url` (or `episode.url`).
+
+### 12.2 Isolation & execution model
+
+- **Built-in Schema.org JSON-LD provider (`builtin-jsonld`):** pure ES-module parser (zero `eval`,
+  runs in both Chromium and Firefox) extracting standard `TVSeries`, `TVSeason`, `TVEpisode`,
+  `Movie`, `VideoObject`, and `ItemList` JSON-LD blocks on any webpage.
+- **User JS plugins:** executed inside a null-origin sandboxed iframe (`src/ui/plugin-sandbox.html`,
+  declared via MV3 `"sandbox"` in Chromium) with zero access to browser extension APIs, extension
+  storage, or cookies. Network helper calls (`ctx.fetchText`, `ctx.fetchJson`) pass over structured
+  `postMessage` RPC to the background service worker, which restricts fetches strictly to `http:`
+  and `https:` URLs.
+- **Pipeline handoff:** resolved stream URLs enter the existing companion probe, DRM check, domain
+  filter, track preference, metadata lookup, template naming, deduplication, and temp-first
+  multi-segment download pipeline. Items resolving to a `pageUrl` open in a tab for StreamCatch's
+  passive stream detector.
+- **Storage & backup:** user plugins are stored in `storage.local` under `settings.userPlugins` and
+  are included in portable `streamcatch.settings.v1` Backup & Import payloads.

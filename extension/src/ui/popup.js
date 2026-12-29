@@ -2,6 +2,9 @@
 import { DEFAULT_PREFERENCES, pickPreferredVariant, pickPreferredTracks } from '../domain/preferences.js';
 import { deriveSimilarDomainRule } from '../domain/filters.js';
 import { normalizeSegmentBars } from '../domain/progress.js';
+import { LANGUAGES } from '../domain/languages.js';
+import { normalizeCatalog, pickPreferredEpisodeChoice, sanitizeUserPlugins } from '../domain/plugins.js';
+import { runPluginDiscover, runPluginResolve } from './plugin-runner.js';
 import {
   evaluateCompanionStatus,
   detectShellProfile,
@@ -18,6 +21,48 @@ const DEMO_STATE = {
   tab: { id: 1, url: 'https://video.example.org/watch/alpine-winter', title: 'Alpine Winter Documentary - ExampleTV' },
   host: 'video.example.org',
   suggestedFilename: 'Alpine Winter Documentary',
+  matchingPlugins: [
+    { id: 'example-catalog', name: 'Example Media Catalog', version: '1.0.0', builtin: false },
+  ],
+  demoCatalog: normalizeCatalog({
+    kind: 'series',
+    title: 'Northern Lights',
+    year: 2024,
+    seasons: [
+      {
+        season: 1,
+        title: 'Season 1',
+        episodes: [
+          {
+            id: 's1e1', season: 1, episode: 1, title: 'First Light',
+            languages: ['deu', 'eng'], resolutions: ['1080p', '720p'],
+            hosters: [{ id: 'h1', name: 'StreamHub HLS', url: 'https://cdn1.example.org/nl/s1e1-de.m3u8', streamType: 'hls', language: 'deu', resolution: '1080p' }],
+          },
+          {
+            id: 's1e2', season: 1, episode: 2, title: 'Polar Night',
+            languages: ['deu', 'eng'], resolutions: ['1080p', '720p'],
+            hosters: [{ id: 'h1', name: 'StreamHub HLS', url: 'https://cdn1.example.org/nl/s1e2-de.m3u8', streamType: 'hls', language: 'deu', resolution: '1080p' }],
+          },
+          {
+            id: 's1e3', season: 1, episode: 3, title: 'Magnetic Horizon',
+            languages: ['deu', 'eng', 'jpn'], resolutions: ['1080p', '720p'],
+            hosters: [{ id: 'h1', name: 'StreamHub HLS', url: 'https://cdn1.example.org/nl/s1e3-de.m3u8', streamType: 'hls', language: 'deu', resolution: '1080p' }],
+          },
+        ],
+      },
+      {
+        season: 2,
+        title: 'Season 2',
+        episodes: [
+          {
+            id: 's2e1', season: 2, episode: 1, title: 'Solstice',
+            languages: ['deu', 'eng'], resolutions: ['2160p', '1080p'],
+            hosters: [{ id: 'h1', name: 'StreamHub HLS', url: 'https://cdn1.example.org/nl/s2e1-4k.m3u8', streamType: 'hls', language: 'deu', resolution: '2160p' }],
+          },
+        ],
+      },
+    ],
+  }),
   effective: { matchedPattern: '*.example.org', minSizeBytes: 524288, minDurationSeconds: 15, minHeight: 240, autoDownload: true },
   companion: { ok: true, version: '0.1.0', protocolVersion: 7, ffmpeg: true, ytdlp: true, activeJobs: 2 },
   demoJobs: [
@@ -117,6 +162,227 @@ let openCtxMenu = null;
 let companionHelpOpen = null; // null = auto (open on offline/outdated), true/false = manual toggle
 let companionShellChoice = null;
 let companionActionChoice = null;
+
+// Inline popup catalog / multi-episode selector state (powered by matched user plugin)
+const LANG_BY_CODE = new Map(LANGUAGES.map((l) => [l.code, l]));
+let popupCatalog = null;
+let popupCatalogPlugin = null;
+let popupCatalogDoc = null;
+let popupCatalogTabUrl = '';
+let popupCatalogSeason = 'all';
+let popupCatalogLang = 'auto';
+const popupCatalogSelected = new Set();
+const popupCatalogStatus = new Map(); // ep.id -> { cls, text, title }
+
+function formatLangFlags(codes) {
+  const list = Array.isArray(codes) ? codes : [];
+  return list.map((c) => {
+    const info = LANG_BY_CODE.get(c);
+    return info ? info.flag : c.toUpperCase();
+  }).join(' ');
+}
+
+function formatLangNames(codes) {
+  const list = Array.isArray(codes) ? codes : [];
+  return list.map((c) => {
+    const info = LANG_BY_CODE.get(c);
+    return info ? `${info.flag} ${info.name} (${info.code.toUpperCase()})` : c.toUpperCase();
+  }).join(', ');
+}
+
+function getPopupCatalogVisibleEpisodes() {
+  if (!popupCatalog?.seasons) return [];
+  if (popupCatalogSeason === 'all') return popupCatalog.seasons.flatMap((s) => s.episodes || []);
+  const sNum = Number(popupCatalogSeason);
+  return popupCatalog.seasons.find((s) => s.season === sNum)?.episodes || [];
+}
+
+function updatePopupSeriesActionButton() {
+  const btn = document.getElementById('series-download');
+  if (!btn) return;
+  btn.textContent = `Download selected (${popupCatalogSelected.size})`;
+  btn.disabled = popupCatalogSelected.size === 0;
+}
+
+function renderPopupSeriesPanel() {
+  const panel = document.getElementById('series-panel');
+  const kindEl = document.getElementById('series-kind');
+  const titleEl = document.getElementById('series-title');
+  const controlsEl = document.getElementById('series-controls');
+  const seasonSel = document.getElementById('series-season');
+  const langSel = document.getElementById('series-language');
+  const listEl = document.getElementById('series-list');
+  const actEl = document.getElementById('series-actions');
+  if (!panel) return;
+
+  const customMatched = (currentState?.matchingPlugins || []).filter((p) => !p.builtin);
+  if (customMatched.length === 0 && !popupCatalog) {
+    panel.classList.add('hidden');
+    return;
+  }
+  panel.classList.remove('hidden');
+
+  if (!popupCatalog || popupCatalog.totalEpisodes === 0) {
+    if (kindEl) kindEl.textContent = 'PLUGIN';
+    if (titleEl) titleEl.textContent = customMatched[0]?.name || 'Site Plugin';
+    controlsEl?.classList.add('hidden');
+    listEl?.classList.add('hidden');
+    actEl?.classList.add('hidden');
+    return;
+  }
+
+  if (kindEl) kindEl.textContent = (popupCatalog.kind || 'series').toUpperCase();
+  if (titleEl) titleEl.textContent = `${popupCatalog.title}${popupCatalog.year ? ` (${popupCatalog.year})` : ''}`;
+  controlsEl?.classList.remove('hidden');
+  listEl?.classList.remove('hidden');
+  actEl?.classList.remove('hidden');
+
+  if (seasonSel) {
+    seasonSel.innerHTML = '';
+    if (popupCatalog.seasons.length > 1) {
+      const allOpt = document.createElement('option');
+      allOpt.value = 'all';
+      allOpt.textContent = `All seasons (${popupCatalog.totalEpisodes})`;
+      if (popupCatalogSeason === 'all') allOpt.selected = true;
+      seasonSel.appendChild(allOpt);
+    }
+    for (const s of popupCatalog.seasons) {
+      const o = document.createElement('option');
+      o.value = String(s.season);
+      o.textContent = `${s.title} (${s.episodes.length})`;
+      if (popupCatalogSeason === String(s.season) || popupCatalog.seasons.length === 1) o.selected = true;
+      seasonSel.appendChild(o);
+    }
+  }
+
+  if (langSel) {
+    langSel.innerHTML = '';
+    const autoOpt = document.createElement('option');
+    autoOpt.value = 'auto';
+    autoOpt.textContent = '🌐 Auto language';
+    if (popupCatalogLang === 'auto') autoOpt.selected = true;
+    langSel.appendChild(autoOpt);
+    for (const code of popupCatalog.allLanguages || []) {
+      const info = LANG_BY_CODE.get(code);
+      const o = document.createElement('option');
+      o.value = code;
+      o.textContent = info ? `${info.flag} ${info.name} (${info.code.toUpperCase()})` : code.toUpperCase();
+      if (popupCatalogLang === code) o.selected = true;
+      langSel.appendChild(o);
+    }
+  }
+
+  if (listEl) {
+    listEl.innerHTML = '';
+    const visible = getPopupCatalogVisibleEpisodes();
+    for (const ep of visible) {
+      const row = document.createElement('label');
+      row.className = 'series-row';
+
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.checked = popupCatalogSelected.has(ep.id);
+      cb.onchange = () => {
+        if (cb.checked) popupCatalogSelected.add(ep.id);
+        else popupCatalogSelected.delete(ep.id);
+        updatePopupSeriesActionButton();
+      };
+      row.appendChild(cb);
+
+      if (ep.code) {
+        const epCode = document.createElement('span');
+        epCode.className = 'series-ep';
+        epCode.textContent = ep.code;
+        row.appendChild(epCode);
+      }
+
+      const titleSpan = document.createElement('span');
+      titleSpan.className = 'series-title-text';
+      titleSpan.textContent = ep.title;
+      titleSpan.title = ep.title;
+      row.appendChild(titleSpan);
+
+      if (ep.languages?.length > 0) {
+        const flags = document.createElement('span');
+        flags.className = 'series-langs';
+        flags.textContent = formatLangFlags(ep.languages);
+        flags.title = `Available languages: ${formatLangNames(ep.languages)}`;
+        row.appendChild(flags);
+      }
+
+      if (ep.resolutions?.[0]) {
+        const res = document.createElement('span');
+        res.className = 'series-res';
+        res.textContent = ep.resolutions[0];
+        row.appendChild(res);
+      }
+
+      const st = popupCatalogStatus.get(ep.id);
+      if (st) {
+        const stEl = document.createElement('span');
+        stEl.className = `series-ep-st ${st.cls || ''}`;
+        stEl.textContent = st.text;
+        if (st.title) stEl.title = st.title;
+        row.appendChild(stEl);
+      }
+      listEl.appendChild(row);
+    }
+  }
+  updatePopupSeriesActionButton();
+}
+
+async function scanPopupCatalog({ force = false } = {}) {
+  const stEl = document.getElementById('series-status');
+  const customMatched = (currentState?.matchingPlugins || []).filter((p) => !p.builtin);
+  if (customMatched.length === 0) return;
+  if (!api) {
+    if (currentState?.demoCatalog) {
+      popupCatalog = currentState.demoCatalog;
+      popupCatalogPlugin = customMatched[0];
+      popupCatalogSelected.clear();
+      popupCatalogSelected.add('s1e1');
+      popupCatalogSelected.add('s1e2');
+      popupCatalogStatus.clear();
+      popupCatalogStatus.set('s1e1', { cls: 'series-ok', text: '✓', title: 'Queued' });
+      renderPopupSeriesPanel();
+    }
+    return;
+  }
+  const tabUrl = currentState?.tab?.url || '';
+  if (!force && popupCatalog && popupCatalogTabUrl === tabUrl) {
+    renderPopupSeriesPanel();
+    return;
+  }
+  if (stEl) stEl.textContent = `Scanning with ${customMatched[0].name}…`;
+  const [plugRes, docRes] = await Promise.all([
+    api.runtime.sendMessage({ type: 'getPlugins' }),
+    api.runtime.sendMessage({ type: 'getTabDocument', tabId: currentState?.tab?.id }),
+  ]);
+  const fullPlugin = sanitizeUserPlugins(plugRes?.plugins).find((p) => p.id === customMatched[0].id);
+  if (!fullPlugin || !docRes?.ok) {
+    if (stEl) stEl.textContent = docRes?.error || 'Could not scan tab with plugin.';
+    return;
+  }
+  popupCatalogPlugin = fullPlugin;
+  popupCatalogDoc = docRes;
+  popupCatalogTabUrl = tabUrl;
+  const fetchRpc = (url, options) => api.runtime.sendMessage({ type: 'pluginFetch', url, options });
+  const run = await runPluginDiscover(fullPlugin, docRes, fetchRpc);
+  if (!run.ok) {
+    if (stEl) stEl.textContent = `Plugin error: ${run.error}`;
+    return;
+  }
+  popupCatalog = run.catalog;
+  popupCatalogSeason = popupCatalog.seasons.length === 1 ? String(popupCatalog.seasons[0].season) : 'all';
+  popupCatalogSelected.clear();
+  popupCatalogStatus.clear();
+  renderPopupSeriesPanel();
+  if (stEl) {
+    stEl.textContent = popupCatalog.totalEpisodes > 0
+      ? `${popupCatalog.totalEpisodes} item(s) via ${fullPlugin.name}`
+      : `${fullPlugin.name} found 0 items on this page.`;
+  }
+}
 
 function renderCompanionStatus(state) {
   const health = evaluateCompanionStatus(state?.companion);
@@ -594,6 +860,10 @@ function render(state) {
   if (state.autoEvent?.text && !document.getElementById('status').textContent) {
     setStatus(state.autoEvent.text);
   }
+  renderPopupSeriesPanel();
+  if ((state.matchingPlugins || []).some((p) => !p.builtin)) {
+    void scanPopupCatalog({ force: false });
+  }
   if (state.demoJobs) renderPopupDownloads(state.demoJobs);
 
   renderCompanionStatus(state);
@@ -832,6 +1102,129 @@ document.getElementById('open-downloads').addEventListener('click', () => {
 });
 document.getElementById('open-manager').addEventListener('click', () => {
   api?.runtime.sendMessage({ type: 'openManager', tabId: currentState?.tab?.id, view: 'manager' });
+});
+
+document.getElementById('series-refresh')?.addEventListener('click', () => {
+  void scanPopupCatalog({ force: true });
+});
+
+document.getElementById('series-open-full')?.addEventListener('click', () => {
+  api?.runtime.sendMessage({ type: 'openManager', tabId: currentState?.tab?.id, view: 'catalog' });
+});
+
+document.getElementById('series-season')?.addEventListener('change', (e) => {
+  popupCatalogSeason = e.target.value || 'all';
+  renderPopupSeriesPanel();
+});
+
+document.getElementById('series-language')?.addEventListener('change', (e) => {
+  popupCatalogLang = e.target.value || 'auto';
+});
+
+document.getElementById('series-select-all')?.addEventListener('click', () => {
+  for (const ep of getPopupCatalogVisibleEpisodes()) popupCatalogSelected.add(ep.id);
+  renderPopupSeriesPanel();
+});
+
+document.getElementById('series-select-none')?.addEventListener('click', () => {
+  for (const ep of getPopupCatalogVisibleEpisodes()) popupCatalogSelected.delete(ep.id);
+  renderPopupSeriesPanel();
+});
+
+document.getElementById('series-download')?.addEventListener('click', async () => {
+  const stEl = document.getElementById('series-status');
+  if (!popupCatalog) return;
+  const allEps = popupCatalog.seasons.flatMap((s) => s.episodes || []);
+  const selected = allEps.filter((ep) => popupCatalogSelected.has(ep.id));
+  if (selected.length === 0) return;
+  if (!api) {
+    for (const ep of selected) popupCatalogStatus.set(ep.id, { cls: 'series-ok', text: '✓' });
+    renderPopupSeriesPanel();
+    if (stEl) stEl.textContent = `Preview mode: queued ${selected.length} episode(s).`;
+    return;
+  }
+  const btn = document.getElementById('series-download');
+  if (btn) btn.disabled = true;
+  const container = currentState?.settings?.defaultContainer || 'mkv';
+  const basePrefs = { ...DEFAULT_PREFERENCES, ...(currentState?.settings?.preferences || {}) };
+  const prefs = popupCatalogLang !== 'auto'
+    ? { ...basePrefs, preferredAudioLanguages: [popupCatalogLang, ...(basePrefs.preferredAudioLanguages || [])] }
+    : basePrefs;
+  const fetchRpc = (url, options) => api.runtime.sendMessage({ type: 'pluginFetch', url, options });
+  let okCount = 0;
+  let dupCount = 0;
+  let errCount = 0;
+
+  for (const ep of selected) {
+    popupCatalogStatus.set(ep.id, { cls: '', text: '…' });
+    renderPopupSeriesPanel();
+    const pick = pickPreferredEpisodeChoice(ep, prefs);
+    const defaultFilename = ep.season != null && ep.episode != null
+      ? `${popupCatalog.title} - S${String(ep.season).padStart(2, '0')}E${String(ep.episode).padStart(2, '0')}`
+      : ep.title;
+    const resRun = await runPluginResolve(
+      popupCatalogPlugin,
+      ep,
+      { hoster: pick.hoster, language: pick.language, resolution: pick.resolution, filename: defaultFilename },
+      popupCatalogDoc || { url: currentState?.tab?.url || '', title: currentState?.tab?.title || '' },
+      fetchRpc,
+    );
+    if (!resRun.ok || !resRun.resolved) {
+      errCount += 1;
+      popupCatalogStatus.set(ep.id, { cls: 'series-fail', text: '✗', title: resRun.error || 'Resolve failed' });
+      renderPopupSeriesPanel();
+      continue;
+    }
+    const r = resRun.resolved;
+    const qRes = await api.runtime.sendMessage({
+      type: 'queueCatalogItem',
+      item: {
+        streamUrl: r.streamUrl,
+        streamType: r.streamType,
+        pageUrl: r.pageUrl || ep.url || currentState?.tab?.url || '',
+        headers: r.headers,
+        filename: r.filename || defaultFilename,
+        container,
+        pageHost: currentState?.host || '',
+        faviconUrl: currentState?.tab?.favIconUrl || '',
+        language: r.language || pick.language || '',
+        audioTracks: r.audioTracks,
+        subtitleTracks: r.subtitleTracks,
+        episodeMeta: {
+          kind: popupCatalog.kind,
+          show: popupCatalog.title,
+          title: popupCatalog.title,
+          year: ep.year || popupCatalog.year,
+          season: ep.season,
+          episode: ep.episode,
+          episodeTitle: ep.title,
+          posterUrl: ep.posterUrl || popupCatalog.posterUrl || '',
+        },
+      },
+    });
+    if (qRes?.ok) {
+      if (qRes.deduplicated) {
+        dupCount += 1;
+        popupCatalogStatus.set(ep.id, { cls: 'series-dup', text: 'dup', title: 'Already in queue' });
+      } else {
+        okCount += 1;
+        popupCatalogStatus.set(ep.id, { cls: 'series-ok', text: qRes.mode === 'tab' ? 'tab' : '✓', title: 'Queued' });
+      }
+    } else {
+      errCount += 1;
+      popupCatalogStatus.set(ep.id, { cls: 'series-fail', text: '✗', title: qRes?.error || 'Failed' });
+    }
+    renderPopupSeriesPanel();
+  }
+  if (btn) btn.disabled = popupCatalogSelected.size === 0;
+  if (stEl) {
+    const bits = [];
+    if (okCount > 0) bits.push(`${okCount} queued`);
+    if (dupCount > 0) bits.push(`${dupCount} already queued`);
+    if (errCount > 0) bits.push(`${errCount} failed`);
+    stEl.textContent = bits.join(' · ') || 'Done.';
+  }
+  void pollPopupJobs();
 });
 document.getElementById('open-filters').addEventListener('click', () => {
   api?.runtime.sendMessage({

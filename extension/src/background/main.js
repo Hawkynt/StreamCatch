@@ -12,6 +12,12 @@ import {
 import { deriveFilename, selectFilenameContext, samePageUrl } from '../domain/naming.js';
 import { resolvePresetById, applyMediaPreset, resolveStreamMetadataPlan } from '../domain/templates.js';
 import { exportBackupPayload, parseBackupPayload, applyBackup } from '../domain/backup.js';
+import {
+  BUILTIN_JSONLD_PLUGIN_META,
+  findMatchingPlugins,
+  sanitizeUserPlugins,
+  extractPluginMetadata,
+} from '../domain/plugins.js';
 import { DEFAULT_PREFERENCES, pickPreferredVariant, pickPreferredTracks } from '../domain/preferences.js';
 import { computeBadgeState, isDocumentNavigation, claimedUrlSetFromJobs, excludeClaimedStreams } from '../domain/badge.js';
 import { COMPANION_HEADER, DEFAULT_PORT, validateDownloadJob, resolveEffectiveUserAgent } from '../domain/protocol.js';
@@ -41,7 +47,9 @@ const DEFAULT_SETTINGS = {
   defaultThumbnailSaveSidecar: false,
   defaultPresetId: '',
   enableMetadataLookup: true,
+  enableBuiltinJsonLd: true,
   userPresets: [],
+  userPlugins: [],
   preferences: {
     preferredResolutions: ['2160p', '1080p', '720p', '480p'],
     preferredAudioLanguages: ['deu', 'eng'],
@@ -1245,11 +1253,24 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           template: evalRes.effective?.filenameTemplate || settings.filenameTemplate,
         });
 
+        const matchingPlugins = findMatchingPlugins(
+          tab.url || '',
+          sanitizeUserPlugins(settings.userPlugins),
+          { includeBuiltin: settings.enableBuiltinJsonLd !== false },
+        ).map((p) => ({
+          id: p.id,
+          name: p.name,
+          version: p.version || '1.0.0',
+          builtin: Boolean(p.builtin),
+          matches: p.matches || [],
+        }));
+
         return {
           ok: true,
           tab: { id: tab.id, url: tab.url, title: tab.title, favIconUrl: tab.favIconUrl || '' },
           pageMeta,
           suggestedFilename,
+          matchingPlugins,
           autoEvent: autoEvents.get(tab.id) || null,
           ...evalRes,
           companion,
@@ -1544,6 +1565,274 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           settings: nextSettings,
           filterConfig: applied.filterConfig,
         };
+      }
+
+      case 'getPlugins': {
+        const settings = await getSettings();
+        return {
+          ok: true,
+          plugins: sanitizeUserPlugins(settings.userPlugins),
+          enableBuiltinJsonLd: settings.enableBuiltinJsonLd !== false,
+          builtin: BUILTIN_JSONLD_PLUGIN_META,
+        };
+      }
+
+      case 'savePlugin': {
+        const settings = await getSettings();
+        const code = typeof msg.plugin?.code === 'string' ? msg.plugin.code.trim() : '';
+        const meta = extractPluginMetadata(code);
+        if (!meta.ok) return { ok: false, error: meta.error };
+        const cur = sanitizeUserPlugins(settings.userPlugins);
+        const incoming = sanitizeUserPlugins([{
+          ...msg.plugin,
+          id: msg.plugin?.id || meta.id,
+          name: msg.plugin?.name || meta.name,
+          version: msg.plugin?.version || meta.version,
+          description: msg.plugin?.description ?? meta.description,
+          matches: (Array.isArray(msg.plugin?.matches) && msg.plugin.matches.length > 0) ? msg.plugin.matches : meta.matches,
+          code,
+          updatedAt: new Date().toISOString(),
+        }])[0];
+        if (!incoming) return { ok: false, error: 'Plugin definition is invalid.' };
+        const prevId = msg.previousId || incoming.id;
+        const next = cur.filter((p) => p.id !== prevId && p.id !== incoming.id);
+        next.unshift(incoming);
+        await api.storage.local.set({ settings: { ...settings, userPlugins: next } });
+        return { ok: true, plugin: incoming, plugins: next };
+      }
+
+      case 'deletePlugin': {
+        const settings = await getSettings();
+        const cur = sanitizeUserPlugins(settings.userPlugins);
+        const next = cur.filter((p) => p.id !== msg.id);
+        await api.storage.local.set({ settings: { ...settings, userPlugins: next } });
+        return { ok: true, plugins: next };
+      }
+
+      case 'togglePlugin': {
+        const settings = await getSettings();
+        if (msg.id === BUILTIN_JSONLD_PLUGIN_META.id) {
+          const nextFlag = msg.enabled !== undefined ? Boolean(msg.enabled) : !(settings.enableBuiltinJsonLd !== false);
+          await api.storage.local.set({ settings: { ...settings, enableBuiltinJsonLd: nextFlag } });
+          return { ok: true, enableBuiltinJsonLd: nextFlag };
+        }
+        const cur = sanitizeUserPlugins(settings.userPlugins);
+        const next = cur.map((p) => (p.id === msg.id
+          ? { ...p, enabled: msg.enabled !== undefined ? Boolean(msg.enabled) : !p.enabled }
+          : p));
+        await api.storage.local.set({ settings: { ...settings, userPlugins: next } });
+        return { ok: true, plugins: next };
+      }
+
+      case 'getTabDocument': {
+        const tab = await resolveTab(msg.tabId);
+        if (!tab?.id || !tab.url || !/^https?:\/\//i.test(tab.url)) {
+          return { ok: false, error: 'Active tab is not an HTTP(S) page.' };
+        }
+        try {
+          const res = await api.scripting.executeScript({
+            target: { tabId: tab.id },
+            func: () => ({
+              url: location.href,
+              title: document.title || '',
+              html: (document.documentElement?.outerHTML || '').slice(0, 4_000_000),
+            }),
+          });
+          const doc = res?.[0]?.result;
+          if (!doc) return { ok: false, error: 'Could not read document HTML from tab.' };
+          return {
+            ok: true,
+            tabId: tab.id,
+            url: doc.url || tab.url,
+            title: doc.title || tab.title || '',
+            html: doc.html || '',
+            favIconUrl: tab.favIconUrl || '',
+          };
+        } catch (err) {
+          return { ok: false, error: err?.message || 'Unable to inspect tab document.' };
+        }
+      }
+
+      case 'pluginFetch': {
+        let targetUrl;
+        try {
+          targetUrl = new URL(String(msg.url || ''));
+        } catch {
+          return { ok: false, error: 'Invalid URL' };
+        }
+        if (targetUrl.protocol !== 'http:' && targetUrl.protocol !== 'https:') {
+          return { ok: false, error: 'Plugins may only fetch http:// and https:// URLs.' };
+        }
+        const opts = msg.options || {};
+        const method = String(opts.method || 'GET').toUpperCase();
+        if (!['GET', 'POST', 'HEAD'].includes(method)) {
+          return { ok: false, error: `Unsupported method: ${method}` };
+        }
+        const reqHeaders = {};
+        if (opts.headers && typeof opts.headers === 'object') {
+          for (const [k, v] of Object.entries(opts.headers)) {
+            if (typeof k === 'string' && typeof v === 'string') reqHeaders[k] = v;
+          }
+        }
+        const resp = await fetch(targetUrl.toString(), {
+          method,
+          headers: reqHeaders,
+          body: method === 'POST' && typeof opts.body === 'string' ? opts.body : undefined,
+          credentials: opts.credentials === 'omit' ? 'omit' : 'include',
+        });
+        const text = (await resp.text()).slice(0, 4_000_000);
+        return {
+          ok: resp.ok,
+          status: resp.status,
+          url: resp.url || targetUrl.toString(),
+          contentType: resp.headers.get('content-type') || '',
+          text,
+        };
+      }
+
+      case 'queueCatalogItem': {
+        const item = msg.item || {};
+        const settings = await getSettings();
+        const filterCfg = await getFilterConfig();
+
+        // Page-mode items open in a background tab so StreamCatch's passive detector handles them
+        if (!item.streamUrl || item.streamType === 'page') {
+          const pUrl = item.pageUrl || item.streamUrl;
+          if (!pUrl || !/^https?:\/\//i.test(pUrl)) {
+            return { ok: false, error: 'Catalog item has neither a stream URL nor a valid page URL.' };
+          }
+          const createdTab = await api.tabs.create({ url: pUrl, active: false });
+          return { ok: true, mode: 'tab', tabId: createdTab?.id };
+        }
+
+        const pageHost = item.pageHost || tabHost(item.pageUrl || item.streamUrl);
+        const eff = resolveEffectiveFilter(pageHost, filterCfg);
+        const headers = applyUserAgentPolicy(item.headers || {}, settings);
+        let stType = item.streamType || 'progressive';
+        let probed = null;
+        if (stType === 'hls' || stType === 'dash') {
+          try {
+            probed = await companionFetch('/probe', {
+              method: 'POST',
+              body: JSON.stringify({ url: item.streamUrl, headers, useExtractor: false }),
+            });
+          } catch {
+            probed = null;
+          }
+          if (probed?.drm) {
+            return { ok: false, error: probed.drmReason || 'DRM-protected streams cannot be downloaded' };
+          }
+          if (probed?.streamType) stType = probed.streamType;
+        }
+
+        const prefs = {
+          ...DEFAULT_PREFERENCES,
+          ...(settings.preferences || {}),
+          ...(Array.isArray(eff.preferredResolutions) && eff.preferredResolutions.length ? { preferredResolutions: eff.preferredResolutions } : {}),
+          ...(Array.isArray(eff.preferredAudioLanguages) && eff.preferredAudioLanguages.length ? { preferredAudioLanguages: eff.preferredAudioLanguages } : {}),
+          ...(item.language ? { preferredAudioLanguages: [item.language, ...(settings.preferences?.preferredAudioLanguages || [])] } : {}),
+        };
+        const variants = probed?.variants || [];
+        const bestVar = variants.length > 0 ? pickPreferredVariant(variants, prefs) : null;
+        const pickedAudio = (item.audioTracks?.length ? item.audioTracks : null)
+          || pickPreferredTracks(probed?.audioTracks || [], prefs.preferredAudioLanguages, { selectAllMatching: true });
+        const pickedSubs = (item.subtitleTracks?.length ? item.subtitleTracks : null)
+          || pickPreferredTracks(probed?.subtitleTracks || [], prefs.preferredSubtitleLanguages, { selectAllMatching: true });
+
+        const container = item.container || settings.defaultContainer || 'mkv';
+        const epMeta = item.episodeMeta || {};
+        const fallbackName = item.filename || deriveFilename({
+          tabTitle: epMeta.show && epMeta.season != null && epMeta.episode != null
+            ? `${epMeta.show} - S${String(epMeta.season).padStart(2, '0')}E${String(epMeta.episode).padStart(2, '0')}`
+            : (epMeta.title || 'stream'),
+          streamUrl: item.streamUrl,
+          container,
+          cleanTitle: settings.cleanTitle !== false,
+          domain: pageHost,
+          template: eff.filenameTemplate || settings.filenameTemplate,
+        });
+
+        const presetId = eff.templatePresetId || settings.defaultPresetId || '';
+        const preset = presetId ? resolvePresetById(presetId, settings.userPresets || []) : null;
+        const baseMeta = {
+          kind: epMeta.season != null && epMeta.episode != null ? 'show' : (epMeta.kind === 'movie' ? 'movie' : 'show'),
+          name: epMeta.title || fallbackName,
+          showname: epMeta.show || epMeta.title || fallbackName,
+          year: epMeta.year || undefined,
+          season: epMeta.season,
+          episode: epMeta.episode,
+          episodename: epMeta.episodeTitle || '',
+          posterUrl: epMeta.posterUrl || '',
+        };
+        const streamPlan = resolveStreamMetadataPlan({
+          preset,
+          meta: baseMeta,
+          audioTracks: pickedAudio,
+          subtitleTracks: pickedSubs,
+          domain: pageHost,
+          container,
+          defaultVideoLanguage: eff.defaultVideoLanguage || settings.defaultVideoLanguage || '',
+          defaultAudioLanguages: (item.language ? [item.language] : null)
+            || (Array.isArray(eff.defaultAudioLanguages) && eff.defaultAudioLanguages.length ? eff.defaultAudioLanguages : settings.defaultAudioLanguages || []),
+          defaultSubtitleLanguages: settings.defaultSubtitleLanguages || [],
+          fallbackFilename: fallbackName,
+          defaultVideoTitle: settings.defaultVideoTitle || '',
+        });
+
+        const refHost = tabHost(headers.Referer || headers.Origin || '');
+        const job = {
+          sourceUrl: item.streamUrl,
+          container,
+          filename: streamPlan.filename || fallbackName,
+          connections: settings.connections ?? 'auto',
+          headers,
+          ...(item.faviconUrl ? { faviconUrl: item.faviconUrl } : {}),
+          ...(pageHost ? { pageHost } : {}),
+          ...(refHost ? { hosterHost: refHost } : {}),
+          video: {
+            url: bestVar?.url || item.streamUrl,
+            type: bestVar?.type || stType,
+            initUrl: bestVar?.initUrl,
+            segments: bestVar?.segments,
+            drm: false,
+          },
+          audio: streamPlan.audioTracks,
+          subtitles: streamPlan.subtitleTracks,
+          ...(streamPlan.videoLanguage ? { videoLanguage: streamPlan.videoLanguage } : {}),
+          ...(streamPlan.videoAudioLanguage ? { videoAudioLanguage: streamPlan.videoAudioLanguage } : {}),
+          ...(streamPlan.videoAudioTitle ? { videoAudioTitle: streamPlan.videoAudioTitle } : {}),
+          metadata: {
+            stripExisting: settings.stripMetadata !== false,
+            title: streamPlan.containerTitle || streamPlan.filename || fallbackName,
+            videoTitle: streamPlan.videoTitle || '',
+            sourceUrl: item.pageUrl || item.streamUrl,
+            embedSourceUrl: settings.embedSourceUrl !== false,
+            comment: settings.defaultMetadataComment || '',
+          },
+          ...(settings.enableMetadataLookup !== false ? {
+            metadataQuery: {
+              title: epMeta.show && epMeta.season != null && epMeta.episode != null
+                ? `${epMeta.show} S${String(epMeta.season).padStart(2, '0')}E${String(epMeta.episode).padStart(2, '0')}${epMeta.episodeTitle ? ` ${epMeta.episodeTitle}` : ''}`
+                : (epMeta.title || fallbackName),
+              pageUrl: item.pageUrl || '',
+              online: true,
+              ...(preset ? { preset } : {}),
+              defaultVideoLanguage: eff.defaultVideoLanguage || settings.defaultVideoLanguage || '',
+              defaultAudioLanguages: (item.language ? [item.language] : null)
+                || (Array.isArray(eff.defaultAudioLanguages) && eff.defaultAudioLanguages.length ? eff.defaultAudioLanguages : settings.defaultAudioLanguages || []),
+            },
+          } : {}),
+        };
+        const check = validateDownloadJob(job);
+        if (!check.valid) return { ok: false, error: check.error };
+        const res = await companionFetch('/jobs', {
+          method: 'POST',
+          body: JSON.stringify(job),
+        });
+        if (res?.job) {
+          lastKnownJobs = [res.job, ...lastKnownJobs.filter((j) => j?.id !== res.job.id)];
+        }
+        return { ok: true, mode: 'companion', ...res };
       }
 
       case 'openManager': {

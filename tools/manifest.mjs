@@ -25,6 +25,10 @@ export function manifest(target, version) {
   if (target === 'chromium') {
     m.background = { service_worker: 'src/background/main.js', type: 'module' };
     m.minimum_chrome_version = '116';
+    m.sandbox = { pages: ['src/ui/plugin-sandbox.html'] };
+    m.content_security_policy = {
+      sandbox: "sandbox allow-scripts; script-src 'self' 'unsafe-eval'",
+    };
   } else {
     m.background = { scripts: ['src/background/main.js'], type: 'module' };
     m.browser_specific_settings = {

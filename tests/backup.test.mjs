@@ -158,3 +158,31 @@ test('backup round-trip strips dangerous keys and replace clears omitted custom 
   assert.equal(replaced.settings.customUserAgent, undefined);
   assert.deepEqual(Object.keys(replaced.filterConfig.domains), ['safe.example']);
 });
+
+test('backup export/parse/merge/replace preserves and merges userPlugins cleanly', () => {
+  const existingPlug = { id: 'local-p', name: 'Local', matches: ['*://a.example/*'], code: 'export default { name: "Local", matches: ["*://a.example/*"], discover() {} }' };
+  const importedPlug = { id: 'imp-p', name: 'Imported', matches: ['*://b.example/*'], code: 'export default { name: "Imported", matches: ["*://b.example/*"], discover() {} }' };
+  const payload = exportBackupPayload({
+    settings: { userPlugins: [importedPlug] },
+    filterConfig: { global: DEFAULT_GLOBAL_FILTER, domains: {} },
+  });
+  const parsed = parseBackupPayload(JSON.stringify(payload));
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.summary.userPluginCount, 1);
+
+  const merged = applyBackup({
+    currentSettings: { userPlugins: [existingPlug] },
+    currentFilterConfig: { global: DEFAULT_GLOBAL_FILTER, domains: {} },
+    backup: parsed.backup,
+    mode: 'merge',
+  });
+  assert.deepEqual(merged.settings.userPlugins.map((p) => p.id).sort(), ['imp-p', 'local-p']);
+
+  const replaced = applyBackup({
+    currentSettings: { userPlugins: [existingPlug] },
+    currentFilterConfig: { global: DEFAULT_GLOBAL_FILTER, domains: {} },
+    backup: parsed.backup,
+    mode: 'replace',
+  });
+  assert.deepEqual(replaced.settings.userPlugins.map((p) => p.id), ['imp-p']);
+});

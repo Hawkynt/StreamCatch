@@ -46,6 +46,14 @@ third-party cloud relays.
   filters depend on internal stream properties (codecs, bitrate, audio channels, duration, track
   counts) and as soon as the first block of any download arrives, surfacing `HEVC`, `AV1`, `H264`,
   `EAC3`, `AAC`, `OPUS`, bitrate, channels (`5.1`, `2.0`), resolution and framerate live.
+- **User Site Plugin System & Batch Catalog Selection** — author or import site-specific JavaScript
+  provider plugins (`.js`) that return shows, movies, seasons, episodes, hosters, resolutions, and
+  languages. User plugins run inside an isolated null-origin sandbox (MV3 `"sandbox"` page on
+  Chromium) with zero access to extension storage or APIs; a built-in pure-JS Schema.org JSON-LD
+  provider works out of the box in all browsers. Pick seasons and tick multiple episodes in the
+  **Catalog** tab with preference-ordered hoster/language/resolution selectors and queue them
+  through StreamCatch's normal stream, metadata, and download pipeline. User plugins are included
+  automatically in portable Settings Backup & Import.
 - **Downloads Dashboard, hoster favicons & per-entry speed sparklines** — live KPI cards (Live
   Speed, Total Downloaded, Active / Paused, Completed / Failed), an aggregate throughput area chart,
   queue status bar, top-hoster volume/speed breakdown with hoster favicons, and an inline
@@ -147,13 +155,17 @@ python3 companion/streamcatch.py status
 |---|---|
 | ![The toolbar popup](screenshots/popup.png) | ![Downloads dashboard with throughput charts and per-entry sparklines](screenshots/downloads-dashboard.png) |
 
-| Track picker & stream naming | All open tabs batch queue |
+| Track picker & stream naming | Site plugin catalog & batch episodes |
 |---|---|
-| ![The track picker and download manager](screenshots/manager.png) | ![Detected streams across all open browser tabs](screenshots/all-tabs.png) |
+| ![The track picker and download manager](screenshots/manager.png) | ![Batch episode selection from a site plugin catalog](screenshots/catalog.png) |
 
 | Per-domain filter rules & shared host chips | Interactive Template Builder |
 |---|---|
 | ![Per-domain filter rules](screenshots/filters.png) | ![Interactive Template Builder](screenshots/template-builder.png) |
+
+| User site plugins manager | All open tabs batch queue |
+|---|---|
+| ![User JavaScript site plugins manager](screenshots/plugins.png) | ![Detected streams across all open browser tabs](screenshots/all-tabs.png) |
 
 ### Settings Backup & Import
 
@@ -169,10 +181,12 @@ flowchart LR
     Sniff["webRequest + MAIN fetch/XHR Sniffer + All-Frames DOM Probe"]
     Domain["Pure Domain Engine (classify · parse · filter · templates · naming · protocol)"]
     BG["Background Worker (tab state · auto-download · dedup · UA policy)"]
-    UI["UI (Popup · Track Picker · Downloads Dashboard · Filter & Template Builder)"]
+    UI["UI (Popup · Track Picker · Catalog · Downloads Dashboard · Filters · Plugins)"]
+    Sandbox["Isolated Plugin Sandbox (plugin-sandbox.html · null origin)"]
     Sniff --> BG
     BG <--> Domain
     UI <--> BG
+    UI -. "postMessage RPC" .-> Sandbox
   end
 
   subgraph Bridge["Local Loopback & Autostart"]
@@ -279,9 +293,9 @@ All fields, rules and wire endpoints are specified in [docs/SPEC.md](docs/SPEC.m
 ## 🛠️ Building & Testing
 
 ```bash
-npm test                  # 72 node:test + 28 Python unittest cases (Node 22+, Python 3.9+, FFmpeg)
+npm test                  # 79 node:test + 28 Python unittest cases (Node 22+, Python 3.9+, FFmpeg)
 node tools/build.mjs      # dist/: unpacked Chromium & Firefox builds, CRX, ZIP, XPI, companion
-bash tools/screenshots.sh # regenerate all 7 screenshots/*.png via headless Firefox
+bash tools/screenshots.sh # regenerate all 9 screenshots/*.png via headless Firefox
 ```
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for signing keys, CI and the merge train.

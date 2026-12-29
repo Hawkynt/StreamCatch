@@ -17,6 +17,7 @@
     <div class="companion-help hidden" id="companion-help"></div>
     <div class="tabs" role="tablist">
       <button class="active" id="tab-picker" data-pane="pane-picker">Track Picker</button>
+      <button id="tab-catalog" data-pane="pane-catalog">Catalog (<span id="catalog-count">0</span>)</button>
       <button id="tab-all-tabs" data-pane="pane-all-tabs">All Open Tabs (<span id="all-tabs-count">0</span>)</button>
       <button id="tab-downloads" data-pane="pane-downloads">Downloads (<span id="jobs-count">0</span>)</button>
     </div>
@@ -127,6 +128,46 @@
         <div class="status-msg" id="status"></div>
         <h2 style="margin-top:8px;">Active &amp; Recent Downloads</h2>
         <div id="jobs" style="display:flex; flex-direction:column; gap:8px;"></div>
+      </div>
+    </div>
+
+    <div id="pane-catalog" class="panel hidden">
+      <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+        <h2 style="margin-right:auto;">Site Plugin Catalog &amp; Batch Episode Selection</h2>
+        <select id="cat-plugin-select" style="min-width:210px; padding:4px 8px; border-radius:6px; border:1px solid var(--line); background:var(--input-bg); color:var(--fg);"></select>
+        <button type="button" class="btn sm secondary" id="cat-scan-btn">Scan page</button>
+        <button type="button" class="btn sm secondary" id="cat-manage-plugins-btn" title="Add, import, or edit user JavaScript site plugins">Manage plugins…</button>
+        <select id="cat-container" style="padding:4px 8px; border-radius:6px; border:1px solid var(--line); background:var(--input-bg); color:var(--fg);">
+          <option value="mkv">MKV</option>
+          <option value="mp4">MP4</option>
+          <option value="webm">WebM</option>
+          <option value="mov">MOV</option>
+          <option value="avi">AVI</option>
+          <option value="ts">TS</option>
+          <option value="flv">FLV</option>
+        </select>
+        <button type="button" class="btn sm" id="cat-download-btn" disabled>Download selected (<span id="cat-sel-count">0</span>)</button>
+      </div>
+      <div class="cat-header hidden" id="cat-header"></div>
+      <div class="cat-controls hidden" id="cat-controls">
+        <div class="cat-seasons" id="cat-seasons"></div>
+        <div class="cat-bulk-bar">
+          <select id="cat-bulk-lang" title="Apply language to visible episodes">
+            <option value="">Bulk language…</option>
+          </select>
+          <select id="cat-bulk-hoster" title="Apply hoster to visible episodes">
+            <option value="">Bulk hoster…</option>
+          </select>
+          <select id="cat-bulk-res" title="Apply resolution to visible episodes">
+            <option value="">Bulk resolution…</option>
+          </select>
+          <button type="button" class="btn sm secondary" id="cat-select-all">Select all visible</button>
+          <button type="button" class="btn sm secondary" id="cat-select-none">Select none</button>
+        </div>
+      </div>
+      <div class="status-msg" id="cat-status"></div>
+      <div class="cat-episodes" id="cat-episodes">
+        <div class="muted">Select a matching plugin and click <strong>Scan page</strong> to list seasons, episodes, hosters, resolutions, and languages.</div>
       </div>
     </div>
 
