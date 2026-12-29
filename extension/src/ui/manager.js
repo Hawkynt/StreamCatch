@@ -1,6 +1,11 @@
 // Full track picker and concurrent download queue manager (live + demo mode).
 import { LANGUAGES, normalizeIso639, formatLanguageOption } from '../domain/languages.js';
-import { normalizeSegmentBars } from '../domain/progress.js';
+import {
+  normalizeSegmentBars,
+  appendSpeedSample,
+  buildSparklineGeometry,
+  computeDashboardMetrics,
+} from '../domain/progress.js';
 import { DEFAULT_PREFERENCES, pickPreferredVariant, pickPreferredTracks } from '../domain/preferences.js';
 import {
   evaluateCompanionStatus,
@@ -59,13 +64,39 @@ const DEMO_DATA = {
         { start: 0.875, span: 0.125, done: 0.0, state: 'pending' },
       ],
       speedBps: 18_400_000,
+      speedHistory: [4_200_000, 9_800_000, 14_100_000, 16_500_000, 18_100_000, 17_600_000, 19_200_000, 18_800_000, 17_900_000, 18_400_000],
       etaSeconds: 9,
       host: 'cdn1.example.org',
+      hosterHost: 'streamhub.example.org',
+      pageHost: 'media.example.org',
       mediaInfo: { width: 1920, height: 1080, vcodec: 'hevc', acodec: 'eac3', channels: '5.1', bitrateKbps: 4800 },
       requestedConnections: 100,
       effectiveConnections: 4,
       autoAdjusted: true,
       adjustReason: 'Bandwidth saturated at 4 concurrent segments (18.4 MiB/s plateau) (requested 100)',
+    },
+    {
+      id: 'job_a3',
+      filename: 'Northern Lights - S02E03',
+      container: 'mkv',
+      state: 'paused',
+      bytesDownloaded: 128_000_000,
+      totalBytes: 310_000_000,
+      segmentsDone: 58,
+      segmentsTotal: 140,
+      segmentStates: [
+        { start: 0.0, span: 0.25, done: 1.0, state: 'done' },
+        { start: 0.25, span: 0.25, done: 0.65, state: 'paused' },
+        { start: 0.5, span: 0.25, done: 0.0, state: 'pending' },
+        { start: 0.75, span: 0.25, done: 0.0, state: 'pending' },
+      ],
+      speedBps: 0,
+      speedHistory: [6_400_000, 11_200_000, 12_500_000, 11_800_000, 10_900_000, 0],
+      host: 'edge4.archive.example.net',
+      hosterHost: 'archive.example.net',
+      mediaInfo: { width: 1920, height: 1080, vcodec: 'h264', acodec: 'aac', channels: '2.0', bitrateKbps: 3100 },
+      requestedConnections: 'auto',
+      effectiveConnections: 4,
     },
     {
       id: 'job_a2',
@@ -77,6 +108,9 @@ const DEMO_DATA = {
       segmentsDone: 88,
       segmentsTotal: 88,
       speedBps: 14_100_000,
+      speedHistory: [5_100_000, 11_400_000, 15_200_000, 16_000_000, 14_800_000, 13_900_000, 14_100_000],
+      host: 'cdn2.example.org',
+      hosterHost: 'talks.example.org',
       outputPath: '/home/user/Downloads/StreamCatch/Rust Async Deep Dive.mp4',
     },
   ],
@@ -604,6 +638,294 @@ function createHosterFaviconEl(job) {
 }
 
 const expandedJobMetaIds = new Set();
+let globalSpeedHistory = [];
+const jobSpeedHistoryMap = new Map();
+let lastSpeedPollMs = 0;
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
+function svgEl(tag, attrs = {}) {
+  const el = document.createElementNS(SVG_NS, tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    el.setAttribute(k, String(v));
+  }
+  return el;
+}
+
+function resolveJobSpeedHistory(job) {
+  if (Array.isArray(job?.speedHistory) && job.speedHistory.length > 0) {
+    return job.speedHistory;
+  }
+  const tracked = jobSpeedHistoryMap.get(job?.id);
+  if (tracked && tracked.length > 0) return tracked;
+  if (job?.speedBps > 0) return [job.speedBps];
+  return [];
+}
+
+function recordPollSpeedSamples(jobs, { force = false } = {}) {
+  const now = Date.now();
+  if (!force && lastSpeedPollMs > 0 && (now - lastSpeedPollMs) < 900) return;
+  lastSpeedPollMs = now;
+  const list = Array.isArray(jobs) ? jobs : [];
+  const validIds = new Set(list.map((j) => j.id));
+  for (const id of [...jobSpeedHistoryMap.keys()]) {
+    if (!validIds.has(id)) jobSpeedHistoryMap.delete(id);
+  }
+  let aggBps = 0;
+  let anyActive = false;
+  for (const j of list) {
+    const isTransferring = j.state === 'downloading' || j.state === 'recording';
+    if (isTransferring) {
+      anyActive = true;
+      aggBps += Math.max(0, Number(j.speedBps) || 0);
+    }
+    if (Array.isArray(j.speedHistory) && j.speedHistory.length > 0) {
+      jobSpeedHistoryMap.set(j.id, j.speedHistory.slice(-60));
+    } else if (isTransferring) {
+      jobSpeedHistoryMap.set(j.id, appendSpeedSample(jobSpeedHistoryMap.get(j.id), j.speedBps || 0, 60));
+    } else if (j.state === 'paused') {
+      const cur = jobSpeedHistoryMap.get(j.id) || [];
+      if (cur.length === 0 || cur[cur.length - 1] !== 0) {
+        jobSpeedHistoryMap.set(j.id, appendSpeedSample(cur, 0, 60));
+      }
+    } else if (j.state === 'done' && !jobSpeedHistoryMap.has(j.id) && j.speedBps > 0) {
+      jobSpeedHistoryMap.set(j.id, [Math.round(j.speedBps)]);
+    }
+  }
+  if (anyActive || (globalSpeedHistory.length > 0 && globalSpeedHistory[globalSpeedHistory.length - 1] > 0)) {
+    globalSpeedHistory = appendSpeedSample(globalSpeedHistory, aggBps, 60);
+  }
+}
+
+function createSparklineElement(job, { compact = false } = {}) {
+  const samples = resolveJobSpeedHistory(job);
+  const w = compact ? 76 : 108;
+  const h = compact ? 18 : 22;
+  const geom = buildSparklineGeometry(samples, { width: w, height: h, pad: 2 });
+  const stateClass = job.state === 'done'
+    ? 'done'
+    : (job.state === 'paused' ? 'paused' : ((job.state === 'failed' || job.state === 'cancelled') ? 'failed' : 'active'));
+
+  const wrap = document.createElement('div');
+  wrap.className = `job-sparkline-wrap ${stateClass}`;
+  wrap.dataset.jobSparklineSlot = '1';
+  wrap.title = geom.hasData
+    ? `Download speed history (${samples.length} sample${samples.length === 1 ? '' : 's'}) · Now: ${fmtRate(geom.latestBps)} · Peak: ${fmtRate(geom.maxBps)} · Avg: ${fmtRate(geom.avgBps)}`
+    : 'Download speed history — waiting for throughput samples';
+
+  const svg = svgEl('svg', {
+    class: 'job-sparkline',
+    width: w,
+    height: h,
+    viewBox: `0 0 ${w} ${h}`,
+    'aria-hidden': 'true',
+  });
+  if (geom.hasData) {
+    svg.appendChild(svgEl('polygon', { class: 'spark-area', points: geom.areaPoints }));
+    svg.appendChild(svgEl('polyline', { class: 'spark-line', points: geom.linePoints }));
+    const lastPt = geom.points[geom.points.length - 1];
+    if (lastPt && (job.state === 'downloading' || job.state === 'recording')) {
+      svg.appendChild(svgEl('circle', { class: 'spark-dot', cx: lastPt.x, cy: lastPt.y, r: 2.2 }));
+    }
+  } else {
+    svg.appendChild(svgEl('line', {
+      class: 'dash-grid-line',
+      x1: 2,
+      y1: h - 3,
+      x2: w - 2,
+      y2: h - 3,
+    }));
+  }
+  wrap.appendChild(svg);
+
+  if (!compact) {
+    const lbl = document.createElement('span');
+    lbl.className = 'job-spark-peak';
+    lbl.textContent = geom.hasData
+      ? ((job.state === 'downloading' || job.state === 'recording') ? fmtRate(geom.latestBps) : `max ${fmtRate(geom.maxBps)}`)
+      : '—';
+    wrap.appendChild(lbl);
+  }
+  return wrap;
+}
+
+function renderDashboard(jobs) {
+  const host = document.getElementById('dl-dashboard');
+  if (!host) return;
+  const m = computeDashboardMetrics(jobs, globalSpeedHistory);
+  host.innerHTML = '';
+
+  const kpis = document.createElement('div');
+  kpis.className = 'dash-kpis';
+  const makeKpi = (label, value, sub, valueClass = '') => {
+    const card = document.createElement('div');
+    card.className = 'kpi-card';
+    const l = document.createElement('div');
+    l.className = 'kpi-label';
+    l.textContent = label;
+    const v = document.createElement('div');
+    v.className = `kpi-value${valueClass ? ` ${valueClass}` : ''}`;
+    v.textContent = value;
+    const s = document.createElement('div');
+    s.className = 'kpi-sub';
+    s.textContent = sub;
+    card.append(l, v, s);
+    return card;
+  };
+
+  const donePct = m.totalCount > 0 ? Math.round((m.doneCount / m.totalCount) * 100) : 0;
+  kpis.append(
+    makeKpi(
+      'Live Speed',
+      fmtRate(m.currentAggregateBps),
+      `Peak ${fmtRate(m.peakAggregateBps)} · Avg ${fmtRate(m.avgAggregateBps)}`,
+      m.currentAggregateBps > 0 ? 'accent' : '',
+    ),
+    makeKpi(
+      'Total Downloaded',
+      fmtSize(m.totalBytesDownloaded),
+      `${m.totalCount} download${m.totalCount === 1 ? '' : 's'} tracked`,
+    ),
+    makeKpi(
+      'Active / Paused',
+      `${m.activeCount} / ${m.pausedCount}`,
+      m.activeCount > 0 ? `${m.activeCount} transferring now` : (m.pausedCount > 0 ? `${m.pausedCount} paused` : 'Queue idle'),
+    ),
+    makeKpi(
+      'Completed / Failed',
+      `${m.doneCount} / ${m.failedCount}`,
+      `${donePct}% finished`,
+      m.doneCount > 0 && m.failedCount === 0 ? 'ok' : '',
+    ),
+  );
+  host.appendChild(kpis);
+
+  const charts = document.createElement('div');
+  charts.className = 'dash-charts';
+
+  // Left card: Aggregate Throughput Chart
+  const speedCard = document.createElement('div');
+  speedCard.className = 'dash-card';
+  const scHead = document.createElement('div');
+  scHead.className = 'dash-card-head';
+  const scTitle = document.createElement('h4');
+  scTitle.textContent = 'Aggregate Throughput';
+  const scStats = document.createElement('span');
+  scStats.className = 'dash-stats';
+  scStats.textContent = m.speedChart.hasData
+    ? `Now ${fmtRate(m.currentAggregateBps)} · Peak ${fmtRate(m.peakAggregateBps)}`
+    : 'No active throughput yet';
+  scHead.append(scTitle, scStats);
+
+  const scBox = document.createElement('div');
+  scBox.className = 'dash-chart-box';
+  if (m.speedChart.hasData) {
+    const svg = svgEl('svg', {
+      class: 'dash-chart-svg',
+      viewBox: `0 0 ${m.speedChart.width} ${m.speedChart.height}`,
+      preserveAspectRatio: 'none',
+      role: 'img',
+      'aria-label': `Aggregate download speed chart, current ${fmtRate(m.currentAggregateBps)}, peak ${fmtRate(m.peakAggregateBps)}`,
+    });
+    for (const frac of [0.25, 0.5, 0.75]) {
+      const gy = Math.round((m.speedChart.pad + frac * (m.speedChart.height - 2 * m.speedChart.pad)) * 10) / 10;
+      svg.appendChild(svgEl('line', {
+        class: 'dash-grid-line',
+        x1: m.speedChart.pad,
+        y1: gy,
+        x2: m.speedChart.width - m.speedChart.pad,
+        y2: gy,
+      }));
+    }
+    svg.appendChild(svgEl('polygon', { class: 'dash-area', points: m.speedChart.areaPoints }));
+    svg.appendChild(svgEl('polyline', { class: 'dash-line', points: m.speedChart.linePoints }));
+    const lastPt = m.speedChart.points[m.speedChart.points.length - 1];
+    if (lastPt) {
+      svg.appendChild(svgEl('circle', { class: 'dash-dot', cx: lastPt.x, cy: lastPt.y, r: 3.5 }));
+    }
+    scBox.appendChild(svg);
+  } else {
+    const empty = document.createElement('div');
+    empty.className = 'dash-empty';
+    empty.textContent = 'Start a download to view live throughput history.';
+    scBox.appendChild(empty);
+  }
+  speedCard.append(scHead, scBox);
+
+  // Right card: Queue Status + Top Hosters Breakdown
+  const mixCard = document.createElement('div');
+  mixCard.className = 'dash-card';
+  const mixHead = document.createElement('div');
+  mixHead.className = 'dash-card-head';
+  const mixTitle = document.createElement('h4');
+  mixTitle.textContent = 'Queue & Hoster Breakdown';
+  const mixStats = document.createElement('span');
+  mixStats.className = 'dash-stats';
+  mixStats.textContent = `${m.hostBreakdown.length} hoster${m.hostBreakdown.length === 1 ? '' : 's'}`;
+  mixHead.append(mixTitle, mixStats);
+  mixCard.appendChild(mixHead);
+
+  const stTrack = document.createElement('div');
+  stTrack.className = 'status-bar-track';
+  for (const seg of m.statusBreakdown) {
+    if (seg.count <= 0) continue;
+    const el = document.createElement('div');
+    el.className = `status-seg ${seg.key}`;
+    el.style.width = `${seg.pct}%`;
+    el.title = `${seg.label}: ${seg.count} (${seg.pct}%)`;
+    stTrack.appendChild(el);
+  }
+  mixCard.appendChild(stTrack);
+
+  const legend = document.createElement('div');
+  legend.className = 'status-legend';
+  for (const seg of m.statusBreakdown) {
+    if (seg.count <= 0 && m.totalCount > 0) continue;
+    const item = document.createElement('span');
+    item.className = 'status-legend-item';
+    const dot = document.createElement('span');
+    dot.className = `legend-dot ${seg.key}`;
+    item.append(dot, document.createTextNode(`${seg.label} (${seg.count})`));
+    legend.appendChild(item);
+  }
+  mixCard.appendChild(legend);
+
+  const hostBars = document.createElement('div');
+  hostBars.className = 'host-bars';
+  if (m.hostBreakdown.length === 0) {
+    const emptyH = document.createElement('div');
+    emptyH.className = 'dash-empty';
+    emptyH.textContent = 'No hoster traffic yet.';
+    hostBars.appendChild(emptyH);
+  } else {
+    for (const h of m.hostBreakdown.slice(0, 4)) {
+      const row = document.createElement('div');
+      row.className = 'host-bar-row';
+      const top = document.createElement('div');
+      top.className = 'host-bar-top';
+      const fav = createHosterFaviconEl(h.sampleJob || { host: h.host });
+      const name = document.createElement('span');
+      name.className = 'host-bar-name';
+      name.textContent = h.host;
+      name.title = `${h.host} · ${h.count} file(s)`;
+      const meta = document.createElement('span');
+      meta.className = 'host-bar-meta';
+      meta.textContent = `${fmtSize(h.bytesDownloaded)}${h.activeBps > 0 ? ` · ${fmtRate(h.activeBps)}` : ''} (${Math.round(h.pct)}%)`;
+      top.append(fav, name, meta);
+      const track = document.createElement('div');
+      track.className = 'host-bar-track';
+      const fill = document.createElement('div');
+      fill.className = 'host-bar-fill';
+      fill.style.width = `${Math.max(4, Math.min(100, h.pct))}%`;
+      track.appendChild(fill);
+      row.append(top, track);
+      hostBars.appendChild(row);
+    }
+  }
+  mixCard.appendChild(hostBars);
+
+  charts.append(speedCard, mixCard);
+  host.appendChild(charts);
+}
 
 function formatRetrievedMetaShort(rm) {
   if (!rm || typeof rm !== 'object') return '';
@@ -1002,6 +1324,11 @@ function updateJobRowsInPlace(box, jobs) {
         bar.appendChild(slot);
       }
     }
+    const sparkSlot = row.querySelector('[data-job-sparkline-slot]');
+    if (sparkSlot) {
+      const compact = box.id === 'jobs';
+      sparkSlot.replaceWith(createSparklineElement(j, { compact }));
+    }
     const activeChunks = Array.isArray(j.segmentStates) ? j.segmentStates.filter((s) => s?.state === 'active').length : 0;
     const info = row.querySelector('[data-job-info-line]');
     if (info) {
@@ -1209,6 +1536,8 @@ function renderJobsInto(box, jobs, withCheckboxes = false) {
     }
     row.appendChild(top);
 
+    const progRow = document.createElement('div');
+    progRow.className = 'job-progress-row';
     const bar = document.createElement('div');
     bar.className = 'progress-bar segmented';
     const segBars = normalizeSegmentBars(j.segmentStates, pct, j.state);
@@ -1224,7 +1553,8 @@ function renderJobsInto(box, jobs, withCheckboxes = false) {
       slot.appendChild(fill);
       bar.appendChild(slot);
     }
-    row.appendChild(bar);
+    progRow.append(bar, createSparklineElement(j, { compact: !withCheckboxes }));
+    row.appendChild(progRow);
 
     const activeChunks = Array.isArray(j.segmentStates) ? j.segmentStates.filter((s) => s?.state === 'active').length : 0;
     const tempNote = (isActive && j.tempFile) ? ` · temp → ${j.filename}.${j.container}` : '';
@@ -1261,14 +1591,16 @@ function renderJobsInto(box, jobs, withCheckboxes = false) {
   }
 }
 
-function renderJobs(jobs, hosts = null) {
+function renderJobs(jobs, hosts = null, { sample = true } = {}) {
   lastJobs = jobs || [];
+  if (sample) recordPollSpeedSamples(lastJobs);
   const validIds = new Set(lastJobs.map((j) => j.id));
   for (const id of [...selectedJobIds]) {
     if (!validIds.has(id)) selectedJobIds.delete(id);
   }
   const cnt = document.getElementById('jobs-count');
   if (cnt) cnt.textContent = String(lastJobs.length);
+  renderDashboard(lastJobs);
   renderJobsInto(document.getElementById('jobs'), lastJobs, false);
   renderJobsInto(document.getElementById('jobs-full'), lastJobs, true);
   if (hosts) renderHostLimits(hosts);
@@ -1316,7 +1648,7 @@ async function initLive() {
   const qs = new URLSearchParams(location.search);
   const tabId = qs.get('tabId') ? parseInt(qs.get('tabId'), 10) : undefined;
   const streamUrl = qs.get('stream');
-  const view = qs.get('view');
+  const view = qs.get('view') || qs.get('tab');
   if (view === 'downloads') switchPane('pane-downloads');
   else if (view === 'tabs') switchPane('pane-all-tabs');
 
@@ -1515,7 +1847,7 @@ document.getElementById('dl-select-all')?.addEventListener('click', () => {
   } else {
     for (const j of lastJobs) selectedJobIds.add(j.id);
   }
-  renderJobs(lastJobs);
+  renderJobs(lastJobs, null, { sample: false });
 });
 
 document.getElementById('dl-pause-selected')?.addEventListener('click', async () => {
@@ -1676,6 +2008,14 @@ if (api) {
     if (r?.ok) renderJobs(r.jobs, r.hosts);
   }, 1500);
 } else {
+  const qs = new URLSearchParams(location.search);
+  const view = qs.get('view') || qs.get('tab');
+  if (view === 'downloads') switchPane('pane-downloads');
+  else if (view === 'tabs') switchPane('pane-all-tabs');
+  globalSpeedHistory = [
+    9_500_000, 14_200_000, 21_600_000, 26_400_000, 29_800_000,
+    28_100_000, 24_500_000, 19_200_000, 17_900_000, 18_400_000,
+  ];
   populatePresetDropdown([], 'bilingual-de-en');
   renderManagerCompanion(DEMO_DATA.companion, 8770);
   document.getElementById('filename').value = DEMO_DATA.suggestedFilename;

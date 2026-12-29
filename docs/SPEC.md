@@ -405,7 +405,7 @@ HTTP endpoints:
 | `GET /status` | `{ ok, version, protocolVersion, pid, scriptPath, platform, ffmpeg, ffprobe, ytdlp, outputDir, settings, activeJobs }` |
 | `POST /probe` | `{ url, headers?, useExtractor?, probeSample? }` → `{ ok, streamType, drm, drmReason?, title?, durationSeconds?, variants, audioTracks, subtitleTracks, mediaInfo? }` (when `probeSample: true`, fetches the first block/segment and runs `ffprobe` for exact codecs, bitrate, channels and track counts). |
 | `POST /metadata/lookup` | `{ title, pageUrl?, mediaType?, season?, episode?, year?, omdbApiKey? }` → `{ ok, kind: "movie"\|"show", imdbId?, name, showname, year?, season?, episode?, episodename?, titles: { eng, ger, deu, ... }, episodeTitles: { eng, ger, deu, ... }, posterUrl? }` using public open metadata APIs (TVmaze, IMDb suggest, Wikidata, optional OMDb). |
-| `GET /jobs` | `{ jobs: [...], hosts: {...} }` — all jobs newest first with live progress (`bytesDownloaded`, `totalBytes`, `segmentsDone`, `segmentsTotal`, `segmentStates`, `mediaInfo`, `requestedConnections`, `effectiveConnections`, `autoAdjusted`, `adjustReason`, `host`, `speedBps`, `etaSeconds`, `state`, `outputPath`, `error?`) plus active per-hoster concurrency states. As soon as the first block/segment is downloaded, the companion probes it with `ffprobe` and populates `mediaInfo` (`vcodec`, `acodec`, `channels`, `bitrateKbps`, `width`, `height`, `fps`, `audioStreams`, `subtitleStreams`) live. |
+| `GET /jobs` | `{ jobs: [...], hosts: {...} }` — all jobs newest first with live progress (`bytesDownloaded`, `totalBytes`, `segmentsDone`, `segmentsTotal`, `segmentStates`, `mediaInfo`, `requestedConnections`, `effectiveConnections`, `autoAdjusted`, `adjustReason`, `host`, `pageHost`, `hosterHost`, `faviconUrl`, `speedBps`, `speedHistory`, `etaSeconds`, `state`, `outputPath`, `error?`) plus active per-hoster concurrency states. As soon as the first block/segment is downloaded, the companion probes it with `ffprobe` and populates `mediaInfo` (`vcodec`, `acodec`, `channels`, `bitrateKbps`, `width`, `height`, `fps`, `audioStreams`, `subtitleStreams`) live. |
 | `POST /jobs/<id>/connections` | Live-adjust a running or queued job's concurrency (`{ connections: "auto" \| 1..128 }`) without restarting the download. |
 | `POST /jobs` | Enqueue a download job (§6). Rejects `drm: true` streams with HTTP `400 { error: "DRM-protected streams cannot be downloaded" }`. Deduplicates against active jobs matching normalized `sourceUrl`/`video.url` or `(filename, container)` (and, when `auto: true`, against `done` jobs and non-empty existing output files) by returning `200 { job, deduplicated: true, reason }` unless `allowDuplicate: true`. Otherwise answers `201 { job, deduplicated: false }`. |
 | `POST /jobs/<id>/stop` | Stop an active live recording cleanly and mux all captured segments into the final `.mkv`/`.mp4`. |
@@ -443,8 +443,10 @@ HTTP endpoints:
     `MKV`/`MP4`/`WebM`/`MOV`/`AVI`/`TS`/`FLV`, thumbnail source `None`/`Website`/`Generate frame`,
     metadata cleaning & default title/source URL embedding, and connection count), **All Open Tabs**
     (overview of all open browser tabs with detected streams and one-click batch queueing for
-    selected tabs), and **Downloads** (live queue with multi-segment progress bars, **Stop & Save**,
-    **Cancel**, and **Clear finished**).
+    selected tabs), and **Downloads** (live dashboard with KPI tiles, aggregate throughput area
+    chart, queue status & top-hoster breakdown with hoster favicons, plus per-entry speed-history
+    sparklines, multi-segment progress bars, live metadata editor, **Pause** / **Resume**,
+    **Stop & Save**, **Abort**, and **Clear finished**).
 - **Per-domain & global filters editor (`src/ui/filters.html`):**
   - Tabbed layout (**Per-Domain Rules** | **Global Defaults** | **Template Builder & Defaults**).
   - Selectable per-domain rules grid where clicking any row loads it into the rule editor below,

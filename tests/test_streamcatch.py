@@ -2295,6 +2295,14 @@ class CompanionTests(unittest.TestCase):
             self.assertTrue(Path(done_job["outputPath"]).exists())
             # Completed segment 0 must not have been re-downloaded after resume
             self.assertEqual(req_counts.get(0), 1, f"Completed segment 0 was re-downloaded: {req_counts}")
+            # Speed history is populated as a bounded list of non-negative ints and includes a 0 dip on pause
+            hist = done_job.get("speedHistory")
+            self.assertIsInstance(hist, list)
+            self.assertGreaterEqual(len(hist), 2)
+            self.assertLessEqual(len(hist), 60)
+            self.assertTrue(all(isinstance(v, int) and v >= 0 for v in hist))
+            self.assertIn(0, hist, "expected 0 throughput sample recorded when paused")
+            self.assertTrue(any(v > 0 for v in hist), "expected positive throughput samples during download")
         finally:
             srv.shutdown()
             srv.server_close()

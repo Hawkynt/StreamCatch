@@ -2787,6 +2787,7 @@ class CompanionApp:
             "autoAdjusted": snap["autoAdjusted"],
             "adjustReason": snap["adjustReason"],
             "speedBps": 0,
+            "speedHistory": [],
             "etaSeconds": None,
             "outputPath": None,
             "error": None,
@@ -3108,6 +3109,7 @@ class CompanionApp:
             ctrl = self._job_ctrls.get(job_id)
             job["state"] = "paused"
             job["speedBps"] = 0
+            self._append_speed_sample_locked(job, 0)
             job["etaSeconds"] = None
             job["metadataEditable"] = True
             job["updatedAt"] = time.time()
@@ -3199,7 +3201,18 @@ class CompanionApp:
             self._job_ctrls.pop(job_id, None)
             return True
 
+    @staticmethod
+    def _append_speed_sample_locked(job: Dict[str, Any], bps: int, max_points: int = 60) -> None:
+        hist = job.get("speedHistory")
+        if not isinstance(hist, list):
+            hist = []
+            job["speedHistory"] = hist
+        hist.append(max(0, int(bps)))
+        if len(hist) > max_points:
+            del hist[:-max_points]
+
     def _update_job(self, job_id: str, **fields: Any) -> None:
+        speed_sample = fields.pop("speedSample", None)
         with self._lock:
             j = self._jobs.get(job_id)
             if j is not None:
@@ -3208,11 +3221,16 @@ class CompanionApp:
                 if j.get("state") == "paused" and fields.get("state") not in ("downloading", "cancelled", "failed", "done", "muxing"):
                     fields.pop("speedBps", None)
                     fields.pop("etaSeconds", None)
+                    speed_sample = None
                     if fields.get("state") == "downloading":
                         fields.pop("state", None)
                 if "state" in fields:
                     fields["metadataEditable"] = fields["state"] in ("queued", "probing", "downloading", "paused", "recording")
                 j.update(fields)
+                if speed_sample is not None:
+                    self._append_speed_sample_locked(j, speed_sample)
+                elif fields.get("state") == "done" and not j.get("speedHistory") and int(j.get("bytesDownloaded") or 0) > 0:
+                    self._append_speed_sample_locked(j, max(1, int(j.get("speedBps") or j.get("bytesDownloaded") or 0)))
                 j["updatedAt"] = time.time()
 
     def _record_live_hls(
@@ -3596,29 +3614,50 @@ class CompanionApp:
 
         track_progress: Dict[str, Tuple[int, int, int, int]] = {}
         prog_lock = threading.Lock()
+        sample_state = {"ts": started, "bytes": 0, "has_sample": False}
 
         def make_cb(key: str) -> Callable[[int, int, int, int], None]:
             def cb(done_b: int, tot_b: int, done_s: int, tot_s: int) -> None:
                 if cancel_ev.is_set():
                     return
+                now_ts = time.time()
+                sample_to_record: Optional[int] = None
                 with prog_lock:
                     track_progress[key] = (done_b, tot_b, done_s, tot_s)
                     sum_b = sum(v[0] for v in track_progress.values())
                     sum_tot = sum(v[1] for v in track_progress.values())
                     sum_ds = sum(v[2] for v in track_progress.values())
                     sum_ts = sum(v[3] for v in track_progress.values())
-                elapsed = max(0.05, time.time() - started)
-                speed = int(sum_b / elapsed)
+                    dt_win = now_ts - sample_state["ts"]
+                    db_win = max(0, sum_b - sample_state["bytes"])
+                    elapsed = max(0.05, now_ts - started)
+                    if dt_win > 3.0 and db_win > 0:
+                        # After a pause/idle gap, avoid diluting resumed speed by the paused duration
+                        sample_state["ts"] = now_ts - 0.5
+                        dt_win = 0.5
+                    if dt_win >= 0.4 and db_win > 0:
+                        inst_speed = int(db_win / dt_win)
+                    else:
+                        inst_speed = int(sum_b / elapsed) if sum_b > 0 else 0
+                    if (not sample_state["has_sample"] and sum_b > 0) or dt_win >= 0.8:
+                        sample_state["ts"] = now_ts
+                        sample_state["bytes"] = sum_b
+                        sample_state["has_sample"] = True
+                        sample_to_record = inst_speed
+                avg_speed = int(sum_b / max(0.05, now_ts - started)) if sum_b > 0 else 0
+                speed = inst_speed or avg_speed
                 eta = int((sum_tot - sum_b) / speed) if (sum_tot > sum_b and speed > 0) else None
-                self._update_job(
-                    job_id,
-                    bytesDownloaded=sum_b,
-                    totalBytes=sum_tot,
-                    segmentsDone=sum_ds,
-                    segmentsTotal=sum_ts,
-                    speedBps=speed,
-                    etaSeconds=eta,
-                )
+                upd: Dict[str, Any] = {
+                    "bytesDownloaded": sum_b,
+                    "totalBytes": sum_tot,
+                    "segmentsDone": sum_ds,
+                    "segmentsTotal": sum_ts,
+                    "speedBps": speed,
+                    "etaSeconds": eta,
+                }
+                if sample_to_record is not None:
+                    upd["speedSample"] = sample_to_record
+                self._update_job(job_id, **upd)
             return cb
 
         try:
