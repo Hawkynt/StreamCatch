@@ -15,6 +15,21 @@ import { exportBackupPayload, parseBackupPayload, applyBackup } from '../domain/
 import { DEFAULT_PREFERENCES, pickPreferredVariant, pickPreferredTracks } from '../domain/preferences.js';
 import { computeBadgeState, isDocumentNavigation, claimedUrlSetFromJobs, excludeClaimedStreams } from '../domain/badge.js';
 import { COMPANION_HEADER, DEFAULT_PORT, validateDownloadJob, resolveEffectiveUserAgent } from '../domain/protocol.js';
+import {
+  isSerienstreamUrl,
+  parseSerienstreamPageUrl,
+  parseSeriesName,
+  parseSeasonLinks,
+  parseEpisodeRows,
+  parseEpisodePageLinks,
+  rankEpisodeLinks,
+  extractNextStep,
+  buildDoodMediaUrl,
+  buildEpisodeFilename,
+  streamTypeFromUrl,
+  SERIES_CACHE_TTL_MS,
+  MAX_RESOLVE_DEPTH,
+} from '../domain/serienstream.js';
 
 const api = globalThis.browser ?? globalThis.chrome;
 const NATIVE_HOST_NAME = 'io.github.hawkynt.streamcatch';
@@ -224,6 +239,212 @@ async function companionFetch(path, options = {}, allowAutostart = true) {
     throw new Error(data.error || `companion HTTP ${resp.status}`);
   }
   return data;
+}
+
+// ---- SerienStream series batch scraping (spec §3.5) ----
+
+const seriesCache = new Map(); // slug -> { seriesName, baseUrl, episodes, fetchedAt }
+const seriesInFlight = new Map(); // slug -> Promise
+const seriesBatches = new Map(); // batchId -> batch state
+let seriesBatchSeq = 0;
+
+const SS_SEASON_POOL = 4;
+const SS_RESOLVE_POOL = 4;
+const SS_FETCH_TIMEOUT_MS = 30000;
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function ssFetchText(url, { referer = '', timeoutMs = SS_FETCH_TIMEOUT_MS } = {}) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const headers = {};
+    if (referer) headers.Referer = referer;
+    const resp = await fetch(url, {
+      signal: ctrl.signal,
+      credentials: 'include',
+      redirect: 'follow',
+      headers,
+    });
+    const contentType = resp.headers.get('content-type') || '';
+    const text = await resp.text();
+    return { ok: resp.ok, status: resp.status, contentType, finalUrl: resp.url || url, text };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function scrapeSeries(parsed, startUrl) {
+  const base = parsed.baseUrl;
+  const startResp = await ssFetchText(startUrl, { referer: `${base}/` });
+  if (!startResp.ok) return { ok: false, error: `series page HTTP ${startResp.status}` };
+
+  const seriesName = parseSeriesName(startResp.text, parsed.slug);
+  const episodes = new Map();
+  const harvest = (html, fallbackSeason) => {
+    for (const ep of parseEpisodeRows(html, { slug: parsed.slug, fallbackSeason })) {
+      const key = `${ep.season}/${ep.episodeNum}`;
+      if (!episodes.has(key)) episodes.set(key, ep);
+    }
+  };
+  harvest(startResp.text, parsed.season || 1);
+
+  const seasonLinks = parseSeasonLinks(startResp.text, parsed.slug);
+  const queue = [...seasonLinks];
+  const workers = Array.from({ length: Math.min(SS_SEASON_POOL, queue.length) }, async () => {
+    while (queue.length > 0) {
+      const seasonLink = queue.shift();
+      try {
+        const resp = await ssFetchText(seasonLink.url, { referer: `${base}/` });
+        if (resp.ok) harvest(resp.text, seasonLink.season);
+      } catch {
+        // keep scraping the remaining seasons
+      }
+    }
+  });
+  await Promise.all(workers);
+
+  const sorted = [...episodes.values()].sort((a, b) => (a.season - b.season) || (a.episodeNum - b.episodeNum));
+  if (sorted.length === 0) return { ok: false, error: 'no episodes found on this series' };
+  return { ok: true, seriesName, baseUrl: base, episodes: sorted };
+}
+
+async function getSeriesForUrl(url, { refresh = false } = {}) {
+  const parsed = parseSerienstreamPageUrl(url);
+  if (!parsed) return { ok: false, error: 'not a serienstream.to series page' };
+  const slug = parsed.slug;
+  const hit = seriesCache.get(slug);
+  if (!refresh && hit && Date.now() - hit.fetchedAt < SERIES_CACHE_TTL_MS) {
+    return { ok: true, cached: true, slug, seriesName: hit.seriesName, baseUrl: hit.baseUrl, episodes: hit.episodes };
+  }
+  if (!refresh) {
+    const inflight = seriesInFlight.get(slug);
+    if (inflight) {
+      const res = await inflight;
+      return { ...res, cached: false };
+    }
+  }
+  const run = (async () => {
+    const scraped = await scrapeSeries(parsed, url);
+    if (scraped.ok) {
+      seriesCache.set(slug, {
+        seriesName: scraped.seriesName,
+        baseUrl: scraped.baseUrl,
+        episodes: scraped.episodes,
+        fetchedAt: Date.now(),
+      });
+    }
+    return {
+      ok: scraped.ok,
+      error: scraped.error || null,
+      slug,
+      seriesName: scraped.seriesName || '',
+      baseUrl: scraped.baseUrl || '',
+      episodes: scraped.episodes || [],
+    };
+  })();
+  seriesInFlight.set(slug, run);
+  try {
+    return await run;
+  } finally {
+    seriesInFlight.delete(slug);
+  }
+}
+
+// Resolve one episode's host link to a direct media URL (spec §3.5).
+async function resolveHostLink(link) {
+  const finish = (videoUrl, videoType) => ({
+    videoUrl,
+    videoType,
+    provider: link.provider || '',
+    language: link.language || '',
+  });
+
+  let url = link.playUrl;
+  for (let depth = 0; depth <= MAX_RESOLVE_DEPTH; depth++) {
+    const resp = await ssFetchText(url);
+    const looksHtml = /text\/html/i.test(resp.contentType)
+      || (!resp.contentType && /^\s*(?:<!doctype\s+html|<html)/i.test(resp.text));
+    if (!looksHtml) {
+      return finish(resp.finalUrl, streamTypeFromUrl(resp.finalUrl));
+    }
+    const step = extractNextStep(resp.text, resp.finalUrl || url);
+    if (!step) throw new Error('could not resolve a media URL from the host page');
+    if (step.kind === 'final') {
+      return finish(step.url, streamTypeFromUrl(step.url));
+    }
+    if (step.kind === 'pass_md5') {
+      let mediaBase = '';
+      for (let attempt = 0; attempt < 2 && !mediaBase; attempt++) {
+        const bridge = await ssFetchText(step.url, { referer: resp.finalUrl || url });
+        const body = String(bridge.text || '').trim();
+        if (/^https?:\/\//i.test(body)) mediaBase = body;
+        else if (attempt === 0) await sleep(1200);
+      }
+      if (!mediaBase) throw new Error('pass_md5 bridge returned no media url');
+      return finish(buildDoodMediaUrl(mediaBase, step.token, Date.now()), 'progressive');
+    }
+    url = step.url;
+  }
+  throw new Error('redirect chain too deep');
+}
+
+async function resolveSeriesEpisode(episode, language) {
+  const pageUrl = String(episode?.url || '');
+  if (!pageUrl) throw new Error('missing episode url');
+  const page = await ssFetchText(pageUrl, { referer: 'https://serienstream.to/' });
+  if (!page.ok) throw new Error(`episode page HTTP ${page.status}`);
+  const { links } = parseEpisodePageLinks(page.text, pageUrl);
+  const candidates = rankEpisodeLinks(links, language);
+  if (candidates.length === 0) throw new Error('no host link on the episode page');
+  let lastError = null;
+  for (const link of candidates) {
+    try {
+      return await resolveHostLink(link);
+    } catch (err) {
+      lastError = err;
+    }
+  }
+  throw lastError || new Error('no host link on the episode page');
+}
+
+function buildSeriesEpisodeJob({ episode, seriesName, resolved, settings, container }) {
+  const useEnglishTitle = String(episode?.languageWanted || '').toLowerCase() === 'englisch';
+  const filename = buildEpisodeFilename({
+    seriesName,
+    season: episode.season,
+    episodeNum: episode.episodeNum,
+    titleDe: episode.titleDe,
+    titleEn: episode.titleEn,
+    useEnglishTitle,
+  });
+  return {
+    sourceUrl: episode.url,
+    container,
+    filename,
+    connections: settings.connections ?? 'auto',
+    headers: applyUserAgentPolicy({}, settings),
+    video: { url: resolved.videoUrl, type: resolved.videoType || 'progressive', drm: false },
+    audio: [],
+    subtitles: [],
+    metadataQuery: {
+      title: seriesName || '',
+      pageUrl: episode.url,
+      season: episode.season,
+      episode: episode.episodeNum,
+      online: settings.enableMetadataLookup !== false,
+    },
+    metadata: {
+      stripExisting: settings.stripMetadata !== false,
+      title: filename,
+      videoTitle: useEnglishTitle ? (episode.titleEn || '') : (episode.titleDe || ''),
+      sourceUrl: episode.url,
+      embedSourceUrl: settings.embedSourceUrl !== false,
+      comment: settings.defaultMetadataComment || '',
+    },
+  };
 }
 
 function recordCandidate(tabId, entry) {
@@ -1388,6 +1609,87 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           void triggerAutoForTab(msg.tabId);
         }
         return { ok: true, key, autoDownload: existing.autoDownload };
+      }
+
+      case 'getSeries': {
+        const tab = await resolveTargetTab(msg.tabId);
+        const url = String(msg.url || tab?.url || '');
+        if (!isSerienstreamUrl(url)) return { ok: false, error: 'not a serienstream.to page' };
+        return await getSeriesForUrl(url, { refresh: Boolean(msg.refresh) });
+      }
+
+      case 'queueSeriesEpisodes': {
+        const episodes = (Array.isArray(msg.episodes) ? msg.episodes : []).filter((e) => e && e.url);
+        if (episodes.length === 0) return { ok: false, error: 'no episodes selected' };
+        const language = String(msg.language || 'auto');
+        const settings = await getSettings();
+        const container = settings.defaultContainer || 'mkv';
+        const seriesName = String(msg.seriesName || '');
+        const batchId = `sb_${Date.now().toString(36)}_${++seriesBatchSeq}`;
+        const batch = {
+          id: batchId,
+          total: episodes.length,
+          resolved: 0,
+          queued: 0,
+          failed: 0,
+          done: false,
+          startedAt: Date.now(),
+          results: [],
+        };
+        seriesBatches.set(batchId, batch);
+        if (seriesBatches.size > 8) {
+          for (const key of seriesBatches.keys()) {
+            if (seriesBatches.size <= 8) break;
+            seriesBatches.delete(key);
+          }
+        }
+
+        const queue = [...episodes];
+        const worker = async () => {
+          while (queue.length > 0) {
+            const episode = queue.shift();
+            try {
+              const resolved = await resolveSeriesEpisode({ ...episode, languageWanted: language }, language);
+              batch.resolved++;
+              const job = buildSeriesEpisodeJob({ episode: { ...episode, languageWanted: language }, seriesName, resolved, settings, container });
+              const check = validateDownloadJob(job);
+              if (!check.valid) throw new Error(check.error);
+              const res = await companionFetch('/jobs', { method: 'POST', body: JSON.stringify(job) });
+              if (res?.job) {
+                lastKnownJobs = [res.job, ...lastKnownJobs.filter((j) => j?.id !== res.job.id)];
+                await claimStreamUrls([job.sourceUrl, job.video.url], res.job.id, msg.tabId);
+              }
+              batch.queued++;
+              batch.results.push({
+                episodeId: episode.episodeId || episode.url,
+                ok: true,
+                filename: `${job.filename}.${container}`,
+                jobId: res?.job?.id || null,
+                deduplicated: Boolean(res?.deduplicated),
+                reason: res?.reason || null,
+              });
+            } catch (err) {
+              batch.failed++;
+              batch.results.push({
+                episodeId: episode.episodeId || episode.url,
+                ok: false,
+                error: err?.message || String(err),
+              });
+            }
+          }
+        };
+        void Promise.all(
+          Array.from({ length: Math.min(SS_RESOLVE_POOL, episodes.length) }, worker),
+        ).then(() => {
+          batch.done = true;
+        });
+        return { ok: true, batchId, total: episodes.length };
+      }
+
+      case 'getSeriesBatch': {
+        const batch = seriesBatches.get(msg.batchId);
+        if (!batch) return { ok: false, error: 'unknown batch' };
+        return { ok: true, batch };
       }
 
       case 'getJobs': {

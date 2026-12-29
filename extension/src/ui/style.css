@@ -168,6 +168,42 @@ select, select option, select optgroup { background-color: var(--input-bg); colo
 .popup .bar { display: flex; align-items: center; gap: 6px; padding: 8px 14px; border-bottom: 1px solid var(--line); }
 .popup .filename-preview { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 12px; }
 .stream-list { max-height: 360px; overflow: auto; padding: 6px 10px; display: flex; flex-direction: column; gap: 6px; }
+
+.series-panel { padding: 7px 10px; border-bottom: 1px solid var(--line); background: var(--card); }
+.series-head { display: flex; align-items: center; gap: 6px; }
+.series-head .spacer { flex: 1; }
+.series-title { font-weight: 600; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.series-controls { display: flex; align-items: center; gap: 4px; margin: 6px 0; }
+.series-controls select {
+  flex: 1;
+  min-width: 0;
+  font-size: 11px;
+  padding: 2px 4px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--input-bg);
+}
+.series-list { max-height: 180px; overflow-y: auto; border: 1px solid var(--line); border-radius: 8px; }
+.series-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 6px;
+  border-bottom: 1px solid var(--line);
+  cursor: pointer;
+  font-size: 11.5px;
+}
+.series-row:last-child { border-bottom: none; }
+.series-row:hover { background: var(--hover); }
+.series-ep { font-variant-numeric: tabular-nums; color: var(--muted); white-space: nowrap; }
+.series-title-text { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.series-langs { color: var(--muted); font-size: 10px; white-space: nowrap; }
+.series-actions { margin-top: 6px; display: flex; }
+.series-actions .btn { flex: 1; }
+.series-status { margin-top: 4px; }
+.series-ok { color: var(--ok); }
+.series-fail { color: var(--danger); }
+.series-dup { color: var(--warn); }
 .stream-card {
   padding: 8px 10px;
   border: 1px solid var(--line);

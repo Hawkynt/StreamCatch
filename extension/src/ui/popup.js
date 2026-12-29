@@ -2,6 +2,7 @@
 import { DEFAULT_PREFERENCES, pickPreferredVariant, pickPreferredTracks } from '../domain/preferences.js';
 import { deriveSimilarDomainRule } from '../domain/filters.js';
 import { normalizeSegmentBars } from '../domain/progress.js';
+import { isSerienstreamUrl, parseSerienstreamPageUrl } from '../domain/serienstream.js';
 import {
   evaluateCompanionStatus,
   detectShellProfile,
@@ -88,6 +89,18 @@ const DEMO_STATE = {
       filterReason: 'below minimum size (92 KiB < 512 KiB)',
     },
   ],
+  series: {
+    slug: 'alpine-winter',
+    seriesName: 'Alpine Winter',
+    baseUrl: 'https://serienstream.to/serie/alpine-winter',
+    episodes: [
+      { episodeId: 'staffel-1/episode-1', season: 1, episodeNum: 1, titleDe: 'Die Abfahrt', titleEn: 'The Descent', host: 'VOE', languages: ['Deutsch', 'Englisch'], url: 'https://serienstream.to/serie/alpine-winter/staffel-1/episode-1' },
+      { episodeId: 'staffel-1/episode-2', season: 1, episodeNum: 2, titleDe: 'Eisige Nächte', titleEn: 'Frostbitten Nights', host: 'VOE', languages: ['Deutsch'], url: 'https://serienstream.to/serie/alpine-winter/staffel-1/episode-2' },
+      { episodeId: 'staffel-1/episode-3', season: 1, episodeNum: 3, titleDe: 'Der Gletscher', titleEn: 'The Glacier', host: 'Doodstream', languages: ['Deutsch', 'Englisch'], url: 'https://serienstream.to/serie/alpine-winter/staffel-1/episode-3' },
+      { episodeId: 'staffel-2/episode-1', season: 2, episodeNum: 1, titleDe: 'Auftauen', titleEn: 'Thaw', host: 'VOE', languages: ['Deutsch'], url: 'https://serienstream.to/serie/alpine-winter/staffel-2/episode-1' },
+      { episodeId: 'staffel-2/episode-2', season: 2, episodeNum: 2, titleDe: 'Spalte', titleEn: 'Crevasse', host: 'VOE', languages: ['Deutsch', 'Englisch'], url: 'https://serienstream.to/serie/alpine-winter/staffel-2/episode-2' },
+    ],
+  },
 };
 
 let currentState = null;
@@ -517,6 +530,305 @@ function pollPopupJobs() {
   }).catch(() => {});
 }
 
+// ---- SerienStream series panel (spec §3.5) ----
+
+let seriesState = null;
+// { slug, seriesName, baseUrl, episodes[], selected:Set, seasonFilter, language,
+//   loading, error, batchId, batch, results:Map }
+let seriesPollTimer = null;
+
+function pad2(n) {
+  return String(n).padStart(2, '0');
+}
+
+function shortLang(label) {
+  const s = String(label || '').trim();
+  if (/^deutsch$/i.test(s)) return 'DE';
+  if (/^englisch$/i.test(s) || /^english$/i.test(s)) return 'EN';
+  return s.slice(0, 2).toUpperCase();
+}
+
+function visibleSeriesEpisodes() {
+  if (!seriesState) return [];
+  if (seriesState.seasonFilter === 'all') return seriesState.episodes;
+  return seriesState.episodes.filter((e) => e.season === Number(seriesState.seasonFilter));
+}
+
+function setSeriesStatus(text, cls = '') {
+  const el = document.getElementById('series-status');
+  if (!el) return;
+  el.textContent = text || '';
+  el.className = `series-status muted${cls ? ` ${cls}` : ''}`;
+}
+
+function updateSeriesDownloadButton() {
+  const btn = document.getElementById('series-download');
+  if (!btn) return;
+  const batch = seriesState?.batch;
+  const busy = Boolean(batch && !batch.done);
+  const n = seriesState?.selected?.size || 0;
+  btn.textContent = busy
+    ? `Queuing… ${(batch.queued || 0) + (batch.failed || 0)}/${batch.total}`
+    : `Download selected (${n})`;
+  btn.disabled = busy || n === 0 || Boolean(seriesState?.loading);
+}
+
+function renderSeriesPanel() {
+  const panel = document.getElementById('series-panel');
+  if (!panel) return;
+  if (!seriesState) {
+    panel.classList.add('hidden');
+    return;
+  }
+  panel.classList.remove('hidden');
+
+  const titleEl = document.getElementById('series-title');
+  if (seriesState.loading) {
+    titleEl.textContent = 'Scanning series…';
+    setSeriesStatus('Scraping all seasons of this series…');
+  } else if (seriesState.error) {
+    titleEl.textContent = `SerienStream: ${seriesState.slug}`;
+    setSeriesStatus(seriesState.error, 'series-fail');
+  } else {
+    titleEl.textContent = `${seriesState.seriesName} · ${seriesState.episodes.length} episodes`;
+    const batch = seriesState.batch;
+    if (batch && !batch.done) {
+      setSeriesStatus(`Resolving host links… ${batch.resolved} resolved · ${batch.queued} queued · ${batch.failed} failed`);
+    } else if (batch && batch.done) {
+      const dup = (batch.results || []).filter((r) => r.ok && r.deduplicated).length;
+      setSeriesStatus(
+        `Queued ${batch.queued} of ${batch.total} episode${batch.total === 1 ? '' : 's'}${batch.failed ? ` · ${batch.failed} failed` : ''}${dup ? ` · ${dup} already in queue` : ''}`,
+        batch.failed ? 'series-fail' : 'series-ok',
+      );
+    } else {
+      setSeriesStatus('');
+    }
+  }
+
+  const seasonSel = document.getElementById('series-season');
+  const seasons = [...new Set((seriesState.episodes || []).map((e) => e.season))].sort((a, b) => a - b);
+  seasonSel.innerHTML = '';
+  const allOpt = document.createElement('option');
+  allOpt.value = 'all';
+  allOpt.textContent = seasons.length > 1 ? `All seasons (${seasons.length})` : 'Season';
+  seasonSel.appendChild(allOpt);
+  for (const s of seasons) {
+    const o = document.createElement('option');
+    o.value = String(s);
+    o.textContent = `Staffel ${s}`;
+    seasonSel.appendChild(o);
+  }
+  if (seasons.length <= 1) seasonSel.value = 'all';
+  else if (seriesState.seasonFilter !== 'all' && !seasons.includes(Number(seriesState.seasonFilter))) seasonSel.value = 'all';
+  else seasonSel.value = String(seriesState.seasonFilter);
+  seasonSel.disabled = seriesState.loading || Boolean(seriesState.error);
+
+  const langSel = document.getElementById('series-language');
+  langSel.value = seriesState.language || 'auto';
+  langSel.disabled = seriesState.loading || Boolean(seriesState.error);
+
+  const list = document.getElementById('series-list');
+  list.innerHTML = '';
+  if (seriesState.loading) {
+    const m = document.createElement('div');
+    m.className = 'muted';
+    m.style.padding = '10px 6px';
+    m.textContent = 'Scraping seasons and episode lists…';
+    list.appendChild(m);
+  } else if (seriesState.error) {
+    const m = document.createElement('div');
+    m.className = 'muted series-fail';
+    m.style.padding = '10px 6px';
+    m.textContent = seriesState.error;
+    list.appendChild(m);
+  } else {
+    const visible = visibleSeriesEpisodes();
+    if (visible.length === 0) {
+      const m = document.createElement('div');
+      m.className = 'muted';
+      m.style.padding = '10px 6px';
+      m.textContent = 'No episodes in this season.';
+      list.appendChild(m);
+    }
+    for (const ep of visible) {
+      const row = document.createElement('label');
+      row.className = 'series-row';
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.checked = seriesState.selected.has(ep.episodeId);
+      cb.onchange = () => {
+        if (cb.checked) seriesState.selected.add(ep.episodeId);
+        else seriesState.selected.delete(ep.episodeId);
+        updateSeriesDownloadButton();
+      };
+      const se = document.createElement('span');
+      se.className = 'series-ep';
+      se.textContent = `S${pad2(ep.season)}E${pad2(ep.episodeNum)}`;
+      const title = document.createElement('span');
+      title.className = 'series-title-text';
+      title.textContent = ep.titleDe || ep.titleEn || `Folge ${ep.episodeNum}`;
+      title.title = [ep.titleDe, ep.titleEn].filter(Boolean).join(' / ');
+      const langs = document.createElement('span');
+      langs.className = 'series-langs';
+      langs.textContent = (ep.languages || []).map(shortLang).join(' ');
+      const host = document.createElement('span');
+      host.className = 'badge muted';
+      host.textContent = ep.host || '?';
+      host.title = `Video host: ${ep.host || 'unknown'}`;
+      row.append(cb, se, title, langs, host);
+
+      const result = seriesState.results.get(ep.episodeId);
+      if (result) {
+        const st = document.createElement('span');
+        st.className = result.ok ? (result.deduplicated ? 'series-dup' : 'series-ok') : 'series-fail';
+        st.textContent = result.ok ? (result.deduplicated ? '↺' : '✓') : '✗';
+        st.title = result.ok
+          ? `Queued: ${result.filename}${result.deduplicated ? ` (${result.reason || 'already in queue'})` : ''}`
+          : result.error || 'failed';
+        row.appendChild(st);
+      }
+      list.appendChild(row);
+    }
+  }
+
+  updateSeriesDownloadButton();
+}
+
+async function ensureSeriesLoaded(state, { refresh = false } = {}) {
+  const url = String(state?.tab?.url || '');
+  const parsed = isSerienstreamUrl(url) ? parseSerienstreamPageUrl(url) : null;
+  if (!parsed) return;
+  if (
+    seriesState
+    && seriesState.slug === parsed.slug
+    && !refresh
+    && (seriesState.episodes.length > 0 || seriesState.loading || seriesState.error)
+  ) {
+    renderSeriesPanel();
+    return;
+  }
+  seriesState = {
+    slug: parsed.slug,
+    seriesName: parsed.slug,
+    baseUrl: parsed.baseUrl,
+    episodes: [],
+    selected: new Set(),
+    seasonFilter: 'all',
+    language: 'auto',
+    loading: true,
+    error: '',
+    batchId: null,
+    batch: null,
+    results: new Map(),
+  };
+  renderSeriesPanel();
+  if (!api) return;
+  let res = null;
+  try {
+    res = await api.runtime.sendMessage({ type: 'getSeries', tabId: state.tab?.id, url, refresh });
+  } catch (e) {
+    res = { ok: false, error: e?.message || String(e) };
+  }
+  if (!seriesState || seriesState.slug !== parsed.slug) return;
+  seriesState.loading = false;
+  if (res?.ok) {
+    seriesState.seriesName = res.seriesName || parsed.slug;
+    seriesState.baseUrl = res.baseUrl || parsed.baseUrl;
+    seriesState.episodes = Array.isArray(res.episodes) ? res.episodes : [];
+    renderSeriesPanel();
+  } else {
+    seriesState.error = res?.error || 'Series scraping failed.';
+    renderSeriesPanel();
+  }
+}
+
+function pollSeriesBatch() {
+  seriesPollTimer = null;
+  if (!api || !seriesState?.batchId) return;
+  api.runtime.sendMessage({ type: 'getSeriesBatch', batchId: seriesState.batchId })
+    .then((res) => {
+      if (!seriesState?.batchId) return;
+      if (!res?.ok) return;
+      seriesState.batch = res.batch;
+      for (const r of res.batch.results || []) seriesState.results.set(r.episodeId, r);
+      renderSeriesPanel();
+      if (res.batch.done) {
+        seriesState.batchId = null;
+        pollPopupJobs();
+      } else {
+        seriesPollTimer = setTimeout(pollSeriesBatch, 700);
+      }
+    })
+    .catch(() => {});
+}
+
+async function startSeriesDownload() {
+  if (!api || !seriesState || seriesState.loading) return;
+  const selectedEps = seriesState.episodes.filter((e) => seriesState.selected.has(e.episodeId));
+  if (selectedEps.length === 0) return;
+  seriesState.results = new Map();
+  setStatus(`Queueing ${selectedEps.length} episode${selectedEps.length === 1 ? '' : 's'}…`);
+  let res = null;
+  try {
+    res = await api.runtime.sendMessage({
+      type: 'queueSeriesEpisodes',
+      tabId: currentState?.tab?.id,
+      seriesName: seriesState.seriesName,
+      language: seriesState.language,
+      episodes: selectedEps,
+    });
+  } catch (e) {
+    res = { ok: false, error: e?.message || String(e) };
+  }
+  if (res?.ok) {
+    seriesState.batchId = res.batchId;
+    seriesState.batch = { total: res.total, resolved: 0, queued: 0, failed: 0, done: false, results: [] };
+    renderSeriesPanel();
+    pollSeriesBatch();
+    setStatus(`Queuing ${selectedEps.length} episodes — the companion downloads them in parallel.`);
+  } else {
+    setStatus(`Error: ${res?.error || 'failed'}`);
+    renderSeriesPanel();
+  }
+}
+
+function updateSeriesPanel(state) {
+  if (state?.series) {
+    // demo mode: deterministic series data for screenshots
+    seriesState = {
+      slug: state.series.slug,
+      seriesName: state.series.seriesName,
+      baseUrl: state.series.baseUrl || '',
+      episodes: state.series.episodes || [],
+      selected: new Set((state.series.episodes || []).slice(0, 2).map((e) => e.episodeId)),
+      seasonFilter: 'all',
+      language: 'auto',
+      loading: false,
+      error: '',
+      batchId: null,
+      batch: null,
+      results: new Map(),
+    };
+    renderSeriesPanel();
+    return;
+  }
+  const url = String(state?.tab?.url || '');
+  const onSerienstream = isSerienstreamUrl(url) && Boolean(parseSerienstreamPageUrl(url));
+  if (!onSerienstream) {
+    if (seriesState) {
+      seriesState = null;
+      if (seriesPollTimer) { clearTimeout(seriesPollTimer); seriesPollTimer = null; }
+      renderSeriesPanel();
+    }
+    return;
+  }
+  if (!seriesState || seriesState.slug !== (parseSerienstreamPageUrl(url)?.slug || '')) {
+    void ensureSeriesLoaded(state);
+  } else {
+    renderSeriesPanel();
+  }
+}
+
 function render(state) {
   currentState = state;
   document.getElementById('filename-preview').textContent = `Save as: ${state.suggestedFilename || 'stream'}`;
@@ -541,6 +853,7 @@ function render(state) {
   if (state.demoJobs) renderPopupDownloads(state.demoJobs);
 
   renderCompanionStatus(state);
+  updateSeriesPanel(state);
   document.getElementById('port').value = state.settings?.port || 8770;
 
   const list = document.getElementById('stream-list');
@@ -834,8 +1147,45 @@ document.getElementById('port').addEventListener('change', async (e) => {
   if (fresh?.ok) render(fresh);
 });
 
+document.getElementById('series-season')?.addEventListener('change', (e) => {
+  if (!seriesState) return;
+  seriesState.seasonFilter = e.target.value === 'all' ? 'all' : Number(e.target.value);
+  renderSeriesPanel();
+});
+document.getElementById('series-language')?.addEventListener('change', (e) => {
+  if (!seriesState) return;
+  seriesState.language = e.target.value || 'auto';
+});
+document.getElementById('series-select-all')?.addEventListener('click', () => {
+  if (!seriesState) return;
+  for (const ep of visibleSeriesEpisodes()) seriesState.selected.add(ep.episodeId);
+  renderSeriesPanel();
+});
+document.getElementById('series-select-none')?.addEventListener('click', () => {
+  if (!seriesState) return;
+  for (const ep of visibleSeriesEpisodes()) seriesState.selected.delete(ep.episodeId);
+  renderSeriesPanel();
+});
+document.getElementById('series-refresh')?.addEventListener('click', () => {
+  if (!seriesState) return;
+  void ensureSeriesLoaded(currentState, { refresh: true });
+});
+document.getElementById('series-download')?.addEventListener('click', () => {
+  void startSeriesDownload();
+});
+
+function popupRequestTabId() {
+  try {
+    const params = new URLSearchParams(globalThis.location?.search || '');
+    const tabId = parseInt(params.get('tabId') || '', 10);
+    return Number.isInteger(tabId) && tabId >= 0 ? { tabId } : {};
+  } catch {
+    return {};
+  }
+}
+
 if (api) {
-  api.runtime.sendMessage({ type: 'getTabState' }).then((res) => {
+  api.runtime.sendMessage({ type: 'getTabState', ...popupRequestTabId() }).then((res) => {
     if (res?.ok) {
       render(res);
       if (res.companion?.ok) pollPopupJobs();

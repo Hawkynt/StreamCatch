@@ -18,6 +18,29 @@
     <span class="filename-preview" id="filename-preview" title="Auto-detected filename from tab title"></span>
     <button class="btn sm secondary" id="probe-page" title="Probe page via yt-dlp (non-DRM)">Probe</button>
   </div>
+  <div class="series-panel hidden" id="series-panel">
+    <div class="series-head">
+      <span class="badge">SERIES</span>
+      <span class="series-title" id="series-title">SerienStream</span>
+      <span class="spacer"></span>
+      <button class="btn sm secondary" id="series-refresh" title="Re-scrape all seasons of this series">↻</button>
+    </div>
+    <div class="series-controls">
+      <select id="series-season" title="Show episodes of this season"></select>
+      <select id="series-language" title="Audio language of the host link used for downloading">
+        <option value="auto">Lang: Auto</option>
+        <option value="deutsch">Lang: Deutsch</option>
+        <option value="englisch">Lang: Englisch</option>
+      </select>
+      <button class="btn sm secondary" id="series-select-all" title="Select all visible episodes">All</button>
+      <button class="btn sm secondary" id="series-select-none" title="Deselect all visible episodes">None</button>
+    </div>
+    <div class="series-list" id="series-list"></div>
+    <div class="series-actions">
+      <button class="btn sm" id="series-download" disabled>Download selected (0)</button>
+    </div>
+    <div class="series-status muted" id="series-status"></div>
+  </div>
   <div class="stream-list" id="stream-list"></div>
   <div class="bar">
     <label class="muted"><input type="checkbox" id="show-filtered"> Filtered (<span id="filtered-count">0</span>)</label>

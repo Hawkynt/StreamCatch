@@ -43,6 +43,8 @@ flagged as DRM-protected in the UI and rejected by both the extension domain and
 | **Segment** | Either one HLS/DASH media chunk or one HTTP `Range` slice of a progressive file. |
 | **Mux container** | Final output container written to disk: `mkv` (Matroska, default — accepts all common codecs and subtitle formats with stream copy) or `mp4` (MPEG-4 Part 14). |
 | **DRM marker** | Manifest or response metadata declaring Widevine, PlayReady, FairPlay, Marlin, or non-clear-key CENC encryption. Marks a candidate `drm: true` and forbids downloading. |
+| **Series episode** | One row scraped from a `serienstream.to` series/season page: season, episode number, German/English title, host provider, available languages and the episode page URL. Batch-queued episodes each become one download job. |
+| **Host link** | A `serienstream.to` episode page `<button class="link-box">` offering one video host (`data-provider-name`) in one language (`data-language-label`) behind a `/r?t=<token>` play URL. |
 
 ## 3. Stream detection
 
@@ -138,6 +140,45 @@ for the tab's URL:
   **then** those formats (or the whole stream) are flagged `drm: true` and cannot be downloaded.
 - When `yt-dlp` is not installed, `/probe` returns `{ available: false, reason: "yt-dlp not found" }`
   without failing normal HLS, DASH and progressive detection.
+
+### 3.5 SerienStream series batch scraping
+
+`serienstream.to` pages do not expose the media URL in the document itself: the episode page lists one
+**host link** per host and language behind a `/r?t=<token>` bridge, and the real media lives on the
+host's own CDN behind further redirects. The background worker therefore offers an active **series
+batch scraping** flow (port of the `SSDOwnloader` scraper, §11) for `serienstream.to` tabs:
+
+- **Series discovery.** Given a tab on `https://serienstream.to/serie/<slug>` (series page),
+  `…/staffel-<n>` (season page) or `…/staffel-<n>/episode-<m>` (episode page), the background scrapes
+  every season linked from the page (`#season-nav` `a[href="/serie/<slug>/staffel-<n>"]`), parses each
+  `tr.episode-row` (episode number cell, `episode-title-ger`/`episode-title-eng` titles, provider icon,
+  German/English flag SVGs, `onclick` episode URL) and deduplicates by `(season, episode)`. Results are
+  cached per series slug for 10 minutes and re-scraped on demand.
+- **Host link resolution.** For a selected episode the background fetches the episode page, reads the
+  `csrf-token` meta and every `button.link-box` (`data-play-url`, `data-provider-name`,
+  `data-language-label`), ranks the links (the owner's language choice first in site order, the
+  remaining languages behind it as fallback candidates) and resolves them in order until one succeeds,
+  so a dead host falls through to the next candidate instead of failing the episode. Each resolution
+  follows the redirect chain (max depth 6, re-resolving each hop):
+  - `/r?t=<token>` bridges answer with a `302`/meta-refresh/JS `location.href` to the host embed page.
+  - VOE-family embeds (voe.sx → `brittanytotalunder.com` &amp; co.) carry the player config as a
+    JSON-array `<script>`: ROT13 → replace the special pairs (`@$ ^^ ~@ %? *~ !! #&`) with `_` →
+    strip `_` → base64 → charCode−3 → reverse → base64 → JSON. The config's `source` (HLS master),
+    `fallback[].file` or `direct_access_url` is the media URL.
+  - Doodstream-family embeds (myvidplay.com → playmogo.com &amp; co.) expose a
+    `$.get('/pass_md5/<hash>/<token>')` call whose response body is the media base URL; the final URL
+    appends a random 10-character suffix plus `?token=<token>&expiry=<epoch ms>` exactly like the
+    host player does.
+  - Any remaining `source='…mp4'` or `location.href='…'` pattern is followed as a generic next hop.
+- **Batch queueing.** Each resolved episode becomes one download job (`video.url` = resolved HLS
+  master or progressive URL, `filename` = `<series> S<season:02>E<episode:02> <title>`,
+  `metadataQuery` carrying series name, season and episode for the companion's online metadata
+  lookup). Jobs are enqueued on the companion as soon as each episode resolves, with a bounded
+  resolution concurrency, so the companion downloads several episodes at once (`maxConcurrentJobs`)
+  while later episodes are still being resolved. Per-episode outcomes (`queued`, `deduplicated`,
+  `failed`) are reported back to the popup.
+- Resolution happens immediately before each enqueue because host tokens are short-lived; a resolved
+  URL is never cached across episodes.
 
 ## 4. Per-domain and global filters
 
@@ -433,6 +474,10 @@ HTTP endpoints:
   - Quick actions per stream: **Download MKV**, **Download MP4**, **Select tracks…** (opens full
     manager pre-focused on that stream), **Hide domain / filter**.
   - Toggle **Show filtered (N)** to inspect suppressed items and why each was filtered.
+  - **SerienStream series panel** (§3.5): when the active tab is a `serienstream.to` series/season/
+    episode page, the popup shows the scraped episode list with per-episode checkboxes, a season
+    filter, a language choice (auto/Deutsch/Englisch), select-all/none, a **Download selected (N)**
+    button, per-episode queue status and a re-scan control.
   - Companion connection indicator (green up-to-date, amber offline or outdated when companion
     `version` / `protocolVersion` is older than expected) with copyable `sh`, `pwsh`, and `cmd`
     commands to start/restart the companion or install missing optional/required components (`ffmpeg`, `yt-dlp`).
@@ -489,3 +534,9 @@ HTTP endpoints:
 - **HTTP Byte-Range requests**: IETF RFC 9110 §14 (reference material; rung 3).
 - **Muxing & container metadata**: FFmpeg documentation (`ffmpeg`, `ffprobe`, LGPL/GPL external tool
   invoked as a subprocess by the user).
+- **SerienStream series scraping & host-link resolution** (`src/domain/serienstream.js`):
+  `~/Projects/SSDOwnloader` — same author, LGPL-3.0-or-later (rung 1, licence-compatible source).
+  The `episode-row` selectors, the `/r?t=` bridge with CSRF POST fallback, the VOE player-config
+  decoding chain (ROT13 → pair stripping → base64 → charCode−3 → reverse → base64 → JSON) and the
+  `pass_md5` media-base + random-suffix token scheme were ported from its scraper and verified
+  against live `serienstream.to` / voe.sx / brittanytotalunder.com / playmogo.com responses.
