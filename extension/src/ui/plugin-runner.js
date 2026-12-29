@@ -1,13 +1,66 @@
 // Parent-side RPC client for executing user plugins inside plugin-sandbox.html
-// and built-in Schema.org JSON-LD discovery (spec §12).
+// and built-in providers (Schema.org JSON-LD, SerienStream, Anime-Loads; spec §12).
 import {
   BUILTIN_JSONLD_PLUGIN_META,
+  BUILTIN_SERIENSTREAM_PLUGIN_META,
+  BUILTIN_ANIMELOADS_PLUGIN_META,
   discoverJsonLdCatalog,
   normalizeCatalog,
   normalizeResolveResult,
 } from '../domain/plugins.js';
+import { discoverSerienstreamCatalog, resolveSerienstreamEpisode } from '../domain/serienstream.js';
+import { discoverAnimeLoadsCatalog, resolveAnimeLoadsEpisode } from '../domain/animeloads.js';
 
 const CHANNEL = 'streamcatch-plugin-v1';
+
+// Built-in site providers run directly in the UI context with an RPC-backed fetch ctx.
+const BUILTIN_DRIVERS = new Map([
+  [BUILTIN_SERIENSTREAM_PLUGIN_META.id, { discover: discoverSerienstreamCatalog, resolve: resolveSerienstreamEpisode }],
+  [BUILTIN_ANIMELOADS_PLUGIN_META.id, { discover: discoverAnimeLoadsCatalog, resolve: resolveAnimeLoadsEpisode }],
+]);
+
+function buildBuiltinCtx({ url = '', html = '', title = '' } = {}, fetchRpc = null) {
+  const rpc = async (u, opts) => {
+    if (typeof fetchRpc !== 'function') throw new Error('Network fetch RPC unavailable in preview mode.');
+    const res = await fetchRpc(u, opts || {});
+    return {
+      ok: Boolean(res?.ok),
+      status: Number(res?.status) || 0,
+      url: String(res?.url || u),
+      text: typeof res?.text === 'string' ? res.text : '',
+      contentType: String(res?.contentType || ''),
+      error: String(res?.error || ''),
+    };
+  };
+  return {
+    url,
+    html,
+    title,
+    parseHtml(htmlStr) {
+      return new DOMParser().parseFromString(String(htmlStr ?? ''), 'text/html');
+    },
+    resolveUrl(rel, base) {
+      try {
+        return new URL(String(rel || ''), String(base || url)).toString();
+      } catch {
+        return '';
+      }
+    },
+    async fetchText(u, opts) {
+      return rpc(u, opts);
+    },
+    async fetchJson(u, opts) {
+      const res = await rpc(u, opts);
+      if (!res.ok) return res;
+      try {
+        return { ...res, json: JSON.parse(res.text || 'null') };
+      } catch {
+        return { ...res, json: null, error: 'invalid json' };
+      }
+    },
+    log() {},
+  };
+}
 
 let sandboxIframe = null;
 let sandboxReadyPromise = null;
@@ -112,6 +165,18 @@ export async function validatePluginInSandbox(code) {
 export async function runPluginDiscover(plugin, { url = '', html = '', title = '' } = {}, fetchRpc = null) {
   if (!plugin) return { ok: false, error: 'No plugin selected.', logs: [] };
   if (plugin.id === BUILTIN_JSONLD_PLUGIN_META.id || plugin.builtin) {
+    const driver = BUILTIN_DRIVERS.get(plugin.id);
+    if (driver) {
+      try {
+        const catalog = normalizeCatalog(
+          await driver.discover(html, buildBuiltinCtx({ url, html, title }, fetchRpc)),
+          { fallbackTitle: title, baseUrl: url },
+        );
+        return { ok: true, catalog, logs: [] };
+      } catch (err) {
+        return { ok: false, error: err?.message || String(err), logs: [] };
+      }
+    }
     const catalog = discoverJsonLdCatalog(html, { url, title });
     return { ok: true, catalog, logs: [] };
   }
@@ -125,7 +190,21 @@ export async function runPluginDiscover(plugin, { url = '', html = '', title = '
 }
 
 export async function runPluginResolve(plugin, episode, selection, { url = '', title = '' } = {}, fetchRpc = null) {
-  if (!plugin || plugin.id === BUILTIN_JSONLD_PLUGIN_META.id || plugin.builtin) {
+  if (!plugin) return { ok: false, error: 'No plugin selected.', logs: [] };
+  if (plugin.id === BUILTIN_JSONLD_PLUGIN_META.id || plugin.builtin) {
+    const driver = BUILTIN_DRIVERS.get(plugin.id);
+    if (driver?.resolve) {
+      try {
+        const raw = await driver.resolve(episode, selection, buildBuiltinCtx(
+          { url: String(episode?.url || url), html: '', title },
+          fetchRpc,
+        ));
+        const resolved = normalizeResolveResult(raw, episode, selection, { baseUrl: url || String(episode?.url || '') });
+        return { ok: true, resolved, logs: [] };
+      } catch (err) {
+        return { ok: false, error: err?.message || String(err), logs: [] };
+      }
+    }
     const resolved = normalizeResolveResult(null, episode, selection, { baseUrl: url });
     return { ok: true, resolved, logs: [] };
   }

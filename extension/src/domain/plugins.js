@@ -14,6 +14,32 @@ export const BUILTIN_JSONLD_PLUGIN_META = Object.freeze({
   enabled: true,
 });
 
+export const BUILTIN_SERIENSTREAM_PLUGIN_META = Object.freeze({
+  id: 'builtin-serienstream',
+  name: 'SerienStream (Built-in)',
+  version: '1.0.0',
+  description: 'Discovers SerienStream series catalogs: seasons, episodes, and host links resolved through the VOE/Dood chain.',
+  matches: ['*://*.serienstream.to/*'],
+  builtin: true,
+  enabled: true,
+});
+
+export const BUILTIN_ANIMELOADS_PLUGIN_META = Object.freeze({
+  id: 'builtin-animeloads',
+  name: 'Anime-Loads (Built-in)',
+  version: '1.0.0',
+  description: 'Discovers Anime-Loads download groups: episodes per release group behind the DDoS-Guard and image-captcha gated host links.',
+  matches: ['*://*.anime-loads.org/*'],
+  builtin: true,
+  enabled: true,
+});
+
+export const BUILTIN_PLUGINS = Object.freeze([
+  BUILTIN_SERIENSTREAM_PLUGIN_META,
+  BUILTIN_ANIMELOADS_PLUGIN_META,
+  BUILTIN_JSONLD_PLUGIN_META,
+]);
+
 export const CATALOG_CRITERIA = Object.freeze(['language', 'resolution', 'hoster']);
 
 export const DEFAULT_CATALOG_PREFERENCES = Object.freeze({
@@ -290,8 +316,11 @@ export function findMatchingPlugins(url, userPlugins = [], { includeDisabled = f
       out.push(p);
     }
   }
-  if (includeBuiltin && matchUrlPattern(url, '*://*/*')) {
-    out.push({ ...BUILTIN_JSONLD_PLUGIN_META });
+  if (includeBuiltin) {
+    for (const b of BUILTIN_PLUGINS) {
+      const patterns = Array.isArray(b.matches) ? b.matches : [];
+      if (patterns.some((pat) => matchUrlPattern(url, pat))) out.push({ ...b });
+    }
   }
   return out;
 }

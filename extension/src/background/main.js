@@ -14,6 +14,7 @@ import { resolvePresetById, applyMediaPreset, resolveStreamMetadataPlan } from '
 import { exportBackupPayload, parseBackupPayload, applyBackup } from '../domain/backup.js';
 import {
   BUILTIN_JSONLD_PLUGIN_META,
+  BUILTIN_PLUGINS,
   findMatchingPlugins,
   sanitizeUserPlugins,
   sanitizeCatalogPreferencesMap,
@@ -1668,7 +1669,7 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
       case 'togglePlugin': {
         const settings = await getSettings();
-        if (msg.id === BUILTIN_JSONLD_PLUGIN_META.id) {
+        if (BUILTIN_PLUGINS.some((b) => b.id === msg.id)) {
           const nextFlag = msg.enabled !== undefined ? Boolean(msg.enabled) : !(settings.enableBuiltinJsonLd !== false);
           await api.storage.local.set({ settings: { ...settings, enableBuiltinJsonLd: nextFlag } });
           return { ok: true, enableBuiltinJsonLd: nextFlag };
@@ -1692,7 +1693,7 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             func: () => ({
               url: location.href,
               title: document.title || '',
-              html: (document.documentElement?.outerHTML || '').slice(0, 4_000_000),
+              html: (document.documentElement?.outerHTML || '').slice(0, 32_000_000),
             }),
           });
           const doc = res?.[0]?.result;
@@ -1736,8 +1737,13 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           headers: reqHeaders,
           body: method === 'POST' && typeof opts.body === 'string' ? opts.body : undefined,
           credentials: opts.credentials === 'omit' ? 'omit' : 'include',
+          // Firefox drops a forbidden Referer header; the standard referrer option
+          // applies on both engines (same treatment as the serienstream fetches).
+          ...(typeof opts.referrer === 'string' && opts.referrer
+            ? { referrer: opts.referrer, referrerPolicy: 'unsafe-url' }
+            : {}),
         });
-        const text = (await resp.text()).slice(0, 4_000_000);
+        const text = (await resp.text()).slice(0, 32_000_000);
         return {
           ok: resp.ok,
           status: resp.status,

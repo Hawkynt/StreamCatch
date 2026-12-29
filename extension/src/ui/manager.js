@@ -18,6 +18,7 @@ import {
 import { BUILTIN_TEMPLATE_PRESETS, resolvePresetById, applyMediaPreset } from '../domain/templates.js';
 import {
   BUILTIN_JSONLD_PLUGIN_META,
+  BUILTIN_PLUGINS,
   DEFAULT_CATALOG_PREFERENCES,
   findMatchingPlugins,
   normalizeCatalog,
@@ -677,7 +678,8 @@ function populateCatalogPluginDropdown(tabUrl = '') {
 function getSelectedCatalogPlugin() {
   const id = document.getElementById('cat-plugin-select')?.value || '';
   if (!id) return null;
-  if (id === BUILTIN_JSONLD_PLUGIN_META.id) return { ...BUILTIN_JSONLD_PLUGIN_META };
+  const builtin = BUILTIN_PLUGINS.find((b) => b.id === id);
+  if (builtin) return { ...builtin };
   return installedPlugins.find((p) => p.id === id) || null;
 }
 

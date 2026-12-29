@@ -26,6 +26,7 @@ import {
 } from '../domain/backup.js';
 import {
   BUILTIN_JSONLD_PLUGIN_META,
+  BUILTIN_PLUGINS,
   PLUGIN_STARTER_TEMPLATE,
   extractPluginMetadata,
   sanitizeUserPlugins,
@@ -1853,13 +1854,13 @@ function loadPluginIntoEditor(plugin) {
 function renderPluginsPane() {
   const tbody = document.getElementById('plugin-rows');
   const cnt = document.getElementById('plugin-count');
-  if (cnt) cnt.textContent = String(userPlugins.length + (enableBuiltinJsonLd ? 1 : 0));
+  if (cnt) cnt.textContent = String(userPlugins.length + (enableBuiltinJsonLd ? BUILTIN_PLUGINS.length : 0));
   if (!tbody) return;
   tbody.innerHTML = '';
 
   const all = [
     ...userPlugins.map((p) => ({ ...p, builtin: false })),
-    { ...BUILTIN_JSONLD_PLUGIN_META, enabled: enableBuiltinJsonLd, builtin: true },
+    ...BUILTIN_PLUGINS.map((b) => ({ ...b, enabled: enableBuiltinJsonLd, builtin: true })),
   ];
 
   for (const p of all) {
@@ -1948,7 +1949,7 @@ function renderPluginsPane() {
     } else {
       const info = document.createElement('span');
       info.className = 'muted';
-      info.textContent = 'JSON-LD';
+      info.textContent = p.id === BUILTIN_JSONLD_PLUGIN_META.id ? 'JSON-LD' : 'Domain scraper';
       tdAct.appendChild(info);
     }
 
