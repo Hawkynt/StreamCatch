@@ -539,7 +539,7 @@ export function shouldAutoDownload(candidate, rule, context = {}, seenUrls = new
   return { auto: true, reason: null };
 }
 
-const ACTIVE_JOB_STATES = new Set(['queued', 'probing', 'downloading', 'recording', 'muxing']);
+const ACTIVE_JOB_STATES = new Set(['queued', 'probing', 'downloading', 'paused', 'recording', 'muxing']);
 
 export function findDuplicateJob(candidateJob, existingJobs = [], { includeDone = false } = {}) {
   if (!candidateJob || !Array.isArray(existingJobs) || existingJobs.length === 0) return null;

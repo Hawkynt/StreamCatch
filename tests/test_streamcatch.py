@@ -2088,6 +2088,139 @@ class CompanionTests(unittest.TestCase):
             m_srv.shutdown()
             m_srv.server_close()
 
+    def test_clean_lookup_query_strips_watch_prefix_and_release_clutter_and_blocks_unrelated_imdb(self):
+        import streamcatch
+
+        show, year, season, ep, ep_title = streamcatch._clean_lookup_query(
+            "Watch Dexter.S05E01.Auf.Wiedersehen.Rita.Bennett.GERMAN.AC3.720p.BluRay.x264-GRP",
+            page_url="https://host.example/xbekc1bffgu2",
+        )
+        self.assertEqual(show, "Dexter")
+        self.assertEqual((season, ep), (5, 1))
+        self.assertEqual(ep_title, "Auf Wiedersehen Rita Bennett")
+
+        self.assertFalse(streamcatch._imdb_title_matches("Dexter", "You Better Watch Out"))
+        self.assertTrue(streamcatch._imdb_title_matches("Dexter", "Dexter"))
+        self.assertTrue(streamcatch._imdb_title_matches("Die Hard", "Die Hard"))
+
+    def test_pause_and_resume_preserves_completed_segments_and_finishes_cleanly(self):
+        import streamcatch
+
+        # Build a real 1.5s TS segment so FFmpeg can mux the resumed output cleanly
+        ts_path = self.work / "pause_seg.ts"
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "testsrc=duration=0.4:size=160x120:rate=15",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=0.4",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-f", "mpegts",
+                str(ts_path),
+            ],
+            check=True,
+        )
+        seg_bytes = ts_path.read_bytes()
+        num_segs = 12
+        req_counts: dict[int, int] = {}
+        rc_lock = threading.Lock()
+
+        class PausableHlsHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_GET(self):
+                if self.path == "/media.m3u8":
+                    lines = ["#EXTM3U", "#EXT-X-VERSION:3", "#EXT-X-TARGETDURATION:1", "#EXT-X-MEDIA-SEQUENCE:0"]
+                    for i in range(num_segs):
+                        lines.append("#EXTINF:0.4,")
+                        lines.append(f"/seg_{i:02d}.ts")
+                    lines.append("#EXT-X-ENDLIST")
+                    body = ("\n".join(lines) + "\n").encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if self.path.startswith("/seg_") and self.path.endswith(".ts"):
+                    idx = int(self.path[5:7])
+                    with rc_lock:
+                        req_counts[idx] = req_counts.get(idx, 0) + 1
+                    time.sleep(0.12)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "video/mp2t")
+                    self.send_header("Content-Length", str(len(seg_bytes)))
+                    self.end_headers()
+                    try:
+                        self.wfile.write(seg_bytes)
+                    except OSError:
+                        pass
+                    return
+                self.send_error(404)
+
+        m_srv = ThreadedHTTPServer(("127.0.0.1", 0), PausableHlsHandler)
+        threading.Thread(target=m_srv.serve_forever, daemon=True).start()
+        m_url = f"http://127.0.0.1:{m_srv.server_address[1]}"
+
+        app = streamcatch.CompanionApp(output_dir=self.out_dir, max_concurrent_jobs=2)
+        srv = streamcatch.create_http_server("127.0.0.1", 0, app)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+
+        try:
+            st, created = api_request(base, "POST", "/jobs", body={
+                "container": "mkv",
+                "filename": "Pausable Episode",
+                "connections": 2,
+                "video": {"url": f"{m_url}/media.m3u8", "type": "hls"},
+            })
+            self.assertEqual(st, 201)
+            job_id = created["job"]["id"]
+
+            # Wait until at least 2 segments complete, then PAUSE
+            deadline_start = time.time() + 6
+            while time.time() < deadline_start:
+                _, listing = api_request(base, "GET", "/jobs")
+                j = next(x for x in listing["jobs"] if x["id"] == job_id)
+                if j["segmentsDone"] >= 2:
+                    break
+                time.sleep(0.05)
+            st_p, r_p = api_request(base, "POST", f"/jobs/{job_id}/pause", body={})
+            self.assertEqual(st_p, 200)
+            self.assertEqual(r_p["job"]["state"], "paused")
+
+            time.sleep(0.35)
+            _, listing_p1 = api_request(base, "GET", "/jobs")
+            paused_done_1 = next(x for x in listing_p1["jobs"] if x["id"] == job_id)["segmentsDone"]
+            time.sleep(0.35)
+            _, listing_p2 = api_request(base, "GET", "/jobs")
+            j_p2 = next(x for x in listing_p2["jobs"] if x["id"] == job_id)
+            self.assertEqual(j_p2["state"], "paused")
+            self.assertEqual(j_p2["segmentsDone"], paused_done_1, "Paused job must not keep downloading segments")
+
+            # RESUME and wait for completion
+            st_r, r_r = api_request(base, "POST", f"/jobs/{job_id}/resume", body={})
+            self.assertEqual(st_r, 200)
+            self.assertEqual(r_r["job"]["state"], "downloading")
+
+            deadline = time.time() + 20
+            done_job = None
+            while time.time() < deadline:
+                _, listing = api_request(base, "GET", "/jobs")
+                j = next(x for x in listing["jobs"] if x["id"] == job_id)
+                if j["state"] in ("done", "failed", "cancelled"):
+                    done_job = j
+                    break
+                time.sleep(0.1)
+            self.assertEqual(done_job["state"], "done", f"resumed job failed: {done_job.get('error')}")
+            self.assertTrue(Path(done_job["outputPath"]).exists())
+            # Completed segment 0 must not have been re-downloaded after resume
+            self.assertEqual(req_counts.get(0), 1, f"Completed segment 0 was re-downloaded: {req_counts}")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            m_srv.shutdown()
+            m_srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

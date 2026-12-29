@@ -80,6 +80,10 @@ test('cleanReleaseClutter strips release groups, format/codec tags and dot separ
     cleanReleaseClutter('Alpine_Documentary_2160p_BluRay_10bit_HEVC_AAC-RLS'),
     'Alpine Documentary',
   );
+  assert.equal(
+    cleanReleaseClutter('Watch Dexter.S05E01.Auf.Wiedersehen.Rita.Bennett.GERMAN.AC3D.720p.BluRay.x264-GRP'),
+    'Dexter S05E01 Auf Wiedersehen Rita Bennett',
+  );
 });
 
 test('parseEpisodeInfo extracts show, season and episode from standard title and URL patterns', () => {

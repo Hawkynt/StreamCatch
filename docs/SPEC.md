@@ -214,6 +214,10 @@ StreamCatch never defaults to opaque stream IDs (`index.m3u8`, `master.mpd`, `pl
 4. **URL path basename** (extension stripped), unless it is classified as an opaque stream ID.
 5. **Fallback**: `<domain>-<yyyy-mm-dd-hhmm>`.
 
+- **Pause & Resume (`POST /jobs/<id>/pause`, `POST /jobs/<id>/resume`):** Pausing a queued or
+  downloading job closes active sockets immediately without cancelling, preserves all already
+  downloaded segments/chunks on disk, transitions `state` to `"paused"` (keeping `metadataEditable:
+  true`), and resumes cleanly from the remaining segments/chunks when resumed.
 - **Originating-page snapshot:** Each detected candidate snapshots its originating tab's URL, title
   and DOM metadata at detection time (`selectFilenameContext`). During async auto-download probing,
   fast navigation to another page never replaces the originating page's filename; live DOM metadata

@@ -424,7 +424,30 @@ function renderPopupDownloads(jobs) {
       };
       top.appendChild(stopBtn);
     }
-    if (j.state === 'queued' || j.state === 'downloading' || j.state === 'recording') {
+    if (j.state === 'queued' || j.state === 'probing' || j.state === 'downloading') {
+      const pauseBtn = document.createElement('button');
+      pauseBtn.className = 'btn sm secondary';
+      pauseBtn.textContent = '⏸';
+      pauseBtn.title = 'Pause download';
+      pauseBtn.onclick = async () => {
+        if (!api) return;
+        await api.runtime.sendMessage({ type: 'pauseJob', jobId: j.id });
+        pollPopupJobs();
+      };
+      top.appendChild(pauseBtn);
+    } else if (j.state === 'paused') {
+      const resumeBtn = document.createElement('button');
+      resumeBtn.className = 'btn sm';
+      resumeBtn.textContent = '▶';
+      resumeBtn.title = 'Resume download';
+      resumeBtn.onclick = async () => {
+        if (!api) return;
+        await api.runtime.sendMessage({ type: 'resumeJob', jobId: j.id });
+        pollPopupJobs();
+      };
+      top.appendChild(resumeBtn);
+    }
+    if (j.state === 'queued' || j.state === 'probing' || j.state === 'downloading' || j.state === 'paused' || j.state === 'recording') {
       const cancelBtn = document.createElement('button');
       cancelBtn.className = 'btn sm danger';
       cancelBtn.textContent = '×';

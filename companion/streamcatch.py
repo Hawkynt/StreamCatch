@@ -33,7 +33,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 VERSION = "0.1.0"
-PROTOCOL_VERSION = 6
+PROTOCOL_VERSION = 7
 DEFAULT_PORT = 8770
 COMPANION_HEADER = "X-StreamCatch"
 NATIVE_HOST_NAME = "io.github.hawkynt.streamcatch"
@@ -633,6 +633,10 @@ class CancelledError(Exception):
     pass
 
 
+class PausedError(Exception):
+    pass
+
+
 def _fmt_bps(bps: float) -> str:
     if bps >= 1048576:
         return f"{bps / 1048576:.1f} MiB/s"
@@ -878,10 +882,9 @@ class MultiHostDownloader:
         self._host_auto_caps: Dict[str, Dict[str, Any]] = {}  # netloc -> {limit, reason, autoAdjusted}
         self._active_resps: Dict[int, set] = {}
 
-    def abort_event(self, cancel_event: Optional[threading.Event]) -> None:
+    def abort_sockets_only(self, cancel_event: Optional[threading.Event]) -> None:
         if cancel_event is None:
             return
-        cancel_event.set()
         key = id(cancel_event)
         with self._lock:
             resps = list(self._active_resps.get(key, ()))
@@ -899,6 +902,12 @@ class MultiHostDownloader:
                 resp.close()
             except Exception:
                 pass
+
+    def abort_event(self, cancel_event: Optional[threading.Event]) -> None:
+        if cancel_event is None:
+            return
+        cancel_event.set()
+        self.abort_sockets_only(cancel_event)
 
     def _host_key(self, url: str) -> str:
         p = urllib.parse.urlsplit(url)
@@ -1001,6 +1010,7 @@ class MultiHostDownloader:
         headers: Optional[Dict[str, str]] = None,
         byte_range: Optional[Tuple[int, int]] = None,
         cancel_event: Optional[threading.Event] = None,
+        pause_event: Optional[threading.Event] = None,
         on_chunk: Optional[Callable[[int], None]] = None,
         job_ctrl: Optional[AdaptiveConcurrencyController] = None,
         skip_job_gate: bool = False,
@@ -1018,6 +1028,8 @@ class MultiHostDownloader:
         for attempt in range(max_attempts):
             if cancel_event and cancel_event.is_set():
                 raise CancelledError("download cancelled")
+            if pause_event and pause_event.is_set():
+                raise PausedError("download paused")
             job_acquired = False
             host_acquired = False
             host_active = 1
@@ -1029,6 +1041,8 @@ class MultiHostDownloader:
                 host_acquired = True
                 if cancel_event and cancel_event.is_set():
                     raise CancelledError("download cancelled")
+                if pause_event and pause_event.is_set():
+                    raise PausedError("download paused")
                 req = urllib.request.Request(url, headers=hdrs, method="GET")
                 resp = None
                 try:
@@ -1041,6 +1055,8 @@ class MultiHostDownloader:
                     while True:
                         if cancel_event and cancel_event.is_set():
                             raise CancelledError("download cancelled")
+                        if pause_event and pause_event.is_set():
+                            raise PausedError("download paused")
                         piece = resp.read(32768)
                         if not piece:
                             break
@@ -1049,12 +1065,16 @@ class MultiHostDownloader:
                             on_chunk(len(piece))
                     if cancel_event and cancel_event.is_set():
                         raise CancelledError("download cancelled")
+                    if pause_event and pause_event.is_set():
+                        raise PausedError("download paused")
                     return bytes(buf), resp_hdrs
-                except CancelledError:
+                except (CancelledError, PausedError):
                     raise
                 except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
                     if cancel_event and cancel_event.is_set():
                         raise CancelledError("download cancelled")
+                    if pause_event and pause_event.is_set():
+                        raise PausedError("download paused")
                     is_rate_limit = isinstance(exc, urllib.error.HTTPError) and exc.code in (429, 503, 509)
                     is_conn_reset = isinstance(exc, (ConnectionResetError, BrokenPipeError)) or "RemoteDisconnected" in type(exc).__name__
                     if is_rate_limit or (is_conn_reset and host_active > 1):
@@ -1123,32 +1143,55 @@ class MultiHostDownloader:
         headers: Optional[Dict[str, str]] = None,
         connections: Any = None,
         cancel_event: Optional[threading.Event] = None,
+        pause_event: Optional[threading.Event] = None,
         on_progress: Optional[Callable[[int, int, int, int], None]] = None,
         on_segments: Optional[Callable[[List[Dict[str, Any]]], None]] = None,
         job_ctrl: Optional[AdaptiveConcurrencyController] = None,
         on_first_block: Optional[Callable[[Path], None]] = None,
     ) -> Path:
+        def wait_if_paused() -> None:
+            while pause_event and pause_event.is_set():
+                if cancel_event and cancel_event.is_set():
+                    raise CancelledError("download cancelled")
+                time.sleep(0.08)
+
         ctrl = job_ctrl or AdaptiveConcurrencyController(
             requested=connections if connections is not None else self.max_connections_per_job,
             hard_max=32,
         )
         host = self._host_key(url)
+        wait_if_paused()
         total_bytes, accepts_ranges = self._probe_head(url, headers)
         dest.parent.mkdir(parents=True, exist_ok=True)
 
         if not accepts_ranges or total_bytes < self.min_split_bytes or (ctrl.requested != "auto" and int(ctrl.requested) == 1):
             if not accepts_ranges and (ctrl.requested == "auto" or int(ctrl.requested) > 1):
                 ctrl.apply_external_cap(1, f"Host {host} does not support byte ranges — limited to 1 connection")
-            got = 0
-            def single_chunk(n: int) -> None:
-                nonlocal got
-                got += n
-                if on_progress:
-                    on_progress(got, total_bytes, 0, 1)
-                if on_segments and total_bytes > 0:
-                    on_segments([{"start": 0.0, "span": 1.0, "done": min(1.0, got / total_bytes), "state": "active"}])
+            while True:
+                wait_if_paused()
+                got = 0
+                def single_chunk(n: int) -> None:
+                    nonlocal got
+                    got += n
+                    if on_progress:
+                        on_progress(got, total_bytes, 0, 1)
+                    if on_segments and total_bytes > 0:
+                        on_segments([{"start": 0.0, "span": 1.0, "done": min(1.0, got / total_bytes), "state": "active"}])
 
-            data, _ = self.fetch_bytes(url, headers=headers, cancel_event=cancel_event, on_chunk=single_chunk if (on_progress or on_segments) else None, job_ctrl=ctrl)
+                try:
+                    data, _ = self.fetch_bytes(
+                        url,
+                        headers=headers,
+                        cancel_event=cancel_event,
+                        pause_event=pause_event,
+                        on_chunk=single_chunk if (on_progress or on_segments) else None,
+                        job_ctrl=ctrl,
+                    )
+                    break
+                except PausedError:
+                    if on_segments:
+                        on_segments([{"start": 0.0, "span": 1.0, "done": 0.0, "state": "pending"}])
+                    continue
             dest.write_bytes(data)
             if on_first_block:
                 try:
@@ -1229,6 +1272,7 @@ class MultiHostDownloader:
             while True:
                 if cancel_event and cancel_event.is_set():
                     raise CancelledError("download cancelled")
+                wait_if_paused()
                 if abort_err.is_set():
                     return
                 with prog_lock:
@@ -1236,6 +1280,8 @@ class MultiHostDownloader:
                         return
                 ctrl.gate.acquire(cancel_event)
                 try:
+                    if pause_event and pause_event.is_set():
+                        continue
                     with prog_lock:
                         if abort_err.is_set() or not work_queue:
                             return
@@ -1257,10 +1303,18 @@ class MultiHostDownloader:
                             headers=headers,
                             byte_range=(start, end),
                             cancel_event=cancel_event,
+                            pause_event=pause_event,
                             on_chunk=on_piece,
                             job_ctrl=ctrl,
                             skip_job_gate=True,
                         )
+                    except PausedError:
+                        with prog_lock:
+                            chunk_received[idx] = 0
+                            chunk_states[idx] = "pending"
+                            work_queue.appendleft(idx)
+                            emit_segments_locked()
+                        continue
                     except Exception:
                         abort_err.set()
                         with prog_lock:
@@ -1307,11 +1361,18 @@ class MultiHostDownloader:
         headers: Optional[Dict[str, str]] = None,
         connections: Any = None,
         cancel_event: Optional[threading.Event] = None,
+        pause_event: Optional[threading.Event] = None,
         on_progress: Optional[Callable[[int, int, int, int], None]] = None,
         on_segments: Optional[Callable[[List[Dict[str, Any]]], None]] = None,
         job_ctrl: Optional[AdaptiveConcurrencyController] = None,
         on_first_block: Optional[Callable[[Path], None]] = None,
     ) -> Path:
+        def wait_if_paused() -> None:
+            while pause_event and pause_event.is_set():
+                if cancel_event and cancel_event.is_set():
+                    raise CancelledError("download cancelled")
+                time.sleep(0.08)
+
         ctrl = job_ctrl or AdaptiveConcurrencyController(
             requested=connections if connections is not None else self.max_connections_per_job,
             hard_max=32,
@@ -1324,7 +1385,7 @@ class MultiHostDownloader:
             with key_lock:
                 if uri in key_cache:
                     return key_cache[uri]
-            raw, _ = self.fetch_bytes(uri, headers=headers, cancel_event=cancel_event)
+            raw, _ = self.fetch_bytes(uri, headers=headers, cancel_event=cancel_event, pause_event=pause_event)
             if len(raw) != 16:
                 raise ValueError(f"HLS AES-128 key at {uri} is {len(raw)} bytes (expected 16)")
             with key_lock:
@@ -1333,7 +1394,13 @@ class MultiHostDownloader:
 
         init_bytes = b""
         if init_url:
-            init_bytes, _ = self.fetch_bytes(init_url, headers=headers, cancel_event=cancel_event)
+            while True:
+                wait_if_paused()
+                try:
+                    init_bytes, _ = self.fetch_bytes(init_url, headers=headers, cancel_event=cancel_event, pause_event=pause_event)
+                    break
+                except PausedError:
+                    continue
 
         part_paths: Dict[int, Path] = {}
         done_bytes = len(init_bytes)
@@ -1402,6 +1469,7 @@ class MultiHostDownloader:
             while True:
                 if cancel_event and cancel_event.is_set():
                     raise CancelledError("download cancelled")
+                wait_if_paused()
                 if abort_err.is_set():
                     return
                 with prog_lock:
@@ -1409,6 +1477,8 @@ class MultiHostDownloader:
                         return
                 ctrl.gate.acquire(cancel_event)
                 try:
+                    if pause_event and pause_event.is_set():
+                        continue
                     with prog_lock:
                         if abort_err.is_set() or not work_queue:
                             return
@@ -1419,6 +1489,12 @@ class MultiHostDownloader:
                     while idx < hi:
                         if cancel_event and cancel_event.is_set():
                             raise CancelledError("download cancelled")
+                        if pause_event and pause_event.is_set():
+                            with prog_lock:
+                                part_state[p_idx] = "pending"
+                                work_queue.appendleft((p_idx, idx, hi))
+                                emit_part_states_locked()
+                            break
                         if abort_err.is_set():
                             return
                         seg = segments[idx]
@@ -1435,6 +1511,7 @@ class MultiHostDownloader:
                                 headers=headers,
                                 byte_range=byte_range,
                                 cancel_event=cancel_event,
+                                pause_event=pause_event,
                                 job_ctrl=ctrl,
                                 skip_job_gate=True,
                             )
@@ -1443,6 +1520,12 @@ class MultiHostDownloader:
                                 key_bytes = get_key(key_info["uri"])
                                 iv_bytes = parse_hls_iv(key_info.get("iv"), seg.get("sequence", idx))
                                 raw = aes128_cbc_decrypt(raw, key_bytes, iv_bytes)
+                        except PausedError:
+                            with prog_lock:
+                                part_state[p_idx] = "pending"
+                                work_queue.appendleft((p_idx, idx, hi))
+                                emit_part_states_locked()
+                            break
                         except Exception:
                             abort_err.set()
                             with prog_lock:
@@ -1692,9 +1775,62 @@ def _looks_like_site_brand(segment: str, host_stem: str = "") -> bool:
     return False
 
 
+_RELEASE_CLUTTER_TOK_RE = re.compile(
+    r"^(?:2160p|1080p|1080i|720p|576p|480p|360p|4k|uhd|fhd|hd|sd|"
+    r"web[-.]?dl|web[-.]?rip|web|blu[-.]?ray|bd[-.]?rip|br[-.]?rip|dvd[-.]?rip|hdtv|remux|"
+    r"hdr10\+?|hdr|dv|dovi|10bit|8bit|x264|x265|h\.?264|h\.?265|hevc|avc|av1|vp9|xvid|divx|"
+    r"aac\d*(?:\.\d)?|ddp\d*(?:\.\d)?|dd\d*(?:\.\d)?|e?ac-?3d?|dts(?:-?hd)?|truehd|atmos|flac|opus|mp3|"
+    r"proper|repack|internal|extended|uncut|unrated|directors?\.?cut|dual|multi|german|english|dl|ml|dubbed|subbed)$",
+    flags=re.I,
+)
+_LEADING_PLAYER_VERB_RE = re.compile(r"^(?:watch|stream|play|download|view|anschauen|sehen)\s+", flags=re.I)
+_IMDB_STOPWORDS = {"the", "a", "an", "of", "in", "on", "at", "to", "for", "and", "or", "watch", "stream", "play"}
+
+
+def _strip_release_clutter_py(raw: str) -> str:
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    s = re.sub(r"^\[[^\]]+\]\s*", "", s)
+    s = re.sub(r"\s*\[[^\]]+\]$", "", s)
+    s = _LEADING_PLAYER_VERB_RE.sub("", s).strip()
+    if (s.count(".") + s.count("_")) >= 2 and "  " not in s:
+        s = re.sub(r"([257])\.([01])(?![0-9])", lambda m: f"{m.group(1)}\x00{m.group(2)}", s)
+        s = re.sub(r"[._]+", " ", s)
+        s = s.replace("\x00", ".")
+    tokens = [t for t in re.split(r"\s+", s) if t]
+    kept: List[str] = []
+    hit_tech = False
+    for i, tok in enumerate(tokens):
+        clean_tok = tok.strip("()[].,")
+        dash_parts = clean_tok.split("-")
+        if len(dash_parts) == 2 and _RELEASE_CLUTTER_TOK_RE.match(dash_parts[0]) and re.fullmatch(r"[A-Za-z0-9]{2,}", dash_parts[1]):
+            hit_tech = True
+            break
+        if _RELEASE_CLUTTER_TOK_RE.match(clean_tok):
+            hit_tech = True
+            continue
+        if hit_tech and i == len(tokens) - 1 and re.fullmatch(r"-?[A-Za-z0-9]{2,16}", clean_tok):
+            continue
+        if not hit_tech:
+            kept.append(tok)
+    res = " ".join(kept).strip(" -–—:|.")
+    return res or s.strip(" -–—:|.")
+
+
+def _imdb_title_matches(query: str, candidate: str) -> bool:
+    q_words = [w for w in re.findall(r"[a-z0-9]+", str(query or "").lower()) if len(w) >= 2 and w not in _IMDB_STOPWORDS]
+    c_words = set(re.findall(r"[a-z0-9]+", str(candidate or "").lower()))
+    if not q_words or not c_words:
+        return False
+    hits = sum(1 for w in q_words if w in c_words)
+    return hits >= max(1, (len(q_words) + 1) // 2)
+
+
 def _clean_lookup_query(raw_title: str, page_url: str = "") -> Tuple[str, Optional[int], Optional[int], Optional[int], str]:
     s = str(raw_title or "").strip()
     s = re.sub(r"^\[[^\]]+\]\s*", "", s)
+    s = _LEADING_PLAYER_VERB_RE.sub("", s).strip()
     host_stem = ""
     if page_url:
         try:
@@ -1731,16 +1867,15 @@ def _clean_lookup_query(raw_title: str, page_url: str = "") -> Tuple[str, Option
     if m:
         season = int(m.group(1))
         episode = int(m.group(2))
-        show_part = s[:m.start()].strip(" -–—:|.")
-        rest = s[m.end():].strip(" -–—:|.")
-        rest = re.sub(r"\b(?:2160p|1080p|720p|480p|web-?dl|webrip|bluray|hdtv|x264|x265|hevc|av1|aac|ddp[\d.]+).*$", "", rest, flags=re.I).strip(" ()[]-–—")
+        show_part = _strip_release_clutter_py(s[:m.start()].strip(" -–—:|."))
+        rest = _strip_release_clutter_py(s[m.end():].strip(" -–—:|."))
         if rest and not _looks_like_site_brand(rest, host_stem):
             ep_title = rest
     else:
         if ym:
             show_part = s[:ym.start()].strip(" -–—:|.")
-        show_part = re.sub(r"\b(?:2160p|1080p|720p|480p|web-?dl|webrip|bluray|hdtv|x264|x265|hevc|av1|aac|ddp[\d.]+).*$", "", show_part, flags=re.I).strip(" ()[]-–—")
-    show_part = re.sub(r"[._]+", " ", show_part).strip()
+        show_part = _strip_release_clutter_py(show_part)
+    show_part = re.sub(r"[._]+", " ", show_part).strip(" -–—:|.")
     return show_part or s, year, season, episode, ep_title
 
 
@@ -1835,6 +1970,8 @@ def lookup_media_metadata(payload: Dict[str, Any]) -> Dict[str, Any]:
                 for it in items:
                     qid = str(it.get("qid") or "").lower()
                     if not str(it.get("id") or "").startswith("tt"):
+                        continue
+                    if not _imdb_title_matches(clean_name, str(it.get("l") or "")):
                         continue
                     if kind == "show" and "tv" in qid:
                         best = it
@@ -2288,6 +2425,7 @@ class CompanionApp:
         self._job_payloads: Dict[str, Dict[str, Any]] = {}
         self._job_user_edited: Dict[str, set] = {}
         self._cancel_events: Dict[str, threading.Event] = {}
+        self._pause_events: Dict[str, threading.Event] = {}
         self._stop_events: Dict[str, threading.Event] = {}
         self._job_ctrls: Dict[str, AdaptiveConcurrencyController] = {}
         self._procs: Dict[str, subprocess.Popen] = {}
@@ -2448,7 +2586,7 @@ class CompanionApp:
         sub_specs = payload.get("subtitles") if isinstance(payload.get("subtitles"), list) else []
         video_lang = str(payload.get("videoLanguage") or video_spec.get("language") or "")
         return {
-            "metadataEditable": state in ("queued", "probing", "downloading", "recording"),
+            "metadataEditable": state in ("queued", "probing", "downloading", "paused", "recording"),
             "resolvedMeta": copy.deepcopy(payload.get("resolvedMeta")) if isinstance(payload.get("resolvedMeta"), dict) else None,
             "metadata": {
                 "stripExisting": bool(meta_raw.get("stripExisting", True)),
@@ -2559,12 +2697,13 @@ class CompanionApp:
             **self._job_meta_view(stored_payload, "queued"),
         }
         cancel_ev = threading.Event()
+        pause_ev = threading.Event()
         stop_ev = threading.Event()
         with self._lock:
             if not allow_dup:
                 for existing in self._jobs.values():
                     st = existing.get("state")
-                    is_active = st in ("queued", "probing", "downloading", "recording", "muxing")
+                    is_active = st in ("queued", "probing", "downloading", "paused", "recording", "muxing")
                     is_done = st == "done"
                     if not (is_active or (is_auto and is_done)):
                         continue
@@ -2583,9 +2722,10 @@ class CompanionApp:
             self._job_payloads[job_id] = stored_payload
             self._job_user_edited[job_id] = set()
             self._cancel_events[job_id] = cancel_ev
+            self._pause_events[job_id] = pause_ev
             self._stop_events[job_id] = stop_ev
             self._job_ctrls[job_id] = ctrl
-        self._executor.submit(self._run_job, job_id, stored_payload, cancel_ev, stop_ev, ctrl)
+        self._executor.submit(self._run_job, job_id, stored_payload, cancel_ev, pause_ev, stop_ev, ctrl)
         return dict(job), False, None
 
     def _recompute_job_metadata_locked(self, job_id: str) -> None:
@@ -2764,7 +2904,7 @@ class CompanionApp:
             payload = self._job_payloads.get(job_id)
             if job is None or payload is None:
                 return None, 404, "unknown job"
-            if job.get("state") not in ("queued", "probing", "downloading", "recording"):
+            if job.get("state") not in ("queued", "probing", "downloading", "paused", "recording"):
                 return None, 409, f"cannot edit metadata while job is {job.get('state')}"
             edited = self._job_user_edited.setdefault(job_id, set())
 
@@ -2850,6 +2990,52 @@ class CompanionApp:
         with self._lock:
             return dict(self._jobs[job_id])
 
+    def pause_job(self, job_id: str) -> Tuple[Optional[Dict[str, Any]], int, Optional[str]]:
+        cancel_ev = None
+        ctrl = None
+        with self._lock:
+            job = self._jobs.get(job_id)
+            pev = self._pause_events.get(job_id)
+            if job is None or pev is None:
+                return None, 404, "unknown job"
+            if job.get("state") not in ("queued", "probing", "downloading"):
+                return None, 409, f"cannot pause job in state {job.get('state')}"
+            pev.set()
+            cancel_ev = self._cancel_events.get(job_id)
+            ctrl = self._job_ctrls.get(job_id)
+            job["state"] = "paused"
+            job["speedBps"] = 0
+            job["etaSeconds"] = None
+            job["metadataEditable"] = True
+            job["updatedAt"] = time.time()
+            snap = copy.deepcopy(job)
+        if ctrl is not None:
+            ctrl.gate.wake_all()
+        self._job_gate.wake_all()
+        if cancel_ev is not None:
+            self.downloader.abort_sockets_only(cancel_ev)
+        return snap, 200, None
+
+    def resume_job(self, job_id: str) -> Tuple[Optional[Dict[str, Any]], int, Optional[str]]:
+        ctrl = None
+        with self._lock:
+            job = self._jobs.get(job_id)
+            pev = self._pause_events.get(job_id)
+            if job is None or pev is None:
+                return None, 404, "unknown job"
+            if job.get("state") != "paused":
+                return None, 409, f"job is not paused (state is {job.get('state')})"
+            pev.clear()
+            ctrl = self._job_ctrls.get(job_id)
+            job["state"] = "downloading"
+            job["metadataEditable"] = True
+            job["updatedAt"] = time.time()
+            snap = copy.deepcopy(job)
+        if ctrl is not None:
+            ctrl.gate.wake_all()
+        self._job_gate.wake_all()
+        return snap, 200, None
+
     def stop_job(self, job_id: str) -> bool:
         """Stop an active live recording cleanly so captured segments are muxed to disk."""
         with self._lock:
@@ -2870,6 +3056,9 @@ class CompanionApp:
             ev = self._cancel_events.get(job_id)
             if ev:
                 ev.set()
+            pev = self._pause_events.get(job_id)
+            if pev:
+                pev.clear()
             sev = self._stop_events.get(job_id)
             if sev:
                 sev.set()
@@ -2896,12 +3085,13 @@ class CompanionApp:
             job = self._jobs.get(job_id)
             if not job:
                 return False
-            if job["state"] in ("queued", "probing", "downloading", "recording", "muxing"):
+            if job["state"] in ("queued", "probing", "downloading", "paused", "recording", "muxing"):
                 return False
             del self._jobs[job_id]
             self._job_payloads.pop(job_id, None)
             self._job_user_edited.pop(job_id, None)
             self._cancel_events.pop(job_id, None)
+            self._pause_events.pop(job_id, None)
             self._stop_events.pop(job_id, None)
             self._job_ctrls.pop(job_id, None)
             return True
@@ -2912,8 +3102,13 @@ class CompanionApp:
             if j is not None:
                 if j.get("state") == "cancelled":
                     return
+                if j.get("state") == "paused" and fields.get("state") not in ("downloading", "cancelled", "failed", "done", "muxing"):
+                    fields.pop("speedBps", None)
+                    fields.pop("etaSeconds", None)
+                    if fields.get("state") == "downloading":
+                        fields.pop("state", None)
                 if "state" in fields:
-                    fields["metadataEditable"] = fields["state"] in ("queued", "probing", "downloading", "recording")
+                    fields["metadataEditable"] = fields["state"] in ("queued", "probing", "downloading", "paused", "recording")
                 j.update(fields)
                 j["updatedAt"] = time.time()
 
@@ -3068,6 +3263,7 @@ class CompanionApp:
         default_headers: Dict[str, str],
         connections: Any,
         cancel_ev: threading.Event,
+        pause_ev: Optional[threading.Event],
         stop_ev: threading.Event,
         progress_cb: Callable[[int, int, int, int], None],
         on_recording: Callable[[], None],
@@ -3107,6 +3303,7 @@ class CompanionApp:
                     headers=t_headers,
                     connections=connections,
                     cancel_event=cancel_ev,
+                    pause_event=pause_ev,
                     on_progress=progress_cb,
                     job_ctrl=job_ctrl,
                 )
@@ -3124,6 +3321,7 @@ class CompanionApp:
                 headers=t_headers,
                 connections=connections,
                 cancel_event=cancel_ev,
+                pause_event=pause_ev,
                 on_progress=progress_cb,
                 on_segments=on_segments,
                 job_ctrl=job_ctrl,
@@ -3153,6 +3351,7 @@ class CompanionApp:
                     headers=t_headers,
                     connections=connections,
                     cancel_event=cancel_ev,
+                    pause_event=pause_ev,
                     on_progress=progress_cb,
                     on_segments=on_segments,
                     job_ctrl=job_ctrl,
@@ -3165,6 +3364,7 @@ class CompanionApp:
                 headers=t_headers,
                 connections=connections,
                 cancel_event=cancel_ev,
+                pause_event=pause_ev,
                 on_progress=progress_cb,
                 on_segments=on_segments,
                 job_ctrl=job_ctrl,
@@ -3180,6 +3380,7 @@ class CompanionApp:
                 headers=t_headers,
                 connections=connections,
                 cancel_event=cancel_ev,
+                pause_event=pause_ev,
                 on_progress=progress_cb,
                 on_segments=on_segments,
                 job_ctrl=job_ctrl,
@@ -3194,6 +3395,7 @@ class CompanionApp:
             headers=t_headers,
             connections=connections,
             cancel_event=cancel_ev,
+            pause_event=pause_ev,
             on_progress=progress_cb,
             on_segments=on_segments,
             job_ctrl=job_ctrl,
@@ -3263,11 +3465,16 @@ class CompanionApp:
         job_id: str,
         payload: Dict[str, Any],
         cancel_ev: threading.Event,
+        pause_ev: threading.Event,
         stop_ev: threading.Event,
         ctrl: AdaptiveConcurrencyController,
     ) -> None:
         gate_acquired = False
         try:
+            while pause_ev.is_set():
+                if cancel_ev.is_set():
+                    raise CancelledError("download cancelled")
+                time.sleep(0.08)
             self._job_gate.acquire(cancel_ev)
             gate_acquired = True
         except CancelledError:
@@ -3377,6 +3584,7 @@ class CompanionApp:
                         default_headers,
                         connections,
                         cancel_ev,
+                        pause_ev,
                         stop_ev,
                         make_cb(key),
                         mark_recording,
@@ -3588,6 +3796,24 @@ def create_http_server(host: str, port: int, app: CompanionApp) -> _ThreadedServ
                     self._send_json(200, {"job": job, "deduplicated": True, "reason": reason})
                 else:
                     self._send_json(201, {"job": job, "deduplicated": False})
+                return
+
+            m_pause = re.match(r"^/jobs/([A-Za-z0-9_-]+)/pause$", path)
+            if m_pause:
+                updated, status_code, err_msg = app.pause_job(m_pause.group(1))
+                if err_msg:
+                    self._send_json(status_code, {"ok": False, "error": err_msg})
+                else:
+                    self._send_json(200, {"ok": True, "job": updated})
+                return
+
+            m_resume = re.match(r"^/jobs/([A-Za-z0-9_-]+)/resume$", path)
+            if m_resume:
+                updated, status_code, err_msg = app.resume_job(m_resume.group(1))
+                if err_msg:
+                    self._send_json(status_code, {"ok": False, "error": err_msg})
+                else:
+                    self._send_json(200, {"ok": True, "job": updated})
                 return
 
             m_stop = re.match(r"^/jobs/([A-Za-z0-9_-]+)/stop$", path)

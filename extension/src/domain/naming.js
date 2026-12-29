@@ -16,13 +16,15 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const PURE_HEX_RE = /^[0-9a-f]{12,}$/i;
 const SEG_ID_RE = /^(?:seg|chunk|frag|chunklist|media|stream|vid|aud)[-_]?[0-9a-z]+$/i;
 
-const CLUTTER_TOKEN_RE = /^(?:2160p|1080p|1080i|720p|576p|480p|360p|4k|uhd|fhd|hd|sd|web[-.]?dl|web[-.]?rip|web|blu[-.]?ray|bd[-.]?rip|br[-.]?rip|dvd[-.]?rip|hdtv|remux|hdr10\+?|hdr|dv|dovi|10bit|8bit|x264|x265|h\.?264|h\.?265|hevc|avc|av1|vp9|xvid|divx|aac\d*(?:\.\d)?|ddp\d*(?:\.\d)?|dd\d*(?:\.\d)?|e?ac-?3|dts(?:-?hd)?|truehd|atmos|flac|opus|mp3|proper|repack|internal|extended|uncut|unrated|directors?\.?cut|dual|multi|german|english|dl|dubbed|subbed)$/i;
+const CLUTTER_TOKEN_RE = /^(?:2160p|1080p|1080i|720p|576p|480p|360p|4k|uhd|fhd|hd|sd|web[-.]?dl|web[-.]?rip|web|blu[-.]?ray|bd[-.]?rip|br[-.]?rip|dvd[-.]?rip|hdtv|remux|hdr10\+?|hdr|dv|dovi|10bit|8bit|x264|x265|h\.?264|h\.?265|hevc|avc|av1|vp9|xvid|divx|aac\d*(?:\.\d)?|ddp\d*(?:\.\d)?|dd\d*(?:\.\d)?|e?ac-?3d?|dts(?:-?hd)?|truehd|atmos|flac|opus|mp3|proper|repack|internal|extended|uncut|unrated|directors?\.?cut|dual|multi|german|english|dl|ml|dubbed|subbed)$/i;
+const LEADING_PLAYER_VERB_RE = /^(?:watch|stream|play|download|view|anschauen|sehen)\s+/i;
 
 export function cleanReleaseClutter(raw) {
   let s = String(raw || '').trim();
   if (!s) return '';
-  // Strip leading/trailing bracketed release tags like [SubTeam] or [1080p]
+  // Strip leading/trailing bracketed release tags like [SubTeam] or [1080p] and leading player verbs ("Watch ...")
   s = s.replace(/^\[[^\]]+\]\s*/g, '').replace(/\s*\[[^\]]+\]$/g, '');
+  s = s.replace(LEADING_PLAYER_VERB_RE, '').trim();
   // Convert dot/underscore release separators into spaces when the string has dot/underscore structure
   if ((s.match(/[._]/g) || []).length >= 2 && !/\s{2,}/.test(s)) {
     // Protect decimal audio channel tags like 5.1 / 7.1 / 2.0 before replacing dots

@@ -62,6 +62,7 @@ select, select option, select optgroup { background-color: var(--input-bg); colo
 .badge.yt { background: rgba(239, 68, 68, 0.18); color: var(--danger); }
 .badge.drm { background: rgba(220, 38, 38, 0.18); color: var(--danger); }
 .badge.live { background: rgba(217, 119, 6, 0.18); color: var(--warn); }
+.badge.paused { background: rgba(245, 158, 11, 0.22); color: var(--warn); }
 .badge.muted { background: var(--hover); color: var(--muted); }
 
 .btn {

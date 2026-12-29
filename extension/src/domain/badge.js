@@ -1,7 +1,7 @@
 // Pure toolbar badge state formatting, claimed-stream hiding, and navigation rules (spec §9).
 import { normalizeStreamUrl } from './streams.js';
 
-const CLAIMED_JOB_STATES = new Set(['queued', 'probing', 'downloading', 'recording', 'muxing', 'done']);
+const CLAIMED_JOB_STATES = new Set(['queued', 'probing', 'downloading', 'paused', 'recording', 'muxing', 'done']);
 const RELEASED_JOB_STATES = new Set(['cancelled', 'failed']);
 
 export function claimedUrlSetFromJobs(jobs = [], localClaimed = new Map()) {

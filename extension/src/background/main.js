@@ -1396,6 +1396,12 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         return { ok: true, ...res };
       }
 
+      case 'pauseJob':
+        return await companionFetch(`/jobs/${encodeURIComponent(msg.jobId)}/pause`, { method: 'POST', body: '{}' });
+
+      case 'resumeJob':
+        return await companionFetch(`/jobs/${encodeURIComponent(msg.jobId)}/resume`, { method: 'POST', body: '{}' });
+
       case 'stopJob':
         return await companionFetch(`/jobs/${encodeURIComponent(msg.jobId)}/stop`, { method: 'POST', body: '{}' });
 

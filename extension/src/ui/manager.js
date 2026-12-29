@@ -16,7 +16,7 @@ const api = (globalThis.browser?.runtime?.id ? globalThis.browser : null)
 
 const DEMO_DATA = {
   suggestedFilename: 'Alpine Winter Documentary',
-  companion: { ok: true, version: '0.1.0', protocolVersion: 6, ffmpeg: true, ytdlp: true },
+  companion: { ok: true, version: '0.1.0', protocolVersion: 7, ffmpeg: true, ytdlp: true },
   stream: {
     url: 'https://cdn1.example.org/alpine/master.m3u8',
     streamType: 'hls',
@@ -934,8 +934,8 @@ function updateJobRowsInPlace(box, jobs) {
     if (nameEl) nameEl.textContent = `${j.filename}.${j.container}`;
     const badge = row.querySelector('[data-job-state-badge]');
     if (badge) {
-      badge.className = `badge ${j.state === 'done' ? 'mp4' : j.state === 'failed' ? 'drm' : j.state === 'recording' ? 'live' : ''}`;
-      badge.textContent = j.state === 'recording' ? 'LIVE REC' : j.state;
+      badge.className = `badge ${j.state === 'done' ? 'mp4' : j.state === 'failed' ? 'drm' : j.state === 'recording' ? 'live' : j.state === 'paused' ? 'paused' : ''}`;
+      badge.textContent = j.state === 'recording' ? 'LIVE REC' : (j.state === 'paused' ? 'PAUSED' : j.state);
     }
     const metaStBadge = row.querySelector('[data-job-meta-status]');
     if (metaStBadge) {
@@ -1013,7 +1013,7 @@ function renderJobsInto(box, jobs, withCheckboxes = false) {
       ? 100
       : (j.totalBytes > 0 ? Math.min(100, Math.round((j.bytesDownloaded / j.totalBytes) * 100))
         : (j.segmentsTotal > 0 ? Math.min(100, Math.round((j.segmentsDone / j.segmentsTotal) * 100)) : 0));
-    const isActive = ['queued', 'probing', 'downloading', 'recording', 'muxing'].includes(j.state);
+    const isActive = ['queued', 'probing', 'downloading', 'paused', 'recording', 'muxing'].includes(j.state);
 
     const top = document.createElement('div');
     top.className = 'top';
@@ -1032,9 +1032,9 @@ function renderJobsInto(box, jobs, withCheckboxes = false) {
     name.className = 'name';
     name.textContent = `${j.filename}.${j.container}`;
     const badge = document.createElement('span');
-    badge.className = `badge ${j.state === 'done' ? 'mp4' : j.state === 'failed' ? 'drm' : j.state === 'recording' ? 'live' : ''}`;
+    badge.className = `badge ${j.state === 'done' ? 'mp4' : j.state === 'failed' ? 'drm' : j.state === 'recording' ? 'live' : j.state === 'paused' ? 'paused' : ''}`;
     badge.dataset.jobStateBadge = '1';
-    badge.textContent = j.state === 'recording' ? 'LIVE REC' : j.state;
+    badge.textContent = j.state === 'recording' ? 'LIVE REC' : (j.state === 'paused' ? 'PAUSED' : j.state);
     top.append(name, badge);
 
     const metaSt = document.createElement('span');
@@ -1078,6 +1078,31 @@ function renderJobsInto(box, jobs, withCheckboxes = false) {
         if (r?.ok) renderJobs(r.jobs);
       };
       top.appendChild(stopBtn);
+    }
+    if (['queued', 'probing', 'downloading'].includes(j.state)) {
+      const pauseBtn = document.createElement('button');
+      pauseBtn.className = 'btn sm secondary';
+      pauseBtn.textContent = 'Pause';
+      pauseBtn.title = 'Pause download (keeps completed chunks so you can resume later)';
+      pauseBtn.onclick = async () => {
+        if (!api) return;
+        await api.runtime.sendMessage({ type: 'pauseJob', jobId: j.id });
+        const r = await api.runtime.sendMessage({ type: 'getJobs' });
+        if (r?.ok) renderJobs(r.jobs, r.hosts);
+      };
+      top.appendChild(pauseBtn);
+    } else if (j.state === 'paused') {
+      const resumeBtn = document.createElement('button');
+      resumeBtn.className = 'btn sm';
+      resumeBtn.textContent = 'Resume';
+      resumeBtn.title = 'Resume paused download from completed chunks';
+      resumeBtn.onclick = async () => {
+        if (!api) return;
+        await api.runtime.sendMessage({ type: 'resumeJob', jobId: j.id });
+        const r = await api.runtime.sendMessage({ type: 'getJobs' });
+        if (r?.ok) renderJobs(r.jobs, r.hosts);
+      };
+      top.appendChild(resumeBtn);
     }
     if (isActive) {
       const cBadge = formatConcurrencyBadge({
@@ -1460,10 +1485,32 @@ document.getElementById('dl-select-all')?.addEventListener('click', () => {
   renderJobs(lastJobs);
 });
 
+document.getElementById('dl-pause-selected')?.addEventListener('click', async () => {
+  if (!api) return;
+  for (const j of lastJobs) {
+    if (selectedJobIds.has(j.id) && ['queued', 'probing', 'downloading'].includes(j.state)) {
+      await api.runtime.sendMessage({ type: 'pauseJob', jobId: j.id });
+    }
+  }
+  const r = await api.runtime.sendMessage({ type: 'getJobs' });
+  if (r?.ok) renderJobs(r.jobs, r.hosts);
+});
+
+document.getElementById('dl-resume-selected')?.addEventListener('click', async () => {
+  if (!api) return;
+  for (const j of lastJobs) {
+    if (selectedJobIds.has(j.id) && j.state === 'paused') {
+      await api.runtime.sendMessage({ type: 'resumeJob', jobId: j.id });
+    }
+  }
+  const r = await api.runtime.sendMessage({ type: 'getJobs' });
+  if (r?.ok) renderJobs(r.jobs, r.hosts);
+});
+
 document.getElementById('dl-abort-selected')?.addEventListener('click', async () => {
   if (!api) return;
   for (const j of lastJobs) {
-    if (selectedJobIds.has(j.id) && ['queued', 'probing', 'downloading', 'recording', 'muxing'].includes(j.state)) {
+    if (selectedJobIds.has(j.id) && ['queued', 'probing', 'downloading', 'paused', 'recording', 'muxing'].includes(j.state)) {
       await api.runtime.sendMessage({ type: 'cancelJob', jobId: j.id });
     }
   }
@@ -1475,7 +1522,7 @@ document.getElementById('dl-remove-selected')?.addEventListener('click', async (
   if (!api) return;
   for (const j of lastJobs) {
     if (!selectedJobIds.has(j.id)) continue;
-    if (['queued', 'probing', 'downloading', 'recording', 'muxing'].includes(j.state)) {
+    if (['queued', 'probing', 'downloading', 'paused', 'recording', 'muxing'].includes(j.state)) {
       await api.runtime.sendMessage({ type: 'cancelJob', jobId: j.id });
     }
     await api.runtime.sendMessage({ type: 'deleteJob', jobId: j.id });
@@ -1488,7 +1535,7 @@ document.getElementById('dl-remove-selected')?.addEventListener('click', async (
 document.getElementById('dl-abort-all')?.addEventListener('click', async () => {
   if (!api) return;
   for (const j of lastJobs) {
-    if (['queued', 'probing', 'downloading', 'recording', 'muxing'].includes(j.state)) {
+    if (['queued', 'probing', 'downloading', 'paused', 'recording', 'muxing'].includes(j.state)) {
       await api.runtime.sendMessage({ type: 'cancelJob', jobId: j.id });
     }
   }
