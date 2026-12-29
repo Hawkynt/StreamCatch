@@ -22,7 +22,7 @@ shoot() { # out_name width height url_path
 mkdir -p "$root/screenshots"
 shoot popup 380 860
 shoot manager 980 1050
-shoot catalog 980 740 "manager.html?view=catalog"
+shoot catalog 980 1040 "manager.html?view=catalog"
 shoot downloads-dashboard 980 940 "manager.html?view=downloads"
 shoot all-tabs 980 460 "manager.html?view=tabs"
 shoot filters 980 1060

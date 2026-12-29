@@ -1,7 +1,7 @@
 // Portable settings, filter rules, custom template presets & companion limits backup/import (spec §9).
 
 import { DEFAULT_GLOBAL_FILTER } from './filters.js';
-import { sanitizeUserPlugins } from './plugins.js';
+import { sanitizeUserPlugins, sanitizeCatalogPreferencesMap } from './plugins.js';
 
 export const BACKUP_SCHEMA = 'streamcatch.settings.v1';
 export const BACKUP_VERSION = 1;
@@ -33,6 +33,7 @@ const PORTABLE_SETTINGS_KEYS = new Set([
   'enableBuiltinJsonLd',
   'userPresets',
   'userPlugins',
+  'catalogPreferences',
   'preferences',
   'preferredResolutions',
   'preferredAudioLanguages',
@@ -90,6 +91,8 @@ function sanitizeSettings(raw) {
       out.userPresets = sanitizePresets(v);
     } else if (k === 'userPlugins') {
       out.userPlugins = sanitizeUserPlugins(v);
+    } else if (k === 'catalogPreferences') {
+      out.catalogPreferences = sanitizeCatalogPreferencesMap(v);
     } else {
       out[k] = safeClone(v);
     }
@@ -269,7 +272,7 @@ export function applyBackup({
     ? (curSettings.port !== undefined ? { port: curSettings.port } : {})
     : { ...curSettings };
   for (const [k, v] of Object.entries(inSettings)) {
-    if (k === 'userPresets' || k === 'userPlugins') continue;
+    if (k === 'userPresets' || k === 'userPlugins' || k === 'catalogPreferences') continue;
     if (k === 'preferences' && isPlainObject(v) && !isReplace && isPlainObject(curSettings.preferences)) {
       nextSettings.preferences = { ...curSettings.preferences, ...safeClone(v) };
     } else {
@@ -301,6 +304,16 @@ export function applyBackup({
       else mergedPlugins.push(plug);
     }
     nextSettings.userPlugins = mergedPlugins;
+  }
+
+  const incomingCatPrefs = sanitizeCatalogPreferencesMap(inSettings.catalogPreferences);
+  if (isReplace) {
+    nextSettings.catalogPreferences = incomingCatPrefs;
+  } else {
+    nextSettings.catalogPreferences = {
+      ...sanitizeCatalogPreferencesMap(curSettings.catalogPreferences),
+      ...incomingCatPrefs,
+    };
   }
 
   // FilterConfig merge/replace

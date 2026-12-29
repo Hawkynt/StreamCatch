@@ -149,6 +149,63 @@
         <button type="button" class="btn sm" id="cat-download-btn" disabled>Download selected (<span id="cat-sel-count">0</span>)</button>
       </div>
       <div class="cat-header hidden" id="cat-header"></div>
+      <div class="section-box cat-prefs-box hidden" id="cat-prefs-box">
+        <div class="cat-prefs-head">
+          <h4>Service Preference &amp; Fallback Order (<span id="cat-prefs-service-name">Service</span>)</h4>
+          <span class="spacer"></span>
+          <button type="button" class="btn sm" id="cat-preselect-all-btn" title="Apply preference rules in order and select all visible episodes (including automatic fallbacks)">Apply &amp; Select visible (incl. fallbacks)</button>
+          <button type="button" class="btn sm secondary" id="cat-preselect-exact-btn" title="Apply preference rules and select only episodes matching #1 preference">Select exact matches only</button>
+          <button type="button" class="btn sm secondary" id="cat-prefs-toggle-btn">Hide rules</button>
+        </div>
+        <div id="cat-prefs-body" class="cat-prefs-body">
+          <div class="cat-prio-row">
+            <span class="cat-pref-lbl">Decision priority:</span>
+            <div class="chip-list" id="cat-prio-chips"></div>
+            <span class="muted" id="cat-prio-hint"></span>
+          </div>
+          <div class="cat-pref-grid">
+            <div class="cat-pref-col">
+              <span class="cat-pref-lbl">Preferred Languages</span>
+              <div class="chip-picker">
+                <div class="chip-list" id="cat-pref-langs"></div>
+                <div class="chip-controls">
+                  <select id="cat-pref-lang-add"></select>
+                </div>
+              </div>
+            </div>
+            <div class="cat-pref-col">
+              <span class="cat-pref-lbl">Preferred Qualities</span>
+              <div class="chip-picker">
+                <div class="chip-list" id="cat-pref-res"></div>
+                <div class="chip-controls">
+                  <select id="cat-pref-res-add"></select>
+                </div>
+              </div>
+            </div>
+            <div class="cat-pref-col">
+              <span class="cat-pref-lbl">Preferred Hosters</span>
+              <div class="chip-picker">
+                <div class="chip-list" id="cat-pref-hosters"></div>
+                <div class="chip-controls">
+                  <select id="cat-pref-hoster-add"></select>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="cat-combo-section">
+            <div class="cat-combo-head">
+              <span class="cat-pref-lbl">Ordered fallback rules (optional — evaluated #1 → #N before priority order):</span>
+              <div class="cat-combo-adder">
+                <select id="cat-combo-lang" title="Rule language"><option value="">Any lang</option></select>
+                <select id="cat-combo-res" title="Rule quality"><option value="">Any quality</option></select>
+                <select id="cat-combo-hoster" title="Rule hoster"><option value="">Any hoster</option></select>
+                <button type="button" class="btn sm secondary" id="cat-combo-add-btn">+ Add rule</button>
+              </div>
+            </div>
+            <div class="chip-list" id="cat-combo-list"></div>
+          </div>
+        </div>
+      </div>
       <div class="cat-controls hidden" id="cat-controls">
         <div class="cat-seasons" id="cat-seasons"></div>
         <div class="cat-bulk-bar">

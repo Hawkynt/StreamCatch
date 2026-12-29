@@ -519,11 +519,21 @@ Each user plugin is a JavaScript file exporting a provider object (`export defau
 - `async discover(ctx)` (required): receives `{ url, html, title, parseHtml(str), resolveUrl(rel, base), fetchText(url, opts), fetchJson(url, opts), log(msg) }` and returns a catalog object:
   - `kind`: `"series" | "movie" | "playlist"`
   - `title`, `year?`, `posterUrl?`
-  - `seasons`: `[{ season, title?, episodes: [{ id, season?, episode?, title, url?, year?, durationSeconds?, languages?: string[], resolutions?: string[], hosters?: [{ id?, name, url?, streamType?, language?, resolution?, headers? }] }] }]`
+  - `seasons`: `[{ season, title?, episodes: [{ id, season?, episode?, title, url?, year?, durationSeconds?, languages?: string[], resolutions?: string[], hosters?: [{ id?, name, url?, host?, faviconUrl?, streamType?, language?, resolution?, headers? }] }] }]`
     (flat `episodes` or `items` arrays are also accepted and normalized into a single group).
 - `async resolve(episode, selection, ctx)` (optional): given the selected `episode` and user choice
   `{ hoster, language, resolution, filename }`, returns `{ streamUrl, streamType?, headers?, audioTracks?, subtitleTracks?, filename?, pageUrl? }`. When omitted, StreamCatch uses the selected
   hoster's `url` (or `episode.url`).
+
+### 12.1.1 Per-service ordered preference rules & hoster favicons
+
+Each catalog service (keyed by plugin `id`, stored under `settings.catalogPreferences[pluginId]`
+and included in `streamcatch.settings.v1` backups) supports deterministic, ordered source selection:
+
+- **Criterion priority order (`priorityOrder`):** an ordered permutation of `["language", "resolution", "hoster"]`. When an episode lacks the ideal combination (e.g. only `(Hoster B, 1080p)` and `(Hoster A, 720p)` exist), `priorityOrder` decides which fallback wins (`resolution` before `hoster` picks `Hoster B 1080p`; `hoster` before `resolution` picks `Hoster A 720p`).
+- **Ordered value lists:** `preferredLanguages` (ISO 639-2 with flags), `preferredResolutions` (`2160p`, `1080p`, `720p`, `480p`), and `preferredHosters`.
+- **Explicit ordered fallback combo rules (`comboRules`):** optional list of `{ language?, resolution?, hoster? }` rules evaluated strictly top-to-bottom before falling back to `priorityOrder`.
+- **Smart preselection & indicators:** the Catalog UI renders each hoster's favicon alongside its source dropdown, marks fallback episodes with an explanatory `FALLBACK` pill, and provides one-click **Select visible (with fallbacks)** and **Select exact matches only** actions.
 
 ### 12.2 Isolation & execution model
 

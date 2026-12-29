@@ -16,6 +16,8 @@ import {
   BUILTIN_JSONLD_PLUGIN_META,
   findMatchingPlugins,
   sanitizeUserPlugins,
+  sanitizeCatalogPreferencesMap,
+  normalizeCatalogPreferences,
   extractPluginMetadata,
 } from '../domain/plugins.js';
 import { DEFAULT_PREFERENCES, pickPreferredVariant, pickPreferredTracks } from '../domain/preferences.js';
@@ -50,6 +52,7 @@ const DEFAULT_SETTINGS = {
   enableBuiltinJsonLd: true,
   userPresets: [],
   userPlugins: [],
+  catalogPreferences: {},
   preferences: {
     preferredResolutions: ['2160p', '1080p', '720p', '480p'],
     preferredAudioLanguages: ['deu', 'eng'],
@@ -1574,7 +1577,18 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           plugins: sanitizeUserPlugins(settings.userPlugins),
           enableBuiltinJsonLd: settings.enableBuiltinJsonLd !== false,
           builtin: BUILTIN_JSONLD_PLUGIN_META,
+          catalogPreferences: sanitizeCatalogPreferencesMap(settings.catalogPreferences),
         };
+      }
+
+      case 'saveCatalogPreferences': {
+        const settings = await getSettings();
+        const serviceId = String(msg.serviceId || '').trim();
+        if (!serviceId) return { ok: false, error: 'Missing serviceId.' };
+        const curMap = sanitizeCatalogPreferencesMap(settings.catalogPreferences);
+        curMap[serviceId] = normalizeCatalogPreferences(msg.preferences);
+        await api.storage.local.set({ settings: { ...settings, catalogPreferences: curMap } });
+        return { ok: true, serviceId, preferences: curMap[serviceId], catalogPreferences: curMap };
       }
 
       case 'savePlugin': {

@@ -3,11 +3,14 @@ import assert from 'node:assert/strict';
 import {
   BUILTIN_JSONLD_PLUGIN_META,
   PLUGIN_STARTER_TEMPLATE,
+  DEFAULT_CATALOG_PREFERENCES,
   extractPluginMetadata,
   matchUrlPattern,
   findMatchingPlugins,
   normalizeCatalog,
+  normalizeCatalogPreferences,
   pickPreferredEpisodeChoice,
+  preselectCatalogEpisodes,
   discoverJsonLdCatalog,
   normalizeResolveResult,
   sanitizeUserPlugins,
@@ -215,4 +218,94 @@ test('normalizeResolveResult and sanitizeUserPlugins reject unsafe protocols and
   assert.equal(clean.length, 1);
   assert.equal(clean[0].id, 'ok-1');
   assert.equal(clean[0].enabled, true);
+});
+
+test('priorityOrder resolves (Hoster B, 1080p) vs (Hoster A, 720p) deterministically', () => {
+  const episode = {
+    id: 's03e02',
+    languages: ['deu'],
+    resolutions: ['1080p', '720p'],
+    hosters: [
+      { id: 'b1080', name: 'Hoster B', url: 'https://hostb.example/ep2.m3u8', language: 'deu', resolution: '1080p' },
+      { id: 'a720', name: 'Hoster A', url: 'https://hosta.example/ep2.m3u8', language: 'deu', resolution: '720p' },
+    ],
+  };
+
+  // Quality prioritized over hoster -> picks Hoster B (1080p)
+  const qualityFirst = pickPreferredEpisodeChoice(episode, {
+    priorityOrder: ['language', 'resolution', 'hoster'],
+    preferredLanguages: ['deu'],
+    preferredResolutions: ['1080p', '720p'],
+    preferredHosters: ['Hoster A', 'Hoster B'],
+  });
+  assert.equal(qualityFirst.hoster.id, 'b1080');
+  assert.equal(qualityFirst.matchedTier, 'fallback');
+
+  // Hoster prioritized over quality -> picks Hoster A (720p)
+  const hosterFirst = pickPreferredEpisodeChoice(episode, {
+    priorityOrder: ['language', 'hoster', 'resolution'],
+    preferredLanguages: ['deu'],
+    preferredResolutions: ['1080p', '720p'],
+    preferredHosters: ['Hoster A', 'Hoster B'],
+  });
+  assert.equal(hosterFirst.hoster.id, 'a720');
+  assert.equal(hosterFirst.matchedTier, 'fallback');
+});
+
+test('ordered comboRules cascade top-to-bottom and preselectCatalogEpisodes separates exact vs fallback picks', () => {
+  const prefs = normalizeCatalogPreferences({
+    priorityOrder: ['language', 'resolution', 'hoster'],
+    preferredLanguages: ['deu', 'eng'],
+    preferredResolutions: ['1080p', '720p'],
+    preferredHosters: ['Hoster A', 'Hoster B'],
+    comboRules: [
+      { language: 'deu', resolution: '1080p', hoster: 'Hoster A' },
+      { language: 'deu', resolution: '720p', hoster: 'Hoster A' },
+      { language: 'deu', resolution: '1080p', hoster: 'Hoster B' },
+    ],
+  });
+
+  const episodes = [
+    {
+      id: 's03e01',
+      languages: ['deu'],
+      resolutions: ['1080p'],
+      hosters: [
+        { id: 'a1080', name: 'Hoster A', url: 'https://a.example/1.m3u8', language: 'deu', resolution: '1080p' },
+      ],
+    },
+    {
+      id: 's03e02',
+      languages: ['deu'],
+      resolutions: ['1080p', '720p'],
+      hosters: [
+        { id: 'b1080', name: 'Hoster B', url: 'https://b.example/2.m3u8', language: 'deu', resolution: '1080p' },
+        { id: 'a720', name: 'Hoster A', url: 'https://a.example/2.m3u8', language: 'deu', resolution: '720p' },
+      ],
+    },
+    {
+      id: 's03e03',
+      languages: ['eng'],
+      resolutions: ['720p'],
+      hosters: [
+        { id: 'b720en', name: 'Hoster B', url: 'https://b.example/3.m3u8', language: 'eng', resolution: '720p' },
+      ],
+    },
+  ];
+
+  // Because comboRules[1] puts (deu, 720p, Hoster A) ahead of comboRules[2] (deu, 1080p, Hoster B), s03e02 picks a720!
+  const withFallbacks = preselectCatalogEpisodes(episodes, prefs, { includeFallbacks: true });
+  assert.deepEqual(withFallbacks.selectedIds, ['s03e01', 's03e02', 's03e03']);
+  assert.equal(withFallbacks.picks.s03e01.matchedTier, 'exact');
+  assert.equal(withFallbacks.picks.s03e01.matchedRuleIndex, 0);
+  assert.equal(withFallbacks.picks.s03e02.hoster.id, 'a720');
+  assert.equal(withFallbacks.picks.s03e02.matchedRuleIndex, 1);
+  assert.equal(withFallbacks.picks.s03e02.matchedTier, 'fallback');
+  assert.equal(withFallbacks.picks.s03e03.hoster.id, 'b720en');
+  assert.equal(withFallbacks.picks.s03e03.matchedRuleIndex, -1);
+  assert.equal(withFallbacks.picks.s03e03.matchedTier, 'fallback');
+
+  const exactOnly = preselectCatalogEpisodes(episodes, prefs, { includeFallbacks: false });
+  assert.deepEqual(exactOnly.selectedIds, ['s03e01']);
+  assert.ok(DEFAULT_CATALOG_PREFERENCES.priorityOrder.includes('hoster'));
 });

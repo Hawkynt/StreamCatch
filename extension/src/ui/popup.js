@@ -3,7 +3,13 @@ import { DEFAULT_PREFERENCES, pickPreferredVariant, pickPreferredTracks } from '
 import { deriveSimilarDomainRule } from '../domain/filters.js';
 import { normalizeSegmentBars } from '../domain/progress.js';
 import { LANGUAGES } from '../domain/languages.js';
-import { normalizeCatalog, pickPreferredEpisodeChoice, sanitizeUserPlugins } from '../domain/plugins.js';
+import {
+  normalizeCatalog,
+  normalizeCatalogPreferences,
+  pickPreferredEpisodeChoice,
+  sanitizeUserPlugins,
+  sanitizeCatalogPreferencesMap,
+} from '../domain/plugins.js';
 import { runPluginDiscover, runPluginResolve } from './plugin-runner.js';
 import {
   evaluateCompanionStatus,
@@ -171,8 +177,62 @@ let popupCatalogDoc = null;
 let popupCatalogTabUrl = '';
 let popupCatalogSeason = 'all';
 let popupCatalogLang = 'auto';
+let popupCatalogServicePrefs = null;
 const popupCatalogSelected = new Set();
 const popupCatalogStatus = new Map(); // ep.id -> { cls, text, title }
+
+function createPopupHosterFaviconEl(hoster) {
+  if (!hoster) return null;
+  const fav = resolveHosterFavicon({
+    hosterHost: hoster.host || '',
+    sourceUrl: hoster.url || '',
+    faviconUrl: hoster.faviconUrl || '',
+    host: hoster.host || hoster.name || '',
+  });
+  const makeFallback = () => {
+    const sp = document.createElement('span');
+    sp.className = 'job-favicon-fallback';
+    sp.textContent = fav.monogram;
+    sp.title = hoster.name ? `${hoster.name}${hoster.host ? ` (${hoster.host})` : ''}` : fav.tooltip;
+    return sp;
+  };
+  if (!fav.primaryUrl) return makeFallback();
+  const img = document.createElement('img');
+  img.className = 'job-favicon';
+  img.width = 16;
+  img.height = 16;
+  img.alt = hoster.name || '';
+  img.title = hoster.name ? `${hoster.name}${hoster.host ? ` (${hoster.host})` : ''}` : fav.tooltip;
+  img.decoding = 'async';
+  img.referrerPolicy = 'no-referrer';
+  let triedFallback = false;
+  img.onerror = () => {
+    if (!triedFallback && fav.fallbackUrl) {
+      triedFallback = true;
+      img.src = fav.fallbackUrl;
+      return;
+    }
+    img.replaceWith(makeFallback());
+  };
+  img.src = fav.primaryUrl;
+  return img;
+}
+
+function getEffectivePopupCatalogPrefs() {
+  const basePrefs = popupCatalogServicePrefs
+    ? normalizeCatalogPreferences(popupCatalogServicePrefs)
+    : normalizeCatalogPreferences({
+        preferredLanguages: currentState?.settings?.preferences?.preferredAudioLanguages || DEFAULT_PREFERENCES.preferredAudioLanguages,
+        preferredResolutions: currentState?.settings?.preferences?.preferredResolutions || DEFAULT_PREFERENCES.preferredResolutions,
+      });
+  if (popupCatalogLang && popupCatalogLang !== 'auto') {
+    return {
+      ...basePrefs,
+      preferredLanguages: [popupCatalogLang, ...basePrefs.preferredLanguages.filter((l) => l !== popupCatalogLang)],
+    };
+  }
+  return basePrefs;
+}
 
 function formatLangFlags(codes) {
   const list = Array.isArray(codes) ? codes : [];
@@ -275,7 +335,9 @@ function renderPopupSeriesPanel() {
   if (listEl) {
     listEl.innerHTML = '';
     const visible = getPopupCatalogVisibleEpisodes();
+    const effPrefs = getEffectivePopupCatalogPrefs();
     for (const ep of visible) {
+      const pick = pickPreferredEpisodeChoice(ep, effPrefs);
       const row = document.createElement('label');
       row.className = 'series-row';
 
@@ -289,6 +351,11 @@ function renderPopupSeriesPanel() {
       };
       row.appendChild(cb);
 
+      if (pick.hoster) {
+        const favEl = createPopupHosterFaviconEl(pick.hoster);
+        if (favEl) row.appendChild(favEl);
+      }
+
       if (ep.code) {
         const epCode = document.createElement('span');
         epCode.className = 'series-ep';
@@ -299,7 +366,7 @@ function renderPopupSeriesPanel() {
       const titleSpan = document.createElement('span');
       titleSpan.className = 'series-title-text';
       titleSpan.textContent = ep.title;
-      titleSpan.title = ep.title;
+      titleSpan.title = `${ep.title}${pick.reason ? ` — ${pick.reason}` : ''}`;
       row.appendChild(titleSpan);
 
       if (ep.languages?.length > 0) {
@@ -310,10 +377,11 @@ function renderPopupSeriesPanel() {
         row.appendChild(flags);
       }
 
-      if (ep.resolutions?.[0]) {
+      const dispRes = pick.resolution || ep.resolutions?.[0];
+      if (dispRes) {
         const res = document.createElement('span');
         res.className = 'series-res';
-        res.textContent = ep.resolutions[0];
+        res.textContent = dispRes;
         row.appendChild(res);
       }
 
@@ -359,6 +427,8 @@ async function scanPopupCatalog({ force = false } = {}) {
     api.runtime.sendMessage({ type: 'getTabDocument', tabId: currentState?.tab?.id }),
   ]);
   const fullPlugin = sanitizeUserPlugins(plugRes?.plugins).find((p) => p.id === customMatched[0].id);
+  const prefsMap = sanitizeCatalogPreferencesMap(plugRes?.catalogPreferences);
+  popupCatalogServicePrefs = fullPlugin ? (prefsMap[fullPlugin.id] || null) : null;
   if (!fullPlugin || !docRes?.ok) {
     if (stEl) stEl.textContent = docRes?.error || 'Could not scan tab with plugin.';
     return;
@@ -1119,6 +1189,7 @@ document.getElementById('series-season')?.addEventListener('change', (e) => {
 
 document.getElementById('series-language')?.addEventListener('change', (e) => {
   popupCatalogLang = e.target.value || 'auto';
+  renderPopupSeriesPanel();
 });
 
 document.getElementById('series-select-all')?.addEventListener('click', () => {
@@ -1146,10 +1217,7 @@ document.getElementById('series-download')?.addEventListener('click', async () =
   const btn = document.getElementById('series-download');
   if (btn) btn.disabled = true;
   const container = currentState?.settings?.defaultContainer || 'mkv';
-  const basePrefs = { ...DEFAULT_PREFERENCES, ...(currentState?.settings?.preferences || {}) };
-  const prefs = popupCatalogLang !== 'auto'
-    ? { ...basePrefs, preferredAudioLanguages: [popupCatalogLang, ...(basePrefs.preferredAudioLanguages || [])] }
-    : basePrefs;
+  const prefs = getEffectivePopupCatalogPrefs();
   const fetchRpc = (url, options) => api.runtime.sendMessage({ type: 'pluginFetch', url, options });
   let okCount = 0;
   let dupCount = 0;

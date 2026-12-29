@@ -14,6 +14,16 @@ export const BUILTIN_JSONLD_PLUGIN_META = Object.freeze({
   enabled: true,
 });
 
+export const CATALOG_CRITERIA = Object.freeze(['language', 'resolution', 'hoster']);
+
+export const DEFAULT_CATALOG_PREFERENCES = Object.freeze({
+  priorityOrder: ['language', 'resolution', 'hoster'],
+  preferredLanguages: ['deu', 'eng'],
+  preferredResolutions: ['1080p', '2160p', '720p', '480p'],
+  preferredHosters: [],
+  comboRules: [],
+});
+
 export const PLUGIN_STARTER_TEMPLATE = `// StreamCatch Site Plugin (v1)
 // Export a provider object with id, name, matches, discover(ctx), and optional resolve(episode, selection, ctx).
 export default {
@@ -373,6 +383,11 @@ function normalizeEpisode(raw, seasonNum, idx, baseUrl) {
     if (hLang) langSet.add(hLang);
     if (hRes) resSet.add(hRes);
     const hName = String(h.name || h.host || `Source ${hIdx + 1}`).trim();
+    const hFavicon = safeResolveHttpUrl(h.faviconUrl || h.icon || '', baseUrl);
+    let hHost = String(h.host || '').trim().toLowerCase();
+    if (!hHost && hUrl) {
+      try { hHost = new URL(hUrl).hostname.toLowerCase(); } catch { hHost = ''; }
+    }
     const headers = (h.headers && typeof h.headers === 'object' && !Array.isArray(h.headers))
       ? Object.fromEntries(Object.entries(h.headers).filter(([k, v]) => typeof k === 'string' && typeof v === 'string'))
       : {};
@@ -380,6 +395,8 @@ function normalizeEpisode(raw, seasonNum, idx, baseUrl) {
       id: String(h.id || `h${hIdx + 1}_${hName.toLowerCase().replace(/[^a-z0-9]+/g, '')}`),
       name: hName,
       url: hUrl,
+      host: hHost,
+      faviconUrl: hFavicon,
       streamType: inferStreamType(hUrl, h.streamType || h.type),
       language: hLang,
       resolution: hRes,
@@ -491,13 +508,24 @@ export function normalizeCatalog(raw, { fallbackTitle = '', baseUrl = '' } = {})
   const allLangs = new Set();
   const allRes = new Set();
   const allHosters = new Set();
+  const hosterMetaMap = new Map();
   let totalEpisodes = 0;
   for (const s of seasons) {
     totalEpisodes += s.episodes.length;
     for (const ep of s.episodes) {
       ep.languages.forEach((l) => allLangs.add(l));
       ep.resolutions.forEach((r) => allRes.add(r));
-      ep.hosters.forEach((h) => allHosters.add(h.name));
+      ep.hosters.forEach((h) => {
+        allHosters.add(h.name);
+        if (!hosterMetaMap.has(h.name) || (!hosterMetaMap.get(h.name).faviconUrl && h.faviconUrl)) {
+          hosterMetaMap.set(h.name, {
+            name: h.name,
+            host: h.host || '',
+            url: h.url || '',
+            faviconUrl: h.faviconUrl || '',
+          });
+        }
+      });
     }
   }
 
@@ -511,40 +539,123 @@ export function normalizeCatalog(raw, { fallbackTitle = '', baseUrl = '' } = {})
     allLanguages: [...allLangs],
     allResolutions: [...allRes].sort((a, b) => resolutionHeight(b) - resolutionHeight(a)),
     allHosters: [...allHosters],
+    allHosterMeta: Object.fromEntries(hosterMetaMap.entries()),
   };
 }
 
+export function normalizeCatalogPreferences(raw = {}) {
+  const src = (raw && typeof raw === 'object') ? raw : {};
+  const rawOrder = Array.isArray(src.priorityOrder) ? src.priorityOrder : [];
+  const order = [];
+  for (const item of rawOrder) {
+    const k = String(item || '').trim().toLowerCase();
+    if (CATALOG_CRITERIA.includes(k) && !order.includes(k)) order.push(k);
+  }
+  for (const k of DEFAULT_CATALOG_PREFERENCES.priorityOrder) {
+    if (!order.includes(k)) order.push(k);
+  }
+
+  const rawLangs = Array.isArray(src.preferredLanguages)
+    ? src.preferredLanguages
+    : (Array.isArray(src.preferredAudioLanguages) ? src.preferredAudioLanguages : []);
+  const preferredLanguages = [...new Set(rawLangs.map((l) => normalizeIso639(l)).filter(Boolean))];
+
+  const rawRes = Array.isArray(src.preferredResolutions) ? src.preferredResolutions : [];
+  const preferredResolutions = [...new Set(rawRes.map((r) => normalizeResolutionLabel(r)).filter(Boolean))];
+
+  const rawHosters = Array.isArray(src.preferredHosters) ? src.preferredHosters : [];
+  const preferredHosters = [...new Set(rawHosters.map((h) => String(h || '').trim()).filter(Boolean))];
+
+  const rawCombos = Array.isArray(src.comboRules) ? src.comboRules : [];
+  const comboRules = [];
+  for (const r of rawCombos) {
+    if (!r || typeof r !== 'object') continue;
+    const language = normalizeIso639(r.language || '');
+    const resolution = normalizeResolutionLabel(r.resolution || '');
+    const hoster = String(r.hoster || '').trim();
+    if (!language && !resolution && !hoster) continue;
+    comboRules.push({ language, resolution, hoster });
+  }
+
+  return {
+    priorityOrder: order,
+    preferredLanguages,
+    preferredResolutions,
+    preferredHosters,
+    comboRules,
+  };
+}
+
+export function sanitizeCatalogPreferencesMap(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (!k || k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+    if (!v || typeof v !== 'object' || Array.isArray(v)) continue;
+    out[String(k).trim()] = normalizeCatalogPreferences(v);
+  }
+  return out;
+}
+
+function comboRuleMatchesHoster(rule, h) {
+  if (rule.language && h.language !== rule.language) return false;
+  if (rule.resolution && h.resolution !== rule.resolution) return false;
+  if (rule.hoster && String(h.name || '').trim().toLowerCase() !== rule.hoster.toLowerCase()) return false;
+  return true;
+}
+
+function formatComboRuleLabel(rule) {
+  return [
+    rule.language ? rule.language.toUpperCase() : '',
+    rule.resolution || '',
+    rule.hoster || '',
+  ].filter(Boolean).join(' · ');
+}
+
 export function pickPreferredEpisodeChoice(episode, preferences = {}) {
-  const prefLangs = (Array.isArray(preferences?.preferredAudioLanguages) ? preferences.preferredAudioLanguages : [])
-    .map((l) => normalizeIso639(l))
-    .filter(Boolean);
-  const prefRes = (Array.isArray(preferences?.preferredResolutions) ? preferences.preferredResolutions : [])
-    .map((r) => normalizeResolutionLabel(r))
-    .filter(Boolean);
-  const prefHosters = (Array.isArray(preferences?.preferredHosters) ? preferences.preferredHosters : [])
-    .map((h) => String(h || '').trim().toLowerCase())
-    .filter(Boolean);
+  const norm = normalizeCatalogPreferences(preferences);
+  const prefLangs = norm.preferredLanguages;
+  const prefRes = norm.preferredResolutions;
+  const prefHostersLower = norm.preferredHosters.map((h) => h.toLowerCase());
+  const order = norm.priorityOrder;
+  const combos = norm.comboRules;
 
   const langs = Array.isArray(episode?.languages) ? episode.languages : [];
   const resList = Array.isArray(episode?.resolutions) ? episode.resolutions : [];
   const hosters = Array.isArray(episode?.hosters) ? episode.hosters : [];
 
   const rankOf = (val, prefList) => {
+    if (prefList.length === 0) return 0;
     if (!val) return prefList.length + 1;
     const idx = prefList.indexOf(val);
     return idx >= 0 ? idx : prefList.length;
   };
 
+  const comboIndexOf = (h) => {
+    for (let i = 0; i < combos.length; i++) {
+      if (comboRuleMatchesHoster(combos[i], h)) return i;
+    }
+    return combos.length;
+  };
+
+  const criterionRank = (criterion, h) => {
+    if (criterion === 'language') return rankOf(h.language, prefLangs);
+    if (criterion === 'resolution') return rankOf(h.resolution, prefRes);
+    if (criterion === 'hoster') return rankOf(String(h.name || '').trim().toLowerCase(), prefHostersLower);
+    return 0;
+  };
+
   const orderedHosters = [...hosters].sort((a, b) => {
-    const la = rankOf(a.language, prefLangs);
-    const lb = rankOf(b.language, prefLangs);
-    if (la !== lb) return la - lb;
-    const ha = rankOf(String(a.name || '').toLowerCase(), prefHosters);
-    const hb = rankOf(String(b.name || '').toLowerCase(), prefHosters);
-    if (ha !== hb) return ha - hb;
-    const ra = rankOf(a.resolution, prefRes);
-    const rb = rankOf(b.resolution, prefRes);
-    if (ra !== rb) return ra - rb;
+    if (combos.length > 0) {
+      const ca = comboIndexOf(a);
+      const cb = comboIndexOf(b);
+      if (ca !== cb) return ca - cb;
+    }
+    for (const crit of order) {
+      const ra = criterionRank(crit, a);
+      const rb = criterionRank(crit, b);
+      if (ra !== rb) return ra - rb;
+    }
     return resolutionHeight(b.resolution) - resolutionHeight(a.resolution);
   });
 
@@ -558,12 +669,73 @@ export function pickPreferredEpisodeChoice(episode, preferences = {}) {
     || resList[0]
     || '';
 
+  const hasAnyPrefs = combos.length > 0 || prefLangs.length > 0 || prefRes.length > 0 || prefHostersLower.length > 0;
+  let matchedRuleIndex = -1;
+  let matchedTier = 'default';
+  let reason = 'Default source';
+
+  if (bestHoster && hasAnyPrefs) {
+    if (combos.length > 0) {
+      const ci = comboIndexOf(bestHoster);
+      if (ci < combos.length) {
+        matchedRuleIndex = ci;
+        matchedTier = ci === 0 ? 'exact' : 'fallback';
+        reason = ci === 0
+          ? `Matched rule #1: ${formatComboRuleLabel(combos[0])}`
+          : `Fallback rule #${ci + 1}: ${formatComboRuleLabel(combos[ci])}`;
+      } else {
+        matchedRuleIndex = -1;
+        matchedTier = 'fallback';
+        reason = `Fallback (${bestHoster.name}${bestRes ? ` ${bestRes}` : ''}${bestLang ? ` ${bestLang.toUpperCase()}` : ''}) — no explicit rule matched`;
+      }
+    } else {
+      const topLangOk = prefLangs.length === 0 || bestHoster.language === prefLangs[0];
+      const topResOk = prefRes.length === 0 || bestHoster.resolution === prefRes[0];
+      const topHostOk = prefHostersLower.length === 0 || String(bestHoster.name || '').trim().toLowerCase() === prefHostersLower[0];
+      if (topLangOk && topResOk && topHostOk) {
+        matchedTier = 'exact';
+        reason = `Matched top preference (${[bestLang.toUpperCase(), bestRes, bestHoster.name].filter(Boolean).join(' · ')})`;
+      } else {
+        matchedTier = 'fallback';
+        const prioLabel = order.map((k) => (k === 'resolution' ? 'quality' : k)).join(' > ');
+        reason = `Fallback: ${bestHoster.name}${bestRes ? ` ${bestRes}` : ''}${bestLang ? ` ${bestLang.toUpperCase()}` : ''} (${prioLabel})`;
+      }
+    }
+  }
+
   return {
     hoster: bestHoster,
     language: bestLang,
     resolution: bestRes,
     orderedHosters,
+    matchedTier,
+    matchedRuleIndex,
+    reason,
   };
+}
+
+export function preselectCatalogEpisodes(episodes = [], preferences = {}, { includeFallbacks = true } = {}) {
+  const list = Array.isArray(episodes) ? episodes : [];
+  const selectedIds = [];
+  const picks = {};
+  let exactCount = 0;
+  let fallbackCount = 0;
+
+  for (const ep of list) {
+    if (!ep?.id) continue;
+    const pick = pickPreferredEpisodeChoice(ep, preferences);
+    picks[ep.id] = pick;
+    if (!pick.hoster && !ep.url) continue;
+    if (pick.matchedTier === 'exact' || pick.matchedTier === 'default') {
+      exactCount += 1;
+      selectedIds.push(ep.id);
+    } else {
+      fallbackCount += 1;
+      if (includeFallbacks) selectedIds.push(ep.id);
+    }
+  }
+
+  return { selectedIds, picks, exactCount, fallbackCount };
 }
 
 function asArray(v) {

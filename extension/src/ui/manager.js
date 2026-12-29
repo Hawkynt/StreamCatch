@@ -18,10 +18,14 @@ import {
 import { BUILTIN_TEMPLATE_PRESETS, resolvePresetById, applyMediaPreset } from '../domain/templates.js';
 import {
   BUILTIN_JSONLD_PLUGIN_META,
+  DEFAULT_CATALOG_PREFERENCES,
   findMatchingPlugins,
   normalizeCatalog,
+  normalizeCatalogPreferences,
   pickPreferredEpisodeChoice,
+  preselectCatalogEpisodes,
   sanitizeUserPlugins,
+  sanitizeCatalogPreferencesMap,
 } from '../domain/plugins.js';
 import { runPluginDiscover, runPluginResolve } from './plugin-runner.js';
 
@@ -143,9 +147,9 @@ const DEMO_DATA = {
               languages: ['deu', 'eng'],
               resolutions: ['1080p', '720p'],
               hosters: [
-                { id: 'h1', name: 'StreamHub HLS', url: 'https://cdn1.example.org/nl/s1e1-de.m3u8', streamType: 'hls', language: 'deu', resolution: '1080p' },
-                { id: 'h2', name: 'ArchiveCDN', url: 'https://cdn2.example.org/nl/s1e1-en.m3u8', streamType: 'hls', language: 'eng', resolution: '1080p' },
-                { id: 'h3', name: 'Mirror MP4', url: 'https://cdn3.example.org/nl/s1e1-720.mp4', streamType: 'progressive', language: 'deu', resolution: '720p' },
+                { id: 'h1', name: 'StreamHub HLS', host: 'streamhub.example.org', url: 'https://streamhub.example.org/nl/s1e1-de.m3u8', streamType: 'hls', language: 'deu', resolution: '1080p' },
+                { id: 'h2', name: 'ArchiveCDN', host: 'archive.example.net', url: 'https://archive.example.net/nl/s1e1-en.m3u8', streamType: 'hls', language: 'eng', resolution: '1080p' },
+                { id: 'h3', name: 'Mirror MP4', host: 'mirror.example.org', url: 'https://mirror.example.org/nl/s1e1-720.mp4', streamType: 'progressive', language: 'deu', resolution: '720p' },
               ],
             },
             {
@@ -158,8 +162,8 @@ const DEMO_DATA = {
               languages: ['deu', 'eng'],
               resolutions: ['1080p', '720p'],
               hosters: [
-                { id: 'h1', name: 'StreamHub HLS', url: 'https://cdn1.example.org/nl/s1e2-de.m3u8', streamType: 'hls', language: 'deu', resolution: '1080p' },
-                { id: 'h2', name: 'ArchiveCDN', url: 'https://cdn2.example.org/nl/s1e2-en.m3u8', streamType: 'hls', language: 'eng', resolution: '1080p' },
+                { id: 'h1', name: 'StreamHub HLS', host: 'streamhub.example.org', url: 'https://streamhub.example.org/nl/s1e2-de.m3u8', streamType: 'hls', language: 'deu', resolution: '1080p' },
+                { id: 'h2', name: 'ArchiveCDN', host: 'archive.example.net', url: 'https://archive.example.net/nl/s1e2-en.m3u8', streamType: 'hls', language: 'eng', resolution: '1080p' },
               ],
             },
             {
@@ -172,8 +176,9 @@ const DEMO_DATA = {
               languages: ['deu', 'eng'],
               resolutions: ['1080p', '720p'],
               hosters: [
-                { id: 'h1', name: 'StreamHub HLS', url: 'https://cdn1.example.org/nl/s1e3-de.m3u8', streamType: 'hls', language: 'deu', resolution: '1080p' },
-                { id: 'h2', name: 'ArchiveCDN', url: 'https://cdn2.example.org/nl/s1e3-en.m3u8', streamType: 'hls', language: 'eng', resolution: '720p' },
+                { id: 'h2', name: 'ArchiveCDN', host: 'archive.example.net', url: 'https://archive.example.net/nl/s1e3-de-1080.m3u8', streamType: 'hls', language: 'deu', resolution: '1080p' },
+                { id: 'h1', name: 'StreamHub HLS', host: 'streamhub.example.org', url: 'https://streamhub.example.org/nl/s1e3-de-720.m3u8', streamType: 'hls', language: 'deu', resolution: '720p' },
+                { id: 'h3', name: 'ArchiveCDN', host: 'archive.example.net', url: 'https://archive.example.net/nl/s1e3-en-1080.m3u8', streamType: 'hls', language: 'eng', resolution: '1080p' },
               ],
             },
           ],
@@ -192,8 +197,8 @@ const DEMO_DATA = {
               languages: ['deu', 'eng'],
               resolutions: ['2160p', '1080p'],
               hosters: [
-                { id: 'h1', name: 'StreamHub HLS', url: 'https://cdn1.example.org/nl/s2e1-4k.m3u8', streamType: 'hls', language: 'deu', resolution: '2160p' },
-                { id: 'h2', name: 'ArchiveCDN', url: 'https://cdn2.example.org/nl/s2e1-en.m3u8', streamType: 'hls', language: 'eng', resolution: '1080p' },
+                { id: 'h1', name: 'StreamHub HLS', host: 'streamhub.example.org', url: 'https://streamhub.example.org/nl/s2e1-4k.m3u8', streamType: 'hls', language: 'deu', resolution: '2160p' },
+                { id: 'h2', name: 'ArchiveCDN', host: 'archive.example.net', url: 'https://archive.example.net/nl/s2e1-en.m3u8', streamType: 'hls', language: 'eng', resolution: '1080p' },
               ],
             },
             {
@@ -206,7 +211,7 @@ const DEMO_DATA = {
               languages: ['deu', 'eng'],
               resolutions: ['2160p', '1080p'],
               hosters: [
-                { id: 'h1', name: 'StreamHub HLS', url: 'https://cdn1.example.org/nl/s2e2-4k.m3u8', streamType: 'hls', language: 'deu', resolution: '2160p' },
+                { id: 'h1', name: 'StreamHub HLS', host: 'streamhub.example.org', url: 'https://streamhub.example.org/nl/s2e2-4k.m3u8', streamType: 'hls', language: 'deu', resolution: '2160p' },
               ],
             },
           ],
@@ -233,13 +238,387 @@ let lastLookupMeta = null;
 // Site Plugin Catalog state
 let installedPlugins = [];
 let enableBuiltinJsonLd = true;
+let catalogPreferencesMap = {};
 let activeCatalog = null;
 let activeCatalogPlugin = null;
 let activeCatalogDoc = null;
 let activeCatalogSeason = 'all';
+let catalogPrefsExpanded = true;
 const catalogSelectedIds = new Set();
-const catalogChoiceMap = new Map(); // ep.id -> { language, hosterId, resolution }
+const catalogChoiceMap = new Map(); // ep.id -> { language, hosterId, resolution, matchedTier, matchedRuleIndex, reason }
 const catalogStatusMap = new Map(); // ep.id -> { kind, text }
+
+const CRITERION_LABELS = {
+  language: 'Language',
+  resolution: 'Quality',
+  hoster: 'Hoster',
+};
+
+function getActiveCatalogServiceId() {
+  return activeCatalogPlugin?.id || getSelectedCatalogPlugin()?.id || BUILTIN_JSONLD_PLUGIN_META.id;
+}
+
+function getActiveCatalogServicePrefs() {
+  const sid = getActiveCatalogServiceId();
+  const saved = catalogPreferencesMap[sid];
+  if (saved) return normalizeCatalogPreferences(saved);
+  return normalizeCatalogPreferences({
+    ...DEFAULT_CATALOG_PREFERENCES,
+    preferredLanguages: userPreferences.preferredAudioLanguages || DEFAULT_CATALOG_PREFERENCES.preferredLanguages,
+    preferredResolutions: userPreferences.preferredResolutions || DEFAULT_CATALOG_PREFERENCES.preferredResolutions,
+  });
+}
+
+async function persistActiveCatalogServicePrefs(nextPrefs) {
+  const sid = getActiveCatalogServiceId();
+  const norm = normalizeCatalogPreferences(nextPrefs);
+  catalogPreferencesMap[sid] = norm;
+  if (api) {
+    await api.runtime.sendMessage({ type: 'saveCatalogPreferences', serviceId: sid, preferences: norm });
+  }
+  return norm;
+}
+
+function createCatalogHosterFaviconEl(hoster) {
+  if (!hoster) return null;
+  const meta = (typeof hoster === 'string')
+    ? (activeCatalog?.allHosterMeta?.[hoster] || { name: hoster, host: hoster.toLowerCase().replace(/\s+/g, '') })
+    : hoster;
+  const el = createHosterFaviconEl({
+    hosterHost: meta.host || '',
+    sourceUrl: meta.url || '',
+    faviconUrl: meta.faviconUrl || '',
+    host: meta.host || meta.name || '',
+  });
+  if (meta.name) {
+    el.title = meta.host ? `${meta.name} (${meta.host})` : meta.name;
+  }
+  return el;
+}
+
+function applyServicePrefsToEpisodes(episodes, { selectMode = 'keep' } = {}) {
+  const prefs = getActiveCatalogServicePrefs();
+  const { selectedIds, picks, exactCount, fallbackCount } = preselectCatalogEpisodes(episodes, prefs, {
+    includeFallbacks: selectMode !== 'exact',
+  });
+  for (const ep of episodes) {
+    const p = picks[ep.id];
+    if (!p) continue;
+    catalogChoiceMap.set(ep.id, {
+      language: p.language,
+      hosterId: p.hoster?.id || '',
+      resolution: p.resolution,
+      matchedTier: p.matchedTier,
+      matchedRuleIndex: p.matchedRuleIndex,
+      reason: p.reason,
+    });
+  }
+  if (selectMode === 'all' || selectMode === 'exact') {
+    for (const ep of episodes) catalogSelectedIds.delete(ep.id);
+    for (const id of selectedIds) catalogSelectedIds.add(id);
+  }
+  return { selectedIds, exactCount, fallbackCount };
+}
+
+function renderCatalogPrefsPanel() {
+  const box = document.getElementById('cat-prefs-box');
+  if (!box) return;
+  if (!activeCatalog || activeCatalog.totalEpisodes === 0) {
+    box.classList.add('hidden');
+    return;
+  }
+  box.classList.remove('hidden');
+
+  const nameEl = document.getElementById('cat-prefs-service-name');
+  if (nameEl) nameEl.textContent = activeCatalogPlugin?.name || 'Catalog Service';
+
+  const body = document.getElementById('cat-prefs-body');
+  const toggleBtn = document.getElementById('cat-prefs-toggle-btn');
+  if (body) body.classList.toggle('hidden', !catalogPrefsExpanded);
+  if (toggleBtn) toggleBtn.textContent = catalogPrefsExpanded ? 'Hide rules' : 'Show rules';
+
+  const prefs = getActiveCatalogServicePrefs();
+
+  const prioBox = document.getElementById('cat-prio-chips');
+  if (prioBox) {
+    prioBox.innerHTML = '';
+    prefs.priorityOrder.forEach((crit, idx) => {
+      const pill = document.createElement('span');
+      pill.className = 'chip-pill';
+      const num = document.createElement('span');
+      num.className = 'chip-num';
+      num.textContent = `${idx + 1}.`;
+      pill.append(num, document.createTextNode(CRITERION_LABELS[crit] || crit));
+      if (idx > 0) {
+        const left = document.createElement('button');
+        left.type = 'button';
+        left.className = 'chip-act';
+        left.textContent = '←';
+        left.title = 'Increase priority';
+        left.onclick = async () => {
+          const nextOrder = [...prefs.priorityOrder];
+          [nextOrder[idx - 1], nextOrder[idx]] = [nextOrder[idx], nextOrder[idx - 1]];
+          await persistActiveCatalogServicePrefs({ ...prefs, priorityOrder: nextOrder });
+          applyServicePrefsToEpisodes(getAllCatalogEpisodes(), { selectMode: 'keep' });
+          renderCatalogView();
+        };
+        pill.appendChild(left);
+      }
+      if (idx < prefs.priorityOrder.length - 1) {
+        const right = document.createElement('button');
+        right.type = 'button';
+        right.className = 'chip-act';
+        right.textContent = '→';
+        right.title = 'Lower priority';
+        right.onclick = async () => {
+          const nextOrder = [...prefs.priorityOrder];
+          [nextOrder[idx], nextOrder[idx + 1]] = [nextOrder[idx + 1], nextOrder[idx]];
+          await persistActiveCatalogServicePrefs({ ...prefs, priorityOrder: nextOrder });
+          applyServicePrefsToEpisodes(getAllCatalogEpisodes(), { selectMode: 'keep' });
+          renderCatalogView();
+        };
+        pill.appendChild(right);
+      }
+      prioBox.appendChild(pill);
+    });
+  }
+  const prioHint = document.getElementById('cat-prio-hint');
+  if (prioHint) {
+    const qIdx = prefs.priorityOrder.indexOf('resolution');
+    const hIdx = prefs.priorityOrder.indexOf('hoster');
+    prioHint.textContent = qIdx < hIdx
+      ? 'Quality wins over hoster (e.g. Hoster B 1080p beats Hoster A 720p)'
+      : 'Hoster wins over quality (e.g. Hoster A 720p beats Hoster B 1080p)';
+  }
+
+  const renderOrderedChips = ({ listId, addId, values, options, formatChip, formatOpt, addLabel, withFavicon = false, onSave }) => {
+    const listEl = document.getElementById(listId);
+    const addSel = document.getElementById(addId);
+    if (listEl) {
+      listEl.innerHTML = '';
+      if (values.length === 0) {
+        const empty = document.createElement('span');
+        empty.className = 'muted';
+        empty.style.fontSize = '11px';
+        empty.textContent = 'Any (no preference)';
+        listEl.appendChild(empty);
+      } else {
+        values.forEach((val, idx) => {
+          const pill = document.createElement('span');
+          pill.className = 'chip-pill';
+          const num = document.createElement('span');
+          num.className = 'chip-num';
+          num.textContent = `${idx + 1}.`;
+          pill.appendChild(num);
+          if (withFavicon) {
+            const fav = createCatalogHosterFaviconEl(val);
+            if (fav) pill.appendChild(fav);
+          }
+          pill.appendChild(document.createTextNode(formatChip(val)));
+          if (idx > 0) {
+            const l = document.createElement('button');
+            l.type = 'button';
+            l.className = 'chip-act';
+            l.textContent = '←';
+            l.onclick = () => {
+              const next = [...values];
+              [next[idx - 1], next[idx]] = [next[idx], next[idx - 1]];
+              onSave(next);
+            };
+            pill.appendChild(l);
+          }
+          if (idx < values.length - 1) {
+            const r = document.createElement('button');
+            r.type = 'button';
+            r.className = 'chip-act';
+            r.textContent = '→';
+            r.onclick = () => {
+              const next = [...values];
+              [next[idx], next[idx + 1]] = [next[idx + 1], next[idx]];
+              onSave(next);
+            };
+            pill.appendChild(r);
+          }
+          const rm = document.createElement('button');
+          rm.type = 'button';
+          rm.className = 'chip-act chip-rm';
+          rm.textContent = '×';
+          rm.onclick = () => onSave(values.filter((_, i) => i !== idx));
+          pill.appendChild(rm);
+          listEl.appendChild(pill);
+        });
+      }
+    }
+    if (addSel) {
+      addSel.innerHTML = `<option value="">${addLabel}</option>`;
+      for (const opt of options) {
+        if (values.includes(opt)) continue;
+        const o = document.createElement('option');
+        o.value = opt;
+        o.textContent = formatOpt(opt);
+        addSel.appendChild(o);
+      }
+      addSel.onchange = () => {
+        const v = addSel.value;
+        if (!v) return;
+        addSel.value = '';
+        onSave([...values, v]);
+      };
+    }
+  };
+
+  const langChoices = [...new Set([...(activeCatalog.allLanguages || []), ...LANGUAGES.map((l) => l.code)])];
+  const resChoices = [...new Set([...(activeCatalog.allResolutions || []), '2160p', '1080p', '720p', '480p', '360p'])];
+  const hosterChoices = [...new Set([...(activeCatalog.allHosters || []), ...prefs.preferredHosters])];
+
+  renderOrderedChips({
+    listId: 'cat-pref-langs',
+    addId: 'cat-pref-lang-add',
+    values: prefs.preferredLanguages,
+    options: langChoices,
+    addLabel: '+ Add language…',
+    formatChip: (c) => {
+      const l = LANGUAGES.find((x) => x.code === c);
+      return l ? `${l.flag} ${l.code.toUpperCase()}` : c.toUpperCase();
+    },
+    formatOpt: (c) => {
+      const l = LANGUAGES.find((x) => x.code === c);
+      return l ? `${l.flag} ${l.code.toUpperCase()} — ${l.name}` : c.toUpperCase();
+    },
+    onSave: async (next) => {
+      await persistActiveCatalogServicePrefs({ ...prefs, preferredLanguages: next });
+      applyServicePrefsToEpisodes(getAllCatalogEpisodes(), { selectMode: 'keep' });
+      renderCatalogView();
+    },
+  });
+
+  renderOrderedChips({
+    listId: 'cat-pref-res',
+    addId: 'cat-pref-res-add',
+    values: prefs.preferredResolutions,
+    options: resChoices,
+    addLabel: '+ Add quality…',
+    formatChip: (r) => r,
+    formatOpt: (r) => r,
+    onSave: async (next) => {
+      await persistActiveCatalogServicePrefs({ ...prefs, preferredResolutions: next });
+      applyServicePrefsToEpisodes(getAllCatalogEpisodes(), { selectMode: 'keep' });
+      renderCatalogView();
+    },
+  });
+
+  renderOrderedChips({
+    listId: 'cat-pref-hosters',
+    addId: 'cat-pref-hoster-add',
+    values: prefs.preferredHosters,
+    options: hosterChoices,
+    addLabel: '+ Add hoster…',
+    withFavicon: true,
+    formatChip: (h) => h,
+    formatOpt: (h) => h,
+    onSave: async (next) => {
+      await persistActiveCatalogServicePrefs({ ...prefs, preferredHosters: next });
+      applyServicePrefsToEpisodes(getAllCatalogEpisodes(), { selectMode: 'keep' });
+      renderCatalogView();
+    },
+  });
+
+  const fillComboSel = (id, placeholder, list, fmt = (v) => v) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    const prev = el.value;
+    el.innerHTML = `<option value="">${placeholder}</option>`;
+    for (const item of list) {
+      const o = document.createElement('option');
+      o.value = item;
+      o.textContent = fmt(item);
+      if (item === prev) o.selected = true;
+      el.appendChild(o);
+    }
+  };
+  fillComboSel('cat-combo-lang', 'Any lang', activeCatalog.allLanguages?.length ? activeCatalog.allLanguages : ['deu', 'eng'], (c) => {
+    const l = LANGUAGES.find((x) => x.code === c);
+    return l ? `${l.flag} ${l.code.toUpperCase()}` : c.toUpperCase();
+  });
+  fillComboSel('cat-combo-res', 'Any quality', resChoices);
+  fillComboSel('cat-combo-hoster', 'Any hoster', hosterChoices);
+
+  const comboListEl = document.getElementById('cat-combo-list');
+  if (comboListEl) {
+    comboListEl.innerHTML = '';
+    if (prefs.comboRules.length === 0) {
+      const m = document.createElement('span');
+      m.className = 'muted';
+      m.style.fontSize = '11px';
+      m.textContent = 'No explicit combo rules — using decision priority order above.';
+      comboListEl.appendChild(m);
+    } else {
+      prefs.comboRules.forEach((rule, idx) => {
+        const pill = document.createElement('span');
+        pill.className = 'chip-pill';
+        const num = document.createElement('span');
+        num.className = 'chip-num';
+        num.textContent = `#${idx + 1}`;
+        pill.appendChild(num);
+        if (rule.hoster) {
+          const fav = createCatalogHosterFaviconEl(rule.hoster);
+          if (fav) pill.appendChild(fav);
+        }
+        const parts = [];
+        if (rule.language) {
+          const l = LANGUAGES.find((x) => x.code === rule.language);
+          parts.push(l ? `${l.flag} ${l.code.toUpperCase()}` : rule.language.toUpperCase());
+        }
+        if (rule.resolution) parts.push(rule.resolution);
+        if (rule.hoster) parts.push(rule.hoster);
+        pill.appendChild(document.createTextNode(parts.join(' · ')));
+
+        if (idx > 0) {
+          const up = document.createElement('button');
+          up.type = 'button';
+          up.className = 'chip-act';
+          up.textContent = '←';
+          up.title = 'Move rule earlier';
+          up.onclick = async () => {
+            const next = [...prefs.comboRules];
+            [next[idx - 1], next[idx]] = [next[idx], next[idx - 1]];
+            await persistActiveCatalogServicePrefs({ ...prefs, comboRules: next });
+            applyServicePrefsToEpisodes(getAllCatalogEpisodes(), { selectMode: 'keep' });
+            renderCatalogView();
+          };
+          pill.appendChild(up);
+        }
+        if (idx < prefs.comboRules.length - 1) {
+          const dn = document.createElement('button');
+          dn.type = 'button';
+          dn.className = 'chip-act';
+          dn.textContent = '→';
+          dn.title = 'Move rule later';
+          dn.onclick = async () => {
+            const next = [...prefs.comboRules];
+            [next[idx], next[idx + 1]] = [next[idx + 1], next[idx]];
+            await persistActiveCatalogServicePrefs({ ...prefs, comboRules: next });
+            applyServicePrefsToEpisodes(getAllCatalogEpisodes(), { selectMode: 'keep' });
+            renderCatalogView();
+          };
+          pill.appendChild(dn);
+        }
+        const rm = document.createElement('button');
+        rm.type = 'button';
+        rm.className = 'chip-act chip-rm';
+        rm.textContent = '×';
+        rm.onclick = async () => {
+          const next = prefs.comboRules.filter((_, i) => i !== idx);
+          await persistActiveCatalogServicePrefs({ ...prefs, comboRules: next });
+          applyServicePrefsToEpisodes(getAllCatalogEpisodes(), { selectMode: 'keep' });
+          renderCatalogView();
+        };
+        pill.appendChild(rm);
+        comboListEl.appendChild(pill);
+      });
+    }
+  }
+}
 
 function fmtDurationShort(sec) {
   const s = Math.max(0, Math.round(Number(sec) || 0));
@@ -319,6 +698,8 @@ function renderCatalogView() {
 
   const totalEps = activeCatalog?.totalEpisodes || 0;
   if (cntBadge) cntBadge.textContent = String(totalEps);
+
+  renderCatalogPrefsPanel();
 
   if (!activeCatalog || totalEps === 0) {
     header?.classList.add('hidden');
@@ -410,18 +791,21 @@ function renderCatalogView() {
   }
 
   const visible = getVisibleCatalogEpisodes();
+  const servicePrefs = getActiveCatalogServicePrefs();
   listEl.innerHTML = '';
   for (const ep of visible) {
+    const pick = pickPreferredEpisodeChoice(ep, servicePrefs);
     if (!catalogChoiceMap.has(ep.id)) {
-      const pick = pickPreferredEpisodeChoice(ep, userPreferences);
       catalogChoiceMap.set(ep.id, {
         language: pick.language,
         hosterId: pick.hoster?.id || '',
         resolution: pick.resolution,
+        matchedTier: pick.matchedTier,
+        matchedRuleIndex: pick.matchedRuleIndex,
+        reason: pick.reason,
       });
     }
     const choice = catalogChoiceMap.get(ep.id);
-    const pick = pickPreferredEpisodeChoice(ep, userPreferences);
 
     const row = document.createElement('div');
     row.className = 'cat-ep-row';
@@ -491,8 +875,14 @@ function renderCatalogView() {
     }
 
     if (pick.orderedHosters.length > 0) {
+      const hWrap = document.createElement('span');
+      hWrap.className = 'cat-hoster-wrap';
+      const curHoster = pick.orderedHosters.find((h) => h.id === choice.hosterId) || pick.orderedHosters[0];
+      const favEl = createCatalogHosterFaviconEl(curHoster);
+      if (favEl) hWrap.appendChild(favEl);
+
       const hSel = document.createElement('select');
-      hSel.title = 'Hoster / Source (ordered by preferences)';
+      hSel.title = choice.reason || 'Hoster / Source (ordered by service preferences)';
       for (const h of pick.orderedHosters) {
         const o = document.createElement('option');
         o.value = h.id;
@@ -506,9 +896,12 @@ function renderCatalogView() {
         const selH = pick.orderedHosters.find((h) => h.id === choice.hosterId);
         if (selH?.language) choice.language = selH.language;
         if (selH?.resolution) choice.resolution = selH.resolution;
+        choice.matchedTier = 'manual';
+        choice.reason = 'Manually selected source';
         renderCatalogView();
       };
-      selects.appendChild(hSel);
+      hWrap.appendChild(hSel);
+      selects.appendChild(hWrap);
     }
 
     if (ep.resolutions?.length > 0) {
@@ -527,6 +920,14 @@ function renderCatalogView() {
       selects.appendChild(rSel);
     }
     row.appendChild(selects);
+
+    if (choice.matchedTier === 'fallback') {
+      const fb = document.createElement('span');
+      fb.className = 'cat-fallback-badge';
+      fb.textContent = choice.matchedRuleIndex >= 0 ? `FALLBACK #${choice.matchedRuleIndex + 1}` : 'FALLBACK';
+      fb.title = choice.reason || 'Fallback source selected based on preference priority order';
+      row.appendChild(fb);
+    }
 
     const st = catalogStatusMap.get(ep.id);
     if (st) {
@@ -2174,6 +2575,7 @@ async function initLive() {
   if (pluginsRes?.ok) {
     installedPlugins = sanitizeUserPlugins(pluginsRes.plugins);
     enableBuiltinJsonLd = pluginsRes.enableBuiltinJsonLd !== false;
+    catalogPreferencesMap = sanitizeCatalogPreferencesMap(pluginsRes.catalogPreferences);
     populateCatalogPluginDropdown(state?.tab?.url || '');
     const catCnt = document.getElementById('catalog-count');
     if (catCnt && state?.matchingPlugins?.some((p) => !p.builtin)) {
@@ -2184,6 +2586,41 @@ async function initLive() {
     }
   }
 }
+
+document.getElementById('cat-prefs-toggle-btn')?.addEventListener('click', () => {
+  catalogPrefsExpanded = !catalogPrefsExpanded;
+  renderCatalogPrefsPanel();
+});
+
+document.getElementById('cat-combo-add-btn')?.addEventListener('click', async () => {
+  const language = document.getElementById('cat-combo-lang')?.value || '';
+  const resolution = document.getElementById('cat-combo-res')?.value || '';
+  const hoster = document.getElementById('cat-combo-hoster')?.value || '';
+  if (!language && !resolution && !hoster) return;
+  const prefs = getActiveCatalogServicePrefs();
+  await persistActiveCatalogServicePrefs({
+    ...prefs,
+    comboRules: [...prefs.comboRules, { language, resolution, hoster }],
+  });
+  applyServicePrefsToEpisodes(getAllCatalogEpisodes(), { selectMode: 'keep' });
+  renderCatalogView();
+});
+
+document.getElementById('cat-preselect-all-btn')?.addEventListener('click', () => {
+  const visible = getVisibleCatalogEpisodes();
+  const { exactCount, fallbackCount } = applyServicePrefsToEpisodes(visible, { selectMode: 'all' });
+  renderCatalogView();
+  const st = document.getElementById('cat-status');
+  if (st) st.textContent = `Selected ${visible.length} visible episode(s): ${exactCount} exact preference match(es), ${fallbackCount} fallback(s).`;
+});
+
+document.getElementById('cat-preselect-exact-btn')?.addEventListener('click', () => {
+  const visible = getVisibleCatalogEpisodes();
+  const { selectedIds, exactCount, fallbackCount } = applyServicePrefsToEpisodes(visible, { selectMode: 'exact' });
+  renderCatalogView();
+  const st = document.getElementById('cat-status');
+  if (st) st.textContent = `Selected ${selectedIds.length} exact match(es) (${fallbackCount} fallback episode(s) left unchecked).`;
+});
 
 document.getElementById('cat-scan-btn')?.addEventListener('click', () => {
   void scanCatalogPage();
@@ -2664,8 +3101,22 @@ if (api) {
     code: '',
   }];
   populateCatalogPluginDropdown('https://video.example.org/shows/northern-lights');
+  catalogPreferencesMap = {
+    'example-catalog': normalizeCatalogPreferences({
+      priorityOrder: ['language', 'resolution', 'hoster'],
+      preferredLanguages: ['deu', 'eng'],
+      preferredResolutions: ['1080p', '2160p', '720p'],
+      preferredHosters: ['StreamHub HLS', 'ArchiveCDN', 'Mirror MP4'],
+      comboRules: [
+        { language: 'deu', resolution: '1080p', hoster: 'StreamHub HLS' },
+        { language: 'deu', resolution: '1080p', hoster: 'ArchiveCDN' },
+        { language: 'deu', resolution: '720p', hoster: 'StreamHub HLS' },
+      ],
+    }),
+  };
   activeCatalogPlugin = DEMO_DATA.catalog.plugin;
   activeCatalog = DEMO_DATA.catalog.data;
+  applyServicePrefsToEpisodes(getAllCatalogEpisodes(), { selectMode: 'keep' });
   catalogSelectedIds.add('s1e1');
   catalogSelectedIds.add('s1e2');
   catalogSelectedIds.add('s1e3');

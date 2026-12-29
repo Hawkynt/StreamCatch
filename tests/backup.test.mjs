@@ -163,20 +163,37 @@ test('backup export/parse/merge/replace preserves and merges userPlugins cleanly
   const existingPlug = { id: 'local-p', name: 'Local', matches: ['*://a.example/*'], code: 'export default { name: "Local", matches: ["*://a.example/*"], discover() {} }' };
   const importedPlug = { id: 'imp-p', name: 'Imported', matches: ['*://b.example/*'], code: 'export default { name: "Imported", matches: ["*://b.example/*"], discover() {} }' };
   const payload = exportBackupPayload({
-    settings: { userPlugins: [importedPlug] },
+    settings: {
+      userPlugins: [importedPlug],
+      catalogPreferences: {
+        'imp-p': {
+          priorityOrder: ['language', 'hoster', 'resolution'],
+          preferredLanguages: ['deu', 'eng'],
+          preferredResolutions: ['1080p', '720p'],
+          preferredHosters: ['Hoster A'],
+          comboRules: [{ language: 'deu', resolution: '1080p', hoster: 'Hoster A' }],
+        },
+      },
+    },
     filterConfig: { global: DEFAULT_GLOBAL_FILTER, domains: {} },
   });
   const parsed = parseBackupPayload(JSON.stringify(payload));
   assert.equal(parsed.ok, true);
   assert.equal(parsed.summary.userPluginCount, 1);
+  assert.deepEqual(parsed.backup.settings.catalogPreferences['imp-p'].priorityOrder, ['language', 'hoster', 'resolution']);
 
   const merged = applyBackup({
-    currentSettings: { userPlugins: [existingPlug] },
+    currentSettings: {
+      userPlugins: [existingPlug],
+      catalogPreferences: { 'local-p': { priorityOrder: ['language', 'resolution', 'hoster'] } },
+    },
     currentFilterConfig: { global: DEFAULT_GLOBAL_FILTER, domains: {} },
     backup: parsed.backup,
     mode: 'merge',
   });
   assert.deepEqual(merged.settings.userPlugins.map((p) => p.id).sort(), ['imp-p', 'local-p']);
+  assert.ok(merged.settings.catalogPreferences['local-p']);
+  assert.ok(merged.settings.catalogPreferences['imp-p']);
 
   const replaced = applyBackup({
     currentSettings: { userPlugins: [existingPlug] },

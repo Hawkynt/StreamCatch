@@ -51,9 +51,12 @@ third-party cloud relays.
   languages. User plugins run inside an isolated null-origin sandbox (MV3 `"sandbox"` page on
   Chromium) with zero access to extension storage or APIs; a built-in pure-JS Schema.org JSON-LD
   provider works out of the box in all browsers. Pick seasons and tick multiple episodes in the
-  **Catalog** tab with preference-ordered hoster/language/resolution selectors and queue them
-  through StreamCatch's normal stream, metadata, and download pipeline. User plugins are included
-  automatically in portable Settings Backup & Import.
+  inline popup selector or full **Catalog** tab — complete with hoster favicons, country-flag
+  language badges, per-service ordered preference rules (re-orderable `Language / Quality / Hoster`
+  priority + explicit ordered `#1 → #N` fallback rules), one-click preselection (with automatic
+  fallback badges), and direct queueing through StreamCatch's normal stream, metadata, and download
+  pipeline. User plugins and per-service catalog preferences are included automatically in portable
+  Settings Backup & Import.
 - **Downloads Dashboard, hoster favicons & per-entry speed sparklines** — live KPI cards (Live
   Speed, Total Downloaded, Active / Paused, Completed / Failed), an aggregate throughput area chart,
   queue status bar, top-hoster volume/speed breakdown with hoster favicons, and an inline
@@ -293,7 +296,7 @@ All fields, rules and wire endpoints are specified in [docs/SPEC.md](docs/SPEC.m
 ## 🛠️ Building & Testing
 
 ```bash
-npm test                  # 79 node:test + 28 Python unittest cases (Node 22+, Python 3.9+, FFmpeg)
+npm test                  # 81 node:test + 28 Python unittest cases (Node 22+, Python 3.9+, FFmpeg)
 node tools/build.mjs      # dist/: unpacked Chromium & Firefox builds, CRX, ZIP, XPI, companion
 bash tools/screenshots.sh # regenerate all 9 screenshots/*.png via headless Firefox
 ```
