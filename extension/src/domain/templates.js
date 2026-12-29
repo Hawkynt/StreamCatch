@@ -1,5 +1,6 @@
 // Rich media template engine, field modifiers, Movie/Show presets, syntax tokenizer & autocomplete (spec §5).
 import { sanitizeFilename, normalizeVideoCodec, normalizeAudioCodec, normalizeChannels } from './naming.js';
+import { normalizeIso639 } from './languages.js';
 
 export const NUMERIC_FIELDS = Object.freeze(new Set(['year', 'season', 'episode', 'width', 'height', 'fps']));
 export const LOCALIZABLE_TEXT_FIELDS = Object.freeze(new Set(['name', 'showname', 'show', 'episodename', 'title']));
@@ -689,4 +690,230 @@ export function getAutocompleteTokens(text = '', cursorPos = text.length, sample
 export function resolvePresetById(presetId, userPresets = []) {
   const all = [...BUILTIN_TEMPLATE_PRESETS, ...(Array.isArray(userPresets) ? userPresets : [])];
   return all.find((p) => p.id === presetId) || BUILTIN_TEMPLATE_PRESETS[0];
+}
+
+function cleanTrackLang(raw) {
+  const norm = normalizeIso639(raw || '');
+  return norm && norm !== 'und' ? norm : '';
+}
+
+function isGenericStreamTitle(raw) {
+  const s = String(raw || '').trim().toLowerCase();
+  return !s || /^(?:default|main|primary|sound|audio(?:\s*\d+)?|track(?:\s*\d+)?|stream(?:\s*\d+)?|subtitle(?:\s*\d+)?|sub(?:\s*\d+)?|und|unknown)$/.test(s);
+}
+
+function buildLocalizedItemTitle(isShow, lang, metaCtx) {
+  if (!metaCtx) return '';
+  const l = cleanTrackLang(lang);
+  if (isShow) {
+    const ep = l
+      ? renderTemplate(`{episodename:${l}}`, metaCtx, { forFilename: false })
+      : renderTemplate('{episodename}', metaCtx, { forFilename: false });
+    if (ep) return ep;
+    const showPart = l
+      ? renderTemplate(`{showname:${l}} - S{season:00}E{episode:00}`, metaCtx, { forFilename: false })
+      : renderTemplate('{showname} - S{season:00}E{episode:00}', metaCtx, { forFilename: false });
+    return showPart;
+  }
+  return l
+    ? renderTemplate(`{name:${l}}`, metaCtx, { forFilename: false })
+    : renderTemplate('{name}', metaCtx, { forFilename: false });
+}
+
+export function resolveStreamMetadataPlan({
+  resolvedMeta = null,
+  preset = null,
+  domainRule = null,
+  settings = {},
+  audioTracks = [],
+  subtitleTracks = [],
+  fallbackFilename = 'stream',
+  container = 'mkv',
+  mediaInfo = null,
+  domain = '',
+  resolution = '',
+  vcodec = '',
+  acodec = '',
+  channels = '',
+} = {}) {
+  const metaCtx = {
+    ...(resolvedMeta || { name: fallbackFilename, showname: fallbackFilename, title: fallbackFilename }),
+    domain: domain || resolvedMeta?.domain || '',
+    container: container || 'mkv',
+    resolution,
+    vcodec,
+    acodec,
+    channels,
+    mediaInfo: mediaInfo || null,
+  };
+  const isShow = metaCtx.kind === 'show'
+    || (metaCtx.kind !== 'movie' && metaCtx.season !== null && metaCtx.season !== undefined && metaCtx.season !== '');
+  const kind = isShow ? 'show' : 'movie';
+  const branch = preset && preset[kind] ? preset[kind] : null;
+  const hasRealMeta = Boolean(
+    resolvedMeta && (
+      resolvedMeta.episodename
+      || resolvedMeta.showname
+      || resolvedMeta.name
+      || Object.keys(resolvedMeta.titles || {}).length > 0
+      || Object.keys(resolvedMeta.episodeTitles || {}).length > 0
+    ),
+  );
+
+  const domAudDefaults = Array.isArray(domainRule?.defaultAudioLanguages) ? domainRule.defaultAudioLanguages : [];
+  const domSubDefaults = Array.isArray(domainRule?.defaultSubtitleLanguages) ? domainRule.defaultSubtitleLanguages : [];
+  const setAudDefaults = Array.isArray(settings?.defaultAudioLanguages) ? settings.defaultAudioLanguages : [];
+  const setSubDefaults = Array.isArray(settings?.defaultSubtitleLanguages) ? settings.defaultSubtitleLanguages : [];
+  const prefAud = (Array.isArray(domainRule?.preferredAudioLanguages) && domainRule.preferredAudioLanguages.length > 0)
+    ? domainRule.preferredAudioLanguages
+    : (settings?.preferences?.preferredAudioLanguages || []);
+
+  // Video stream language precedence: domain default video -> preset -> global default video -> domain audio #1 -> global audio #1
+  const videoLanguage = cleanTrackLang(domainRule?.defaultVideoLanguage)
+    || cleanTrackLang(branch?.videoLanguage)
+    || cleanTrackLang(settings?.defaultVideoLanguage)
+    || cleanTrackLang(domAudDefaults[0])
+    || cleanTrackLang(setAudDefaults[0])
+    || '';
+
+  // Filename resolution
+  let filename = fallbackFilename;
+  if (domainRule?.filenameTemplate) {
+    const fn = renderTemplate(domainRule.filenameTemplate, metaCtx, { forFilename: true });
+    if (fn) filename = fn;
+  } else if (branch?.filename) {
+    const fn = renderTemplate(branch.filename, metaCtx, { forFilename: true });
+    if (fn) filename = fn;
+  }
+
+  const primaryLang = cleanTrackLang(domAudDefaults[0])
+    || videoLanguage
+    || cleanTrackLang(branch?.audioRules?.[0]?.language)
+    || cleanTrackLang(audioTracks[0]?.language)
+    || cleanTrackLang(setAudDefaults[0])
+    || '';
+
+  // Container title
+  let containerTitle = filename;
+  if (branch?.containerTitle) {
+    const ct = renderTemplate(branch.containerTitle, metaCtx, { forFilename: false });
+    if (ct) containerTitle = ct;
+  } else if (hasRealMeta) {
+    if (isShow) {
+      const showLoc = primaryLang ? `{showname:${primaryLang}}` : '{showname}';
+      const epLoc = primaryLang ? `{episodename:${primaryLang}}` : '{episodename}';
+      const ct = renderTemplate(`${showLoc} - S{season:00}E{episode:00} - ${epLoc}`, metaCtx, { forFilename: false });
+      if (ct) containerTitle = ct;
+    } else {
+      const nameLoc = primaryLang ? `{name:${primaryLang}}` : '{name}';
+      const ct = renderTemplate(`${nameLoc} ({year:0000})`, metaCtx, { forFilename: false });
+      if (ct) containerTitle = ct;
+    }
+  }
+
+  // Video stream title
+  let videoTitle = settings?.defaultVideoTitle ?? '';
+  if (branch?.videoTitle) {
+    videoTitle = renderTemplate(branch.videoTitle, metaCtx, { forFilename: false });
+  } else if (!videoTitle && hasRealMeta) {
+    if (isShow) {
+      const showLoc = videoLanguage ? `{showname:${videoLanguage}}` : '{showname}';
+      videoTitle = renderTemplate(`${showLoc} - S{season:00}E{episode:00}`, metaCtx, { forFilename: false });
+    } else {
+      videoTitle = buildLocalizedItemTitle(false, videoLanguage, metaCtx);
+    }
+  }
+
+  // Audio tracks (separate HLS/DASH audio tracks)
+  const aRules = Array.isArray(branch?.audioRules) ? branch.audioRules : [];
+  const finalAudio = (Array.isArray(audioTracks) ? audioTracks : []).map((t, idx) => {
+    const domLang = cleanTrackLang(domAudDefaults[idx]);
+    const presetRule = aRules[idx] || null;
+    const presetLang = cleanTrackLang(presetRule?.language);
+    const manifestLang = cleanTrackLang(t?.language);
+    const effectiveLang = domLang
+      || presetLang
+      || manifestLang
+      || cleanTrackLang(setAudDefaults[idx])
+      || cleanTrackLang(prefAud[idx])
+      || '';
+
+    const domOverrodePresetLang = Boolean(domLang && presetLang && domLang !== presetLang);
+    let title = '';
+    if (presetRule?.title && !domOverrodePresetLang) {
+      title = renderTemplate(presetRule.title, metaCtx, { forFilename: false });
+    } else if (hasRealMeta) {
+      title = buildLocalizedItemTitle(isShow, effectiveLang, metaCtx);
+    }
+    if (!title) {
+      const existing = t?.title || t?.name || '';
+      title = isGenericStreamTitle(existing) ? '' : existing;
+    }
+    return {
+      ...t,
+      language: effectiveLang,
+      title,
+    };
+  });
+
+  // Muxed audio inside video stream (when there are no separate audio tracks)
+  let videoAudioLanguage = '';
+  let videoAudioTitle;
+  if (finalAudio.length === 0) {
+    const domLang0 = cleanTrackLang(domAudDefaults[0]);
+    const presetRule0 = aRules[0] || null;
+    const presetLang0 = cleanTrackLang(presetRule0?.language);
+    videoAudioLanguage = domLang0
+      || presetLang0
+      || cleanTrackLang(setAudDefaults[0])
+      || cleanTrackLang(prefAud[0])
+      || videoLanguage
+      || '';
+    const domOverrodePresetLang = Boolean(domLang0 && presetLang0 && domLang0 !== presetLang0);
+    if (presetRule0?.title && !domOverrodePresetLang) {
+      videoAudioTitle = renderTemplate(presetRule0.title, metaCtx, { forFilename: false });
+    } else if (hasRealMeta) {
+      videoAudioTitle = buildLocalizedItemTitle(isShow, videoAudioLanguage, metaCtx);
+    }
+  }
+
+  // Subtitle tracks
+  const sRules = Array.isArray(branch?.subtitleRules) ? branch.subtitleRules : [];
+  const finalSubs = (Array.isArray(subtitleTracks) ? subtitleTracks : []).map((t, idx) => {
+    const domLang = cleanTrackLang(domSubDefaults[idx]);
+    const presetRule = sRules[idx] || null;
+    const presetLang = cleanTrackLang(presetRule?.language);
+    const manifestLang = cleanTrackLang(t?.language);
+    const effectiveLang = domLang
+      || presetLang
+      || manifestLang
+      || cleanTrackLang(setSubDefaults[idx])
+      || '';
+    const domOverrodePresetLang = Boolean(domLang && presetLang && domLang !== presetLang);
+    let title = '';
+    if (presetRule?.title && !domOverrodePresetLang) {
+      title = renderTemplate(presetRule.title, metaCtx, { forFilename: false });
+    } else if (hasRealMeta && isGenericStreamTitle(t?.title || t?.name)) {
+      title = buildLocalizedItemTitle(isShow, effectiveLang, metaCtx);
+    } else {
+      title = t?.title || t?.name || '';
+    }
+    return {
+      ...t,
+      language: effectiveLang,
+      title,
+    };
+  });
+
+  return {
+    kind,
+    filename,
+    containerTitle,
+    videoTitle,
+    videoLanguage,
+    videoAudioLanguage,
+    videoAudioTitle,
+    audioTracks: finalAudio,
+    subtitleTracks: finalSubs,
+  };
 }

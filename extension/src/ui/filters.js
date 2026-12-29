@@ -65,6 +65,8 @@ let prefs = {
   stripMetadata: true,
   embedSourceUrl: true,
   defaultVideoTitle: '',
+  defaultVideoLanguage: '',
+  defaultAudioLanguages: [],
   defaultMetadataComment: '',
   defaultThumbnailMode: 'none',
   defaultThumbnailSaveSidecar: false,
@@ -594,6 +596,8 @@ function loadDomainRuleIntoForm(pattern, rule = {}, bannerMsg = '') {
   document.getElementById('d-min-channels').value = rule.minAudioChannels ? String(rule.minAudioChannels) : '';
   document.getElementById('d-pref-res').value = (rule.preferredResolutions || []).join(', ');
   document.getElementById('d-pref-audio').value = (rule.preferredAudioLanguages || []).join(', ');
+  populateLangSelect(document.getElementById('d-default-video-lang'), rule.defaultVideoLanguage || '');
+  document.getElementById('d-default-audio-langs').value = (rule.defaultAudioLanguages || []).join(', ');
 
   const allowed = new Set(Array.isArray(rule.allowedTypes) ? rule.allowedTypes : []);
   for (const cb of document.querySelectorAll('#d-types input[type="checkbox"]')) {
@@ -744,6 +748,8 @@ function renderAll() {
   document.getElementById('pref-embed-url').checked = prefs.embedSourceUrl !== false;
   document.getElementById('pref-video-title').value = prefs.defaultVideoTitle || '';
   document.getElementById('pref-meta-comment').value = prefs.defaultMetadataComment || '';
+  populateLangSelect(document.getElementById('pref-default-video-lang'), prefs.defaultVideoLanguage || '');
+  document.getElementById('pref-default-audio-langs').value = (prefs.defaultAudioLanguages || []).join(', ');
   document.getElementById('pref-thumb-mode').value = prefs.defaultThumbnailMode || 'none';
   document.getElementById('pref-thumb-sidecar').checked = Boolean(prefs.defaultThumbnailSaveSidecar);
   document.getElementById('pref-meta-lookup').checked = prefs.enableMetadataLookup !== false;
@@ -946,6 +952,10 @@ document.getElementById('save-domain-btn').addEventListener('click', async () =>
   if (dRes.length > 0) rule.preferredResolutions = dRes;
   const dAud = document.getElementById('d-pref-audio').value.split(',').map((s) => s.trim()).filter(Boolean);
   if (dAud.length > 0) rule.preferredAudioLanguages = dAud;
+  const dDefVLang = document.getElementById('d-default-video-lang').value.trim();
+  if (dDefVLang) rule.defaultVideoLanguage = dDefVLang;
+  const dDefALangs = document.getElementById('d-default-audio-langs').value.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
+  if (dDefALangs.length > 0) rule.defaultAudioLanguages = dDefALangs;
   const dPreset = document.getElementById('d-preset').value;
   if (dPreset) rule.templatePresetId = dPreset;
   const dFnTpl = document.getElementById('d-filename-tpl').value.trim();
@@ -1125,6 +1135,8 @@ document.getElementById('save-prefs').addEventListener('click', async () => {
     stripMetadata: document.getElementById('pref-strip-meta').checked,
     embedSourceUrl: document.getElementById('pref-embed-url').checked,
     defaultVideoTitle: document.getElementById('pref-video-title').value.trim(),
+    defaultVideoLanguage: document.getElementById('pref-default-video-lang').value.trim(),
+    defaultAudioLanguages: splitList('pref-default-audio-langs').map((s) => s.toLowerCase()),
     defaultMetadataComment: document.getElementById('pref-meta-comment').value.trim(),
     defaultThumbnailMode: document.getElementById('pref-thumb-mode').value || 'none',
     defaultThumbnailSaveSidecar: document.getElementById('pref-thumb-sidecar').checked,
@@ -1148,6 +1160,8 @@ document.getElementById('save-prefs').addEventListener('click', async () => {
         stripMetadata: prefs.stripMetadata,
         embedSourceUrl: prefs.embedSourceUrl,
         defaultVideoTitle: prefs.defaultVideoTitle,
+        defaultVideoLanguage: prefs.defaultVideoLanguage,
+        defaultAudioLanguages: prefs.defaultAudioLanguages,
         defaultMetadataComment: prefs.defaultMetadataComment,
         defaultThumbnailMode: prefs.defaultThumbnailMode,
         defaultThumbnailSaveSidecar: prefs.defaultThumbnailSaveSidecar,
@@ -1191,6 +1205,8 @@ function normalizeLoadedSettings(s) {
     stripMetadata: s.stripMetadata !== false,
     embedSourceUrl: s.embedSourceUrl !== false,
     defaultVideoTitle: s.defaultVideoTitle || '',
+    defaultVideoLanguage: s.defaultVideoLanguage || '',
+    defaultAudioLanguages: Array.isArray(s.defaultAudioLanguages) ? s.defaultAudioLanguages : [],
     defaultMetadataComment: s.defaultMetadataComment || '',
     defaultThumbnailMode: s.defaultThumbnailMode || 'none',
     defaultThumbnailSaveSidecar: Boolean(s.defaultThumbnailSaveSidecar),
@@ -1409,6 +1425,8 @@ if (api) {
         stripMetadata: tRes.settings.stripMetadata !== false,
         embedSourceUrl: tRes.settings.embedSourceUrl !== false,
         defaultVideoTitle: tRes.settings.defaultVideoTitle || '',
+        defaultVideoLanguage: tRes.settings.defaultVideoLanguage || '',
+        defaultAudioLanguages: Array.isArray(tRes.settings.defaultAudioLanguages) ? tRes.settings.defaultAudioLanguages : [],
         defaultMetadataComment: tRes.settings.defaultMetadataComment || '',
         defaultThumbnailMode: tRes.settings.defaultThumbnailMode || 'none',
         defaultThumbnailSaveSidecar: Boolean(tRes.settings.defaultThumbnailSaveSidecar),

@@ -1678,11 +1678,43 @@ def _http_get_json(url: str, timeout: float = 4.0) -> Optional[Any]:
         return None
 
 
-def _clean_lookup_query(raw_title: str) -> Tuple[str, Optional[int], Optional[int], Optional[int], str]:
+def _looks_like_site_brand(segment: str, host_stem: str = "") -> bool:
+    seg = str(segment or "").strip()
+    if not seg:
+        return True
+    low = seg.lower()
+    if host_stem and len(host_stem) >= 3 and host_stem in re.sub(r"[^a-z0-9]", "", low):
+        return True
+    if re.search(r"(?:\(\s*[a-z0-9-]+\.[a-z]{2,4}\s*\)?|\b[a-z0-9-]+\.(?:com|org|net|io|tv|to|de|cc|me|ac|gg|xyz|stream)\b)", low):
+        return True
+    if re.match(r"^(?:watch|stream|online|hd|free|kostenlos|deutsch|german|english|youtube|vimeo|twitch|dailymotion)\b", low):
+        return True
+    return False
+
+
+def _clean_lookup_query(raw_title: str, page_url: str = "") -> Tuple[str, Optional[int], Optional[int], Optional[int], str]:
     s = str(raw_title or "").strip()
     s = re.sub(r"^\[[^\]]+\]\s*", "", s)
-    # Strip trailing site suffix
-    s = re.sub(r"\s+[-|—–]\s+(?:watch|stream|online|hd|free).*$", "", s, flags=re.I).strip()
+    host_stem = ""
+    if page_url:
+        try:
+            host = (urllib.parse.urlsplit(page_url).hostname or "").lower()
+            host = re.sub(r"^www\.", "", host)
+            host_stem = re.sub(r"[^a-z0-9]", "", host.split(".")[0]) if host else ""
+        except Exception:
+            host_stem = ""
+
+    # Strip trailing site brand / domain suffixes separated by standard title delimiters
+    for _ in range(3):
+        m_sep = re.search(r"^(.*)\s+(?:-|\||—|–|::|·)\s+(.+)$", s)
+        if not m_sep:
+            break
+        left, right = m_sep.group(1).strip(), m_sep.group(2).strip()
+        if left and _looks_like_site_brand(right, host_stem):
+            s = left
+            continue
+        break
+
     year: Optional[int] = None
     ym = re.search(r"[\(\[\s]((?:19|20)\d{2})[\)\]\s]?", s)
     if ym:
@@ -1702,7 +1734,8 @@ def _clean_lookup_query(raw_title: str) -> Tuple[str, Optional[int], Optional[in
         show_part = s[:m.start()].strip(" -–—:|.")
         rest = s[m.end():].strip(" -–—:|.")
         rest = re.sub(r"\b(?:2160p|1080p|720p|480p|web-?dl|webrip|bluray|hdtv|x264|x265|hevc|av1|aac|ddp[\d.]+).*$", "", rest, flags=re.I).strip(" ()[]-–—")
-        ep_title = rest
+        if rest and not _looks_like_site_brand(rest, host_stem):
+            ep_title = rest
     else:
         if ym:
             show_part = s[:ym.start()].strip(" -–—:|.")
@@ -1711,13 +1744,28 @@ def _clean_lookup_query(raw_title: str) -> Tuple[str, Optional[int], Optional[in
     return show_part or s, year, season, episode, ep_title
 
 
+def _fetch_wikidata_labels(qid_wd: str) -> Dict[str, str]:
+    wd_ent = _http_get_json(
+        f"https://www.wikidata.org/w/api.php?action=wbgetentities&ids={urllib.parse.quote(qid_wd)}&props=labels&languages=de|en|fr|es|ja|it&format=json"
+    )
+    labels = (((wd_ent or {}).get("entities") or {}).get(qid_wd) or {}).get("labels") or {}
+    lang_map = {"de": ("ger", "deu"), "en": ("eng",), "fr": ("fra",), "es": ("spa",), "ja": ("jpn",), "it": ("ita",)}
+    out: Dict[str, str] = {}
+    for w_lang, codes in lang_map.items():
+        val = (labels.get(w_lang) or {}).get("value")
+        if val:
+            for c in codes:
+                out[c] = str(val)
+    return out
+
+
 def lookup_media_metadata(payload: Dict[str, Any]) -> Dict[str, Any]:
     raw_title = str(payload.get("title") or "").strip()
     page_url = str(payload.get("pageUrl") or "").strip()
     media_type_req = str(payload.get("mediaType") or "auto").strip().lower()
     online = payload.get("online", True) is not False
 
-    clean_name, parsed_year, parsed_season, parsed_episode, parsed_ep_title = _clean_lookup_query(raw_title)
+    clean_name, parsed_year, parsed_season, parsed_episode, parsed_ep_title = _clean_lookup_query(raw_title, page_url=page_url)
 
     # URL fallback for season/episode
     if parsed_season is None and page_url:
@@ -1758,6 +1806,8 @@ def lookup_media_metadata(payload: Dict[str, Any]) -> Dict[str, Any]:
                     showname = str(tv["name"])
                     name = showname
                     titles["eng"] = showname
+                    titles.setdefault("ger", showname)
+                    titles.setdefault("deu", showname)
                     if not year and tv.get("premiered"):
                         try:
                             year = int(str(tv["premiered"])[:4])
@@ -1771,14 +1821,13 @@ def lookup_media_metadata(payload: Dict[str, Any]) -> Dict[str, Any]:
                         ep_hit = next((e for e in eps if e.get("season") == season and e.get("number") == episode), None)
                         if ep_hit and ep_hit.get("name"):
                             episodename = str(ep_hit["name"])
-                            episode_titles["eng"] = episodename
-                            episode_titles.setdefault("ger", episodename)
-                            episode_titles.setdefault("deu", episodename)
+                            # Replace any unverified tab-title text with the authoritative TVmaze title
+                            episode_titles = {"eng": episodename, "ger": episodename, "deu": episodename}
                     source = "tvmaze"
 
         # 2) IMDb public suggestion JSON for movies/shows, IMDb ID, year & poster
         slug = re.sub(r"[^a-z0-9]+", "_", clean_name.lower()).strip("_")
-        if slug:
+        if slug and (not imdb_id or not poster_url or source == "local"):
             imdb_data = _http_get_json(f"https://v3.sg.media-imdb.com/suggestion/{slug[0]}/{urllib.parse.quote(slug)}.json")
             items = (imdb_data or {}).get("d") if isinstance(imdb_data, dict) else None
             if isinstance(items, list):
@@ -1796,7 +1845,8 @@ def lookup_media_metadata(payload: Dict[str, Any]) -> Dict[str, Any]:
                     if best is None:
                         best = it
                 if best:
-                    imdb_id = str(best.get("id") or imdb_id)
+                    if not imdb_id:
+                        imdb_id = str(best.get("id") or "")
                     if best.get("l") and source == "local":
                         name = str(best["l"])
                         showname = name
@@ -1814,7 +1864,7 @@ def lookup_media_metadata(payload: Dict[str, Any]) -> Dict[str, Any]:
                     if source == "local":
                         source = "imdb"
 
-        # 3) Wikidata public API for multilingual localized titles (German, English, French, Spanish, Japanese)
+        # 3) Wikidata public API for multilingual localized show/movie titles
         if name:
             wd_q = imdb_id or name
             wd_search = _http_get_json(
@@ -1824,18 +1874,33 @@ def lookup_media_metadata(payload: Dict[str, Any]) -> Dict[str, Any]:
             if isinstance(wd_hits, list) and wd_hits:
                 qid_wd = wd_hits[0].get("id")
                 if qid_wd:
-                    wd_ent = _http_get_json(
-                        f"https://www.wikidata.org/w/api.php?action=wbgetentities&ids={urllib.parse.quote(qid_wd)}&props=labels&languages=de|en|fr|es|ja|it&format=json"
-                    )
-                    labels = (((wd_ent or {}).get("entities") or {}).get(qid_wd) or {}).get("labels") or {}
-                    lang_map = {"de": ("ger", "deu"), "en": ("eng",), "fr": ("fra",), "es": ("spa",), "ja": ("jpn",), "it": ("ita",)}
-                    for w_lang, codes in lang_map.items():
-                        val = (labels.get(w_lang) or {}).get("value")
-                        if val:
-                            for c in codes:
-                                titles[c] = str(val)
-                    if source == "local":
+                    localized = _fetch_wikidata_labels(qid_wd)
+                    titles.update(localized)
+                    if source == "local" and localized:
                         source = "wikidata"
+
+        # 4) Wikidata localized episode title lookup (German, French, Spanish, Japanese, Italian, English)
+        if kind == "show" and episodename and showname:
+            ep_qid = None
+            show_low = showname.lower()
+            for q_ep in (f"{episodename} {showname}", episodename):
+                wd_ep_s = _http_get_json(
+                    f"https://www.wikidata.org/w/api.php?action=wbsearchentities&search={urllib.parse.quote(q_ep)}&language=en&format=json&limit=5"
+                )
+                hits = (wd_ep_s or {}).get("search") if isinstance(wd_ep_s, dict) else None
+                if isinstance(hits, list):
+                    for h in hits:
+                        desc = str(h.get("description") or "").lower()
+                        lbl = str(h.get("label") or "").lower()
+                        if ("episode" in desc or "folge" in desc) and (show_low in desc or lbl == episodename.lower()):
+                            ep_qid = h.get("id")
+                            break
+                if ep_qid:
+                    break
+            if ep_qid:
+                ep_loc = _fetch_wikidata_labels(ep_qid)
+                if ep_loc:
+                    episode_titles.update(ep_loc)
 
     return {
         "ok": True,

@@ -5,6 +5,7 @@ import {
   BUILTIN_TEMPLATE_PRESETS,
   renderTemplate,
   applyMediaPreset,
+  resolveStreamMetadataPlan,
   tokenizeTemplate,
   getAutocompleteTokens,
 } from '../extension/src/domain/templates.js';
@@ -175,4 +176,88 @@ test('renderTemplate supports numeric :0000 formats and text :lang, :len, and :l
   const acTextLen = getAutocompleteTokens('{name:us,', '{name:us,'.length, ctx);
   assert.ok(acTextLen.active);
   assert.ok(acTextLen.items.some((i) => i.token === '{name:us,15}' && i.example === 'Die Hard with…'));
+});
+
+test('resolveStreamMetadataPlan sets domain default audio/video languages and localized episode/movie stream titles automatically', () => {
+  const dexterMeta = {
+    ok: true,
+    kind: 'show',
+    name: 'Dexter',
+    showname: 'Dexter',
+    year: 2006,
+    season: 4,
+    episode: 1,
+    episodename: 'Living the Dream',
+    titles: { eng: 'Dexter', ger: 'Dexter', deu: 'Dexter' },
+    episodeTitles: { eng: 'Living the Dream', ger: 'Ein Traum wird wahr', deu: 'Ein Traum wird wahr' },
+    source: 'tvmaze',
+  };
+
+  // Even with NO preset selected, domain default languages force Audio #1 = deu & Video = deu,
+  // and set Audio #1 stream title to the German episode title (replacing generic "default")!
+  const plan = resolveStreamMetadataPlan({
+    resolvedMeta: dexterMeta,
+    preset: null,
+    domainRule: {
+      defaultVideoLanguage: 'deu',
+      defaultAudioLanguages: ['deu', 'eng'],
+    },
+    settings: {},
+    audioTracks: [
+      { index: 0, name: 'default', language: '', title: 'default' },
+      { index: 1, name: 'track 2', language: '', title: '' },
+    ],
+    subtitleTracks: [],
+    fallbackFilename: 'Dexter S04E01',
+    container: 'mkv',
+  });
+
+  assert.equal(plan.videoLanguage, 'deu');
+  assert.equal(plan.videoTitle, 'Dexter - S04E01');
+  assert.equal(plan.containerTitle, 'Dexter - S04E01 - Ein Traum wird wahr');
+  assert.equal(plan.audioTracks[0].language, 'deu');
+  assert.equal(plan.audioTracks[0].title, 'Ein Traum wird wahr');
+  assert.equal(plan.audioTracks[1].language, 'eng');
+  assert.equal(plan.audioTracks[1].title, 'Living the Dream');
+
+  // Muxed-audio stream (no separate audioTracks) sets videoAudioLanguage & videoAudioTitle from domain language
+  const muxedPlan = resolveStreamMetadataPlan({
+    resolvedMeta: {
+      ok: true,
+      kind: 'movie',
+      name: 'Die Hard',
+      year: 1988,
+      titles: { eng: 'Die Hard', ger: 'Stirb langsam', deu: 'Stirb langsam' },
+    },
+    preset: null,
+    domainRule: { defaultAudioLanguages: ['deu'] },
+    settings: {},
+    audioTracks: [],
+    subtitleTracks: [],
+    fallbackFilename: 'Die Hard',
+    container: 'mkv',
+  });
+  assert.equal(muxedPlan.videoLanguage, 'deu');
+  assert.equal(muxedPlan.videoAudioLanguage, 'deu');
+  assert.equal(muxedPlan.videoAudioTitle, 'Stirb langsam');
+  assert.equal(muxedPlan.videoTitle, 'Stirb langsam');
+  assert.equal(muxedPlan.containerTitle, 'Stirb langsam (1988)');
+
+  // Domain default language overrides an untagged/generic preset or manifest language and renders title in that language
+  const enDomainPlan = resolveStreamMetadataPlan({
+    resolvedMeta: dexterMeta,
+    preset: BUILTIN_TEMPLATE_PRESETS.find((p) => p.id === 'bilingual-de-en'),
+    domainRule: {
+      defaultVideoLanguage: 'eng',
+      defaultAudioLanguages: ['eng'],
+    },
+    settings: {},
+    audioTracks: [{ index: 0, name: 'default', language: 'und', title: 'default' }],
+    subtitleTracks: [],
+    fallbackFilename: 'Dexter S04E01',
+    container: 'mkv',
+  });
+  assert.equal(enDomainPlan.videoLanguage, 'eng');
+  assert.equal(enDomainPlan.audioTracks[0].language, 'eng');
+  assert.equal(enDomainPlan.audioTracks[0].title, 'Living the Dream');
 });

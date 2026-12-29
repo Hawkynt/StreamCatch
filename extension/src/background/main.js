@@ -10,7 +10,7 @@ import {
   filterRequiresInternalProbe,
 } from '../domain/filters.js';
 import { deriveFilename, selectFilenameContext, samePageUrl } from '../domain/naming.js';
-import { resolvePresetById, applyMediaPreset } from '../domain/templates.js';
+import { resolvePresetById, applyMediaPreset, resolveStreamMetadataPlan } from '../domain/templates.js';
 import { exportBackupPayload, parseBackupPayload, applyBackup } from '../domain/backup.js';
 import { DEFAULT_PREFERENCES, pickPreferredVariant, pickPreferredTracks } from '../domain/preferences.js';
 import { computeBadgeState, isDocumentNavigation, claimedUrlSetFromJobs, excludeClaimedStreams } from '../domain/badge.js';
@@ -32,6 +32,9 @@ const DEFAULT_SETTINGS = {
   useExtractor: true,
   stripMetadata: true,
   defaultVideoTitle: '',
+  defaultVideoLanguage: '',
+  defaultAudioLanguages: [],
+  defaultSubtitleLanguages: [],
   embedSourceUrl: true,
   defaultMetadataComment: '',
   defaultThumbnailMode: 'none',
@@ -663,14 +666,7 @@ async function maybeAutoDownload(tabId, normUrl) {
       template: effective.filenameTemplate || settings.filenameTemplate,
     });
 
-    let containerTitle = filename;
-    let videoTitle = settings.defaultVideoTitle ?? '';
-    let videoLanguage = '';
-    let videoAudioLanguage = '';
-    let videoAudioTitle;
     let resolvedThumbUrl = finalCtx.pageMeta?.thumbnailUrl || '';
-    let finalAudio = pickedAudio;
-    let finalSubs = pickedSubs;
     let resolvedMeta = null;
 
     const activePresetId = effective.templatePresetId || settings.defaultPresetId || '';
@@ -690,41 +686,32 @@ async function maybeAutoDownload(tabId, normUrl) {
       }
     }
 
-    if (activePresetId) {
-      const preset = resolvePresetById(activePresetId, settings.userPresets || []);
-      const applied = applyMediaPreset(preset, {
-        ...(resolvedMeta || { name: filename, showname: filename, title: filename }),
-        domain: finalCtx.domain || host,
-        container,
-        resolution: best?.height ? `${best.height}p` : '',
-        vcodec: best?.codecs || candidate.mediaInfo?.vcodec || '',
-        acodec: pickedAudio[0]?.codec || candidate.mediaInfo?.acodec || '',
-        channels: pickedAudio[0]?.channels || candidate.mediaInfo?.channels || '',
-        mediaInfo: candidate.mediaInfo || null,
-      }, { audioCount: pickedAudio.length || 1, subtitleCount: pickedSubs.length });
-      if (applied.filename) filename = applied.filename;
-      containerTitle = applied.containerTitle || filename;
-      videoTitle = applied.videoTitle;
-      videoLanguage = applied.videoLanguage || '';
-      if (resolvedMeta?.posterUrl && !resolvedThumbUrl) resolvedThumbUrl = resolvedMeta.posterUrl;
-      if (pickedAudio.length > 0) {
-        finalAudio = pickedAudio.map((t, idx) => ({
-          ...t,
-          language: applied.audioTracks[idx]?.language || t.language || '',
-          title: applied.audioTracks[idx]?.title || t.title || t.name || '',
-        }));
-      } else if (applied.audioTracks[0]) {
-        videoAudioLanguage = applied.audioTracks[0].language || '';
-        videoAudioTitle = applied.audioTracks[0].title || '';
-      }
-      if (pickedSubs.length > 0) {
-        finalSubs = pickedSubs.map((t, idx) => ({
-          ...t,
-          language: applied.subtitleTracks[idx]?.language || t.language || '',
-          title: applied.subtitleTracks[idx]?.title || t.title || t.name || '',
-        }));
-      }
-    }
+    const activePreset = activePresetId ? resolvePresetById(activePresetId, settings.userPresets || []) : null;
+    const plan = resolveStreamMetadataPlan({
+      resolvedMeta,
+      preset: activePreset,
+      domainRule: effective,
+      settings,
+      audioTracks: pickedAudio,
+      subtitleTracks: pickedSubs,
+      fallbackFilename: filename,
+      container,
+      mediaInfo: candidate.mediaInfo || null,
+      domain: finalCtx.domain || host,
+      resolution: best?.height ? `${best.height}p` : '',
+      vcodec: best?.codecs || candidate.mediaInfo?.vcodec || '',
+      acodec: pickedAudio[0]?.codec || candidate.mediaInfo?.acodec || '',
+      channels: pickedAudio[0]?.channels || candidate.mediaInfo?.channels || '',
+    });
+    filename = plan.filename || filename;
+    const containerTitle = plan.containerTitle || filename;
+    const videoTitle = plan.videoTitle;
+    const videoLanguage = plan.videoLanguage || '';
+    const videoAudioLanguage = plan.videoAudioLanguage || '';
+    const videoAudioTitle = plan.videoAudioTitle;
+    const finalAudio = plan.audioTracks;
+    const finalSubs = plan.subtitleTracks;
+    if (resolvedMeta?.posterUrl && !resolvedThumbUrl) resolvedThumbUrl = resolvedMeta.posterUrl;
 
     const job = {
       sourceUrl: candidate.url,

@@ -402,6 +402,11 @@ function renderTracks(stream) {
     selectAllMatching: userPreferences.selectAllPreferredSubtitles !== false,
   }));
 
+  const domDefVLang = lastTabState?.effective?.defaultVideoLanguage || loadedSettings.defaultVideoLanguage || '';
+  const domDefALangs = (Array.isArray(lastTabState?.effective?.defaultAudioLanguages) && lastTabState.effective.defaultAudioLanguages.length > 0)
+    ? lastTabState.effective.defaultAudioLanguages
+    : (Array.isArray(loadedSettings.defaultAudioLanguages) ? loadedSettings.defaultAudioLanguages : []);
+
   variants.forEach((v, i) => {
     const row = document.createElement('div');
     row.className = 'track-opt';
@@ -415,7 +420,7 @@ function renderTracks(stream) {
     const meta = document.createElement('span');
     meta.className = 'muted';
     meta.textContent = [v.codecs, v.bandwidth ? `${Math.round(v.bandwidth / 1000)} kbps` : ''].filter(Boolean).join(' · ');
-    const langSel = buildLanguageSelect(v.language, 'videoLangIdx', i);
+    const langSel = buildLanguageSelect(domDefVLang || v.language, 'videoLangIdx', i);
     row.append(inp, text, meta, langSel);
     vBox.appendChild(row);
   });
@@ -439,7 +444,7 @@ function renderTracks(stream) {
     titleInp.value = a.title || a.name || '';
     titleInp.placeholder = 'MKV stream name…';
     titleInp.title = 'Audio stream title embedded in MKV/MP4 metadata';
-    const langSel = buildLanguageSelect(a.language, 'audioLangIdx', i);
+    const langSel = buildLanguageSelect(domDefALangs[i] || a.language, 'audioLangIdx', i);
     row.append(inp, text, info, titleInp, langSel);
     aBox.appendChild(row);
   });
@@ -454,7 +459,7 @@ function renderTracks(stream) {
     titleInp.dataset.muxedAudioTitle = '0';
     titleInp.placeholder = 'MKV stream name…';
     titleInp.title = 'Muxed audio stream title embedded in MKV/MP4 metadata';
-    const langSel = buildLanguageSelect('', 'muxedAudioLang', 0);
+    const langSel = buildLanguageSelect(domDefALangs[0] || '', 'muxedAudioLang', 0);
     row.append(text, titleInp, langSel);
     aBox.appendChild(row);
   }

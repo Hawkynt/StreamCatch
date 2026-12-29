@@ -1940,6 +1940,29 @@ class CompanionTests(unittest.TestCase):
             m_srv.shutdown()
             m_srv.server_close()
 
+    def test_clean_lookup_query_strips_site_suffix_so_episode_titles_are_never_polluted(self):
+        import streamcatch
+
+        # Tab titles with trailing site suffix like "Dexter Staffel 4 Episode 5 - ExampleStream (E.to)"
+        # must NOT treat the website name as the episode title!
+        show, year, season, ep, ep_title = streamcatch._clean_lookup_query(
+            "Dexter Staffel 4 Episode 5 - ExampleStream (E.to)",
+            page_url="https://examplestream.to/serie/dexter/staffel-4/episode-5",
+        )
+        self.assertEqual(show, "Dexter")
+        self.assertEqual(season, 4)
+        self.assertEqual(ep, 5)
+        self.assertEqual(ep_title, "", f"Website brand leaked into ep_title: {ep_title!r}")
+
+        # Real episode title separated cleanly before site brand is preserved
+        show2, _, s2, e2, ep2 = streamcatch._clean_lookup_query(
+            "Dexter S04E01 - Living the Dream | ExampleStream",
+            page_url="https://examplestream.to/watch/dexter",
+        )
+        self.assertEqual(show2, "Dexter")
+        self.assertEqual((s2, e2), (4, 1))
+        self.assertEqual(ep2, "Living the Dream")
+
 
 if __name__ == "__main__":
     unittest.main()

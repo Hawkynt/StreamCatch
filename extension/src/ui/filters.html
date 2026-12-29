@@ -218,6 +218,16 @@
                 <input id="d-pref-audio" type="text" placeholder="inherit global">
               </div>
             </div>
+            <div class="grid-2">
+              <div class="field">
+                <label for="d-default-video-lang">Default video language on this domain</label>
+                <select id="d-default-video-lang"></select>
+              </div>
+              <div class="field">
+                <label for="d-default-audio-langs">Default audio language(s) by track order (#1, #2…)</label>
+                <input id="d-default-audio-langs" type="text" placeholder="e.g. deu or deu, eng">
+              </div>
+            </div>
           </div>
         </div>
       </div>
@@ -418,12 +428,22 @@
       </div>
       <div class="grid-2">
         <div class="field">
-          <label for="pref-video-title">Default video stream title (leave empty to strip/clean)</label>
-          <input id="pref-video-title" type="text" placeholder="Empty (clean)">
+          <label for="pref-video-title">Default video stream title (leave empty for retrieved title)</label>
+          <input id="pref-video-title" type="text" placeholder="Auto from metadata or empty">
         </div>
         <div class="field">
           <label for="pref-meta-comment">Default extra metadata comment (optional)</label>
           <input id="pref-meta-comment" type="text" placeholder="Optional note">
+        </div>
+      </div>
+      <div class="grid-2">
+        <div class="field">
+          <label for="pref-default-video-lang">Default video language (when untagged)</label>
+          <select id="pref-default-video-lang"></select>
+        </div>
+        <div class="field">
+          <label for="pref-default-audio-langs">Default audio language(s) by track order (#1, #2…)</label>
+          <input id="pref-default-audio-langs" type="text" placeholder="e.g. deu, eng">
         </div>
       </div>
       <div class="section-box">
