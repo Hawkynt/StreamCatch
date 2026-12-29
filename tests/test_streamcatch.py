@@ -192,7 +192,7 @@ class CompanionTests(unittest.TestCase):
             )
             self.assertEqual(code, 200)
             self.assertTrue(status["ok"])
-            self.assertGreaterEqual(status.get("protocolVersion", 0), 2)
+            self.assertGreaterEqual(status.get("protocolVersion", 0), 3)
             self.assertIsInstance(status.get("pid"), int)
             self.assertTrue(str(status.get("scriptPath") or "").endswith("streamcatch.py"))
 
@@ -1192,6 +1192,155 @@ class CompanionTests(unittest.TestCase):
             srv.server_close()
             media_srv.shutdown()
             media_srv.server_close()
+
+    def test_video_language_metadata_cleaning_source_url_thumbnails_and_avi_container(self):
+        import streamcatch
+
+        # Generate a tiny real MP4 with dirty existing metadata and a JPEG poster image
+        src_mp4 = self.work / "dirty_source.mp4"
+        poster_jpg = self.work / "poster.jpg"
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "testsrc=duration=2:size=160x120:rate=15",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+                "-metadata", "title=DIRTY.RELEASE.TITLE.x264-GRP",
+                "-metadata:s:v:0", "title=Encoded.by.DirtyGroup",
+                str(src_mp4),
+            ],
+            check=True,
+        )
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "color=c=blue:s=160x90:d=0.1",
+                "-vframes", "1", str(poster_jpg),
+            ],
+            check=True,
+        )
+        mp4_bytes = src_mp4.read_bytes()
+        jpg_bytes = poster_jpg.read_bytes()
+
+        class MediaMetaHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_GET(self):
+                if self.path == "/video.mp4":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "video/mp4")
+                    self.send_header("Content-Length", str(len(mp4_bytes)))
+                    self.end_headers()
+                    self.wfile.write(mp4_bytes)
+                    return
+                if self.path == "/poster.jpg":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/jpeg")
+                    self.send_header("Content-Length", str(len(jpg_bytes)))
+                    self.end_headers()
+                    self.wfile.write(jpg_bytes)
+                    return
+                self.send_error(404)
+
+        m_srv = ThreadedHTTPServer(("127.0.0.1", 0), MediaMetaHandler)
+        threading.Thread(target=m_srv.serve_forever, daemon=True).start()
+        m_url = f"http://127.0.0.1:{m_srv.server_address[1]}"
+
+        app = streamcatch.CompanionApp(output_dir=self.out_dir, max_concurrent_jobs=2)
+        srv = streamcatch.create_http_server("127.0.0.1", 0, app)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+
+        def wait_done(job_id: str) -> dict:
+            deadline = time.time() + 20
+            while time.time() < deadline:
+                _, listing = api_request(base, "GET", "/jobs")
+                j = next(x for x in listing["jobs"] if x["id"] == job_id)
+                if j["state"] in ("done", "failed", "cancelled"):
+                    return j
+                time.sleep(0.1)
+            self.fail(f"job {job_id} timed out")
+
+        try:
+            # 1) MKV with videoLanguage, cleaned metadata, sourceUrl, and website thumbnail attachment
+            st1, r1 = api_request(base, "POST", "/jobs", body={
+                "container": "mkv",
+                "filename": "Clean Episode MKV",
+                "connections": 1,
+                "video": {"url": f"{m_url}/video.mp4", "type": "progressive"},
+                "videoLanguage": "deu",
+                "videoAudioLanguage": "eng",
+                "metadata": {
+                    "stripExisting": True,
+                    "title": "Clean Episode Title",
+                    "videoTitle": "Main Video",
+                    "sourceUrl": "https://videos.example/watch/ep1",
+                    "embedSourceUrl": True,
+                },
+                "thumbnail": {
+                    "mode": "website",
+                    "url": f"{m_url}/poster.jpg",
+                    "embed": True,
+                    "saveSidecar": True,
+                },
+            })
+            self.assertEqual(st1, 201)
+            j1 = wait_done(r1["job"]["id"])
+            self.assertEqual(j1["state"], "done", f"MKV job failed: {j1.get('error')}")
+            out1 = Path(j1["outputPath"])
+            self.assertTrue(out1.exists())
+            self.assertTrue(out1.with_suffix(".jpg").exists(), "sidecar thumbnail jpg should be saved")
+
+            probe1 = json.loads(subprocess.check_output([
+                "ffprobe", "-v", "error", "-show_format", "-show_streams", "-of", "json", str(out1),
+            ], text=True))
+            fmt_tags = {k.lower(): v for k, v in (probe1.get("format", {}).get("tags") or {}).items()}
+            self.assertEqual(fmt_tags.get("title"), "Clean Episode Title")
+            self.assertIn("https://videos.example/watch/ep1", fmt_tags.get("purl", "") + fmt_tags.get("comment", ""))
+            v_stream = next(s for s in probe1["streams"] if s["codec_type"] == "video")
+            v_tags = {k.lower(): v for k, v in (v_stream.get("tags") or {}).items()}
+            self.assertEqual(v_tags.get("language"), "deu")
+            self.assertEqual(v_tags.get("title"), "Main Video")
+            att = [
+                s for s in probe1["streams"]
+                if s.get("codec_type") == "attachment" or s.get("disposition", {}).get("attached_pic") == 1
+            ]
+            self.assertGreaterEqual(len(att), 1, "MKV should have embedded cover.jpg attachment")
+
+            # 2) AVI with generated thumbnail frame (sidecar) and cleaned title
+            st2, r2 = api_request(base, "POST", "/jobs", body={
+                "container": "avi",
+                "filename": "Clean Episode AVI",
+                "connections": 1,
+                "allowDuplicate": True,
+                "video": {"url": f"{m_url}/video.mp4", "type": "progressive"},
+                "metadata": {
+                    "stripExisting": True,
+                    "title": "Clean AVI Title",
+                    "sourceUrl": "https://videos.example/watch/ep1",
+                    "embedSourceUrl": True,
+                },
+                "thumbnail": {
+                    "mode": "generate",
+                    "timestampSeconds": 1,
+                    "embed": True,
+                    "saveSidecar": False,
+                },
+            })
+            self.assertEqual(st2, 201)
+            j2 = wait_done(r2["job"]["id"])
+            self.assertEqual(j2["state"], "done", f"AVI job failed: {j2.get('error')}")
+            out2 = Path(j2["outputPath"])
+            self.assertEqual(out2.suffix, ".avi")
+            self.assertTrue(out2.exists() and out2.stat().st_size > 0)
+            # Since AVI does not support embedded cover art, generated thumbnail is saved as sidecar .jpg
+            self.assertTrue(out2.with_suffix(".jpg").exists() and out2.with_suffix(".jpg").stat().st_size > 0)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            m_srv.shutdown()
+            m_srv.server_close()
 
 
 if __name__ == "__main__":

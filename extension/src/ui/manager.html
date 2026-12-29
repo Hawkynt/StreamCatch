@@ -40,13 +40,70 @@
           <div class="field">
             <label for="container">Container</label>
             <select id="container">
-              <option value="mkv">MKV (Matroska — lossless all codecs)</option>
-              <option value="mp4">MP4 (MPEG-4 + faststart)</option>
+              <option value="mkv">MKV (Matroska — lossless all codecs, subs &amp; cover art)</option>
+              <option value="mp4">MP4 (MPEG-4 + faststart, subs &amp; cover art)</option>
+              <option value="webm">WebM (VP9/AV1/Opus web container)</option>
+              <option value="mov">MOV (QuickTime + faststart &amp; cover art)</option>
+              <option value="avi">AVI (Audio Video Interleave — legacy players)</option>
+              <option value="ts">TS (MPEG-TS transport stream)</option>
+              <option value="flv">FLV (Flash Video container)</option>
             </select>
           </div>
           <div class="field">
             <label for="connections">Connections per job</label>
             <input id="connections" type="number" min="1" max="32" value="8">
+          </div>
+        </div>
+        <div class="section-box">
+          <h4>Metadata Cleaning &amp; Embedding</h4>
+          <div style="display:flex; gap:12px; flex-wrap:wrap; align-items:center;">
+            <label><input type="checkbox" id="meta-strip" checked> Clean existing container/stream tags</label>
+            <label><input type="checkbox" id="meta-embed-url" checked> Embed source URL</label>
+          </div>
+          <div class="grid-2">
+            <div class="field">
+              <label for="meta-title">Container title (leave blank for cleaned filename)</label>
+              <input id="meta-title" type="text" placeholder="Same as filename">
+            </div>
+            <div class="field">
+              <label for="meta-video-title">Video stream title (blank = clean/empty)</label>
+              <input id="meta-video-title" type="text" placeholder="Empty (clean)">
+            </div>
+          </div>
+          <div class="grid-2">
+            <div class="field">
+              <label for="meta-source-url">Source URL metadata</label>
+              <input id="meta-source-url" type="text" placeholder="https://...">
+            </div>
+            <div class="field">
+              <label for="meta-comment">Extra comment (optional)</label>
+              <input id="meta-comment" type="text" placeholder="Optional note">
+            </div>
+          </div>
+        </div>
+        <div class="section-box">
+          <h4>Thumbnail / Cover Art</h4>
+          <div class="grid-2">
+            <div class="field">
+              <label for="thumb-mode">Thumbnail source</label>
+              <select id="thumb-mode">
+                <option value="none">None</option>
+                <option value="website">Take from website (fallback: generate)</option>
+                <option value="generate">Generate frame from video</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="thumb-ts">Generate frame at (seconds)</label>
+              <input id="thumb-ts" type="number" min="0" step="1" value="5">
+            </div>
+          </div>
+          <div class="field">
+            <label for="thumb-url">Website thumbnail URL (auto-detected from poster / og:image)</label>
+            <input id="thumb-url" type="text" placeholder="https://.../poster.jpg">
+          </div>
+          <div style="display:flex; gap:12px; flex-wrap:wrap; align-items:center;">
+            <label><input type="checkbox" id="thumb-embed" checked> Embed cover art (MKV/MP4/MOV)</label>
+            <label><input type="checkbox" id="thumb-sidecar"> Save .jpg sidecar</label>
           </div>
         </div>
         <div style="display:flex; gap:8px; margin-top:4px;">
@@ -65,6 +122,11 @@
         <select id="batch-container" style="padding:4px 8px; border-radius:6px; border:1px solid var(--line);">
           <option value="mkv">MKV</option>
           <option value="mp4">MP4</option>
+          <option value="webm">WebM</option>
+          <option value="mov">MOV</option>
+          <option value="avi">AVI</option>
+          <option value="ts">TS</option>
+          <option value="flv">FLV</option>
         </select>
         <button class="btn sm secondary" id="batch-select-all">Select all</button>
         <button class="btn sm" id="batch-download">Download selected tabs</button>

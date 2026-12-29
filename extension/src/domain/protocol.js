@@ -3,8 +3,17 @@
 export const COMPANION_HEADER = 'X-StreamCatch';
 export const DEFAULT_PORT = 8770;
 export const EXPECTED_COMPANION_VERSION = '0.1.0';
-export const EXPECTED_PROTOCOL_VERSION = 2;
-export const CONTAINERS = Object.freeze(['mkv', 'mp4']);
+export const EXPECTED_PROTOCOL_VERSION = 3;
+export const CONTAINERS = Object.freeze(['mkv', 'mp4', 'webm', 'mov', 'avi', 'ts', 'flv']);
+export const CONTAINER_LABELS = Object.freeze({
+  mkv: 'MKV (Matroska — lossless all codecs, subs & cover art)',
+  mp4: 'MP4 (MPEG-4 + faststart, subs & cover art)',
+  webm: 'WebM (VP9/AV1/Opus web container)',
+  mov: 'MOV (QuickTime + faststart & cover art)',
+  avi: 'AVI (Audio Video Interleave — legacy players)',
+  ts: 'TS (MPEG-TS transport stream)',
+  flv: 'FLV (Flash Video container)',
+});
 
 function parseSemver(v) {
   const clean = String(v || '0.0.0').trim().replace(/^v/i, '').split(/[+-]/)[0];
@@ -138,6 +147,41 @@ export function buildCompanionCommands({
   return { shell: 'cmd', action: act, port: safePort, scriptPath: path, command, instruction };
 }
 
+export function buildComponentInstallCommands({
+  component = 'ffmpeg',
+  shell = 'sh',
+  platform = 'linux',
+} = {}) {
+  const comp = component === 'yt-dlp' ? 'yt-dlp' : 'ffmpeg';
+  const sh = shell === 'pwsh' || shell === 'cmd' ? shell : 'sh';
+  const plat = String(platform || '').toLowerCase();
+  const isMac = plat.includes('darwin') || plat.includes('mac');
+
+  const shellNames = {
+    sh: isMac ? 'Terminal (Homebrew)' : 'a terminal (sh/bash/zsh)',
+    pwsh: 'PowerShell (pwsh)',
+    cmd: 'Command Prompt (cmd)',
+  };
+  const instruction = `Open ${shellNames[sh]}, paste this command, and press Enter to install ${comp}:`;
+
+  if (sh === 'sh') {
+    if (comp === 'ffmpeg') {
+      const command = isMac
+        ? 'brew install ffmpeg'
+        : '(command -v apt-get >/dev/null && sudo apt-get update && sudo apt-get install -y ffmpeg) || (command -v dnf >/dev/null && sudo dnf install -y ffmpeg) || (command -v pacman >/dev/null && sudo pacman -S --noconfirm ffmpeg)';
+      return { component: comp, shell: 'sh', command, instruction };
+    }
+    const command = isMac
+      ? 'brew install yt-dlp'
+      : 'python3 -m pip install --user -U yt-dlp || (command -v apt-get >/dev/null && sudo apt-get install -y yt-dlp) || (command -v pacman >/dev/null && sudo pacman -S --noconfirm yt-dlp)';
+    return { component: comp, shell: 'sh', command, instruction };
+  }
+
+  const pkg = comp === 'ffmpeg' ? 'Gyan.FFmpeg' : 'yt-dlp.yt-dlp';
+  const command = `winget install -e --id ${pkg}`;
+  return { component: comp, shell: sh, command, instruction };
+}
+
 export function validateDownloadJob(job) {
   if (!job || typeof job !== 'object') {
     return { valid: false, error: 'job payload must be an object' };
@@ -151,7 +195,7 @@ export function validateDownloadJob(job) {
   }
 
   if (!CONTAINERS.includes(job.container || 'mkv')) {
-    return { valid: false, error: `unsupported container: ${job.container} (expected mkv or mp4)` };
+    return { valid: false, error: `unsupported container: ${job.container} (expected one of: ${CONTAINERS.join(', ')})` };
   }
 
   if (!job.video && audio.length === 0 && subtitles.length === 0) {

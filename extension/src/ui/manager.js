@@ -2,14 +2,14 @@
 import { LANGUAGES, normalizeIso639, formatLanguageOption } from '../domain/languages.js';
 import { normalizeSegmentBars } from '../domain/progress.js';
 import { DEFAULT_PREFERENCES, pickPreferredVariant, pickPreferredTracks } from '../domain/preferences.js';
-import { evaluateCompanionStatus, detectShellProfile, buildCompanionCommands } from '../domain/protocol.js';
+import { evaluateCompanionStatus, detectShellProfile, buildCompanionCommands, buildComponentInstallCommands } from '../domain/protocol.js';
 
 const api = (globalThis.browser?.runtime?.id ? globalThis.browser : null)
   || (globalThis.chrome?.runtime?.id ? globalThis.chrome : null);
 
 const DEMO_DATA = {
   suggestedFilename: 'Alpine Winter Documentary',
-  companion: { ok: true, version: '0.1.0', protocolVersion: 2, ffmpeg: true, ytdlp: true },
+  companion: { ok: true, version: '0.1.0', protocolVersion: 3, ffmpeg: true, ytdlp: true },
   stream: {
     url: 'https://cdn1.example.org/alpine/master.m3u8',
     streamType: 'hls',
@@ -83,36 +83,59 @@ function renderManagerCompanion(companion, port = 8770) {
   lastCompanionState = companion;
   lastCompanionPort = port || 8770;
   const health = evaluateCompanionStatus(companion);
+  const missingFfmpeg = Boolean(companion?.ok && !companion?.ffmpeg);
+  const missingYtdlp = Boolean(companion?.ok && !companion?.ytdlp);
   const dot = document.getElementById('dot');
   const label = document.getElementById('companion-label');
-  dot.className = health.state === 'ok' ? 'dot on' : (health.state === 'outdated' ? 'dot warn' : 'dot off');
-  label.textContent = health.label;
-  label.title = `${health.hint} (Click to toggle shell commands)`;
+  dot.className = health.state === 'ok'
+    ? (missingFfmpeg ? 'dot warn' : 'dot on')
+    : (health.state === 'outdated' ? 'dot warn' : 'dot off');
+  const extraHint = missingYtdlp && !missingFfmpeg ? ' · +Install yt-dlp' : '';
+  label.textContent = `${health.label}${extraHint}`;
+  label.title = `${health.hint}${missingYtdlp ? ' Optional yt-dlp is not installed.' : ''} (Click to toggle shell & install commands)`;
 
   const box = document.getElementById('companion-help');
   if (!box) return;
-  const shouldShow = managerHelpOpen !== null ? managerHelpOpen : (health.state !== 'ok');
+  const shouldShow = managerHelpOpen !== null ? managerHelpOpen : (health.state !== 'ok' || missingFfmpeg);
   if (!shouldShow) {
     box.classList.add('hidden');
     return;
   }
   box.classList.remove('hidden');
-  box.className = `companion-help${health.state === 'ok' ? ' ok' : ''}`;
+  box.className = `companion-help${health.state === 'ok' && !missingFfmpeg ? ' ok' : ''}`;
 
   const defaultShell = detectShellProfile(companion?.platform || navigator.userAgent || '');
   const shell = managerShellChoice || defaultShell;
-  const action = managerActionChoice || (health.state === 'offline' ? 'start' : 'restart');
-  const built = buildCompanionCommands({ action, shell, port: lastCompanionPort, scriptPath: companion?.scriptPath || '' });
+  const defaultAction = health.state === 'offline'
+    ? 'start'
+    : (health.state === 'outdated' ? 'restart' : (missingFfmpeg ? 'install-ffmpeg' : (missingYtdlp ? 'install-ytdlp' : 'restart')));
+  const action = managerActionChoice || defaultAction;
+  const platform = companion?.platform || navigator.userAgent || 'linux';
+  const built = action === 'install-ffmpeg'
+    ? buildComponentInstallCommands({ component: 'ffmpeg', shell, platform })
+    : (action === 'install-ytdlp'
+      ? buildComponentInstallCommands({ component: 'yt-dlp', shell, platform })
+      : buildCompanionCommands({ action, shell, port: lastCompanionPort, scriptPath: companion?.scriptPath || '' }));
 
   box.innerHTML = '';
   const top = document.createElement('div');
   top.className = 'ch-top';
   const msg = document.createElement('span');
   msg.className = 'ch-msg';
-  msg.textContent = health.hint;
+  msg.textContent = action === 'install-ffmpeg'
+    ? 'FFmpeg is required for MKV/MP4/AVI muxing and thumbnail generation.'
+    : (action === 'install-ytdlp'
+      ? 'yt-dlp is optional and enables probing adaptive sites like YouTube.'
+      : health.hint);
 
   const actSel = document.createElement('select');
-  for (const [val, txt] of [['start', 'Start'], ['restart', 'Restart']]) {
+  const actionChoices = [
+    ['start', 'Start companion'],
+    ['restart', 'Restart companion'],
+    ['install-ffmpeg', missingFfmpeg ? 'Install FFmpeg (missing)' : 'Install FFmpeg'],
+    ['install-ytdlp', missingYtdlp ? 'Install yt-dlp (missing)' : 'Install yt-dlp'],
+  ];
+  for (const [val, txt] of actionChoices) {
     const o = document.createElement('option');
     o.value = val;
     o.textContent = txt;
@@ -288,8 +311,8 @@ function renderTracks(stream) {
   }));
 
   variants.forEach((v, i) => {
-    const lbl = document.createElement('label');
-    lbl.className = 'track-opt';
+    const row = document.createElement('div');
+    row.className = 'track-opt';
     const inp = document.createElement('input');
     inp.type = 'radio';
     inp.name = 'video';
@@ -298,10 +321,11 @@ function renderTracks(stream) {
     const text = document.createElement('span');
     text.textContent = v.height ? `${v.width}×${v.height}${v.frameRate ? ` @ ${v.frameRate}fps` : ''}` : 'Direct stream';
     const meta = document.createElement('span');
-    meta.className = 'meta';
+    meta.className = 'muted';
     meta.textContent = [v.codecs, v.bandwidth ? `${Math.round(v.bandwidth / 1000)} kbps` : ''].filter(Boolean).join(' · ');
-    lbl.append(inp, text, meta);
-    vBox.appendChild(lbl);
+    const langSel = buildLanguageSelect(v.language, 'videoLangIdx', i);
+    row.append(inp, text, meta, langSel);
+    vBox.appendChild(row);
   });
 
   (stream?.audioTracks || []).forEach((a, i) => {
@@ -522,16 +546,38 @@ async function initLive() {
     ...(Array.isArray(domRule.preferredResolutions) && domRule.preferredResolutions.length ? { preferredResolutions: domRule.preferredResolutions } : {}),
     ...(Array.isArray(domRule.preferredAudioLanguages) && domRule.preferredAudioLanguages.length ? { preferredAudioLanguages: domRule.preferredAudioLanguages } : {}),
   };
+  const s = state?.settings || {};
   document.getElementById('filename').value = state?.suggestedFilename || 'stream';
-  document.getElementById('container').value = state?.settings?.defaultContainer || 'mkv';
-  document.getElementById('connections').value = state?.settings?.connections || 8;
+  document.getElementById('container').value = s.defaultContainer || 'mkv';
+  document.getElementById('connections').value = s.connections || 8;
+  document.getElementById('meta-strip').checked = s.stripMetadata !== false;
+  document.getElementById('meta-embed-url').checked = s.embedSourceUrl !== false;
+  document.getElementById('meta-title').value = '';
+  document.getElementById('meta-video-title').value = s.defaultVideoTitle ?? '';
+  document.getElementById('meta-source-url').value = state?.tab?.url || '';
+  document.getElementById('meta-comment').value = s.defaultMetadataComment || '';
+  document.getElementById('thumb-url').value = state?.pageMeta?.thumbnailUrl || '';
+  document.getElementById('thumb-mode').value = s.defaultThumbnailMode || (state?.pageMeta?.thumbnailUrl ? 'website' : 'none');
+  document.getElementById('thumb-sidecar').checked = Boolean(s.defaultThumbnailSaveSidecar);
 
-  renderManagerCompanion(state?.companion, state?.settings?.port || 8770);
+  renderManagerCompanion(state?.companion, s.port || 8770);
 
-  let chosen = (state?.accepted || []).find((s) => s.url === streamUrl) || state?.accepted?.[0];
+  let chosen = (state?.accepted || []).find((st) => st.url === streamUrl) || state?.accepted?.[0];
   if (chosen && state?.companion?.ok && (!chosen.variants?.length) && (chosen.streamType === 'hls' || chosen.streamType === 'dash')) {
     const probed = await api.runtime.sendMessage({ type: 'probeStream', tabId, url: chosen.url, headers: chosen.headers });
     if (probed?.ok) chosen = { ...chosen, ...probed };
+  }
+  // Merge standalone detected subtitle candidates from the tab so they appear with language dropdowns
+  if (chosen) {
+    const existingSubs = Array.isArray(chosen.subtitleTracks) ? [...chosen.subtitleTracks] : [];
+    const seenSubUrls = new Set(existingSubs.map((t) => t?.url).filter(Boolean));
+    for (const c of state?.accepted || []) {
+      if (c?.streamType === 'subtitle' && c.url && !seenSubUrls.has(c.url)) {
+        seenSubUrls.add(c.url);
+        existingSubs.push({ url: c.url, format: c.extension || 'vtt', language: c.language || '', name: c.title || 'Subtitles' });
+      }
+    }
+    chosen = { ...chosen, subtitleTracks: existingSubs };
   }
   renderTracks(chosen || {});
 
@@ -677,17 +723,42 @@ document.getElementById('start-btn').addEventListener('click', async () => {
     return track;
   });
   const muxedAudioLang = document.querySelector('select[data-muxed-audio-lang]')?.value || '';
+  const videoLang = document.querySelector(`select[data-video-lang-idx="${vIdx}"]`)?.value || '';
+  const filename = document.getElementById('filename').value.trim() || 'stream';
+  const metaTitleInput = document.getElementById('meta-title').value.trim();
+  const thumbMode = document.getElementById('thumb-mode').value || 'none';
 
   const job = {
     sourceUrl: activeStream.url,
     container: document.getElementById('container').value,
-    filename: document.getElementById('filename').value.trim() || 'stream',
+    filename,
     connections: parseInt(document.getElementById('connections').value, 10) || 8,
     headers: activeStream.headers || {},
     video,
     audio,
     subtitles,
+    ...(videoLang ? { videoLanguage: videoLang } : {}),
     ...(muxedAudioLang ? { videoAudioLanguage: muxedAudioLang } : {}),
+    metadata: {
+      stripExisting: document.getElementById('meta-strip').checked,
+      title: metaTitleInput || filename,
+      videoTitle: document.getElementById('meta-video-title').value.trim(),
+      sourceUrl: document.getElementById('meta-source-url').value.trim() || activeStream.url,
+      embedSourceUrl: document.getElementById('meta-embed-url').checked,
+      comment: document.getElementById('meta-comment').value.trim(),
+    },
+    ...(thumbMode !== 'none'
+      ? {
+          thumbnail: {
+            mode: thumbMode,
+            url: document.getElementById('thumb-url').value.trim(),
+            fallbackGenerate: true,
+            timestampSeconds: Math.max(0, parseInt(document.getElementById('thumb-ts').value, 10) || 5),
+            embed: document.getElementById('thumb-embed').checked,
+            saveSidecar: document.getElementById('thumb-sidecar').checked,
+          },
+        }
+      : {}),
   };
   const res = await api.runtime.sendMessage({ type: 'startDownload', job });
   document.getElementById('status').textContent = res?.ok

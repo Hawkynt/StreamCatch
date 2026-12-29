@@ -4,17 +4,22 @@ import {
   validateDownloadJob,
   COMPANION_HEADER,
   DEFAULT_PORT,
+  CONTAINERS,
   EXPECTED_COMPANION_VERSION,
   EXPECTED_PROTOCOL_VERSION,
   compareSemver,
   evaluateCompanionStatus,
   detectShellProfile,
   buildCompanionCommands,
+  buildComponentInstallCommands,
 } from '../extension/src/domain/protocol.js';
 
 test('protocol constants match specification', () => {
   assert.equal(COMPANION_HEADER, 'X-StreamCatch');
   assert.equal(DEFAULT_PORT, 8770);
+  for (const c of ['mkv', 'mp4', 'webm', 'mov', 'avi', 'ts', 'flv']) {
+    assert.ok(CONTAINERS.includes(c), `missing container ${c}`);
+  }
 });
 
 test('validateDownloadJob accepts valid multi-audio/multi-subtitle MKV and MP4 jobs', () => {
@@ -49,12 +54,25 @@ test('validateDownloadJob refuses DRM streams, empty track selections, invalid c
   assert.match(empty.error, /track/i);
 
   const badContainer = validateDownloadJob({
-    container: 'avi',
+    container: 'exe',
     filename: 'Test',
     video: { url: 'https://cdn.example/v.mp4', type: 'progressive' },
   });
   assert.equal(badContainer.valid, false);
   assert.match(badContainer.error, /container/i);
+
+  // Expanded containers (avi, mov, webm, ts, flv) and metadata/thumbnail payloads are accepted
+  for (const container of ['avi', 'mov', 'webm', 'ts', 'flv']) {
+    const ok = validateDownloadJob({
+      container,
+      filename: 'Sample',
+      video: { url: 'https://cdn.example/v.mp4', type: 'progressive' },
+      videoLanguage: 'deu',
+      metadata: { stripExisting: true, title: 'Sample', videoTitle: '', sourceUrl: 'https://site.example/watch/1', embedSourceUrl: true },
+      thumbnail: { mode: 'generate', timestampSeconds: 3, embed: true, saveSidecar: false },
+    });
+    assert.equal(ok.valid, true, `container ${container} should be valid`);
+  }
 
   const traversal = validateDownloadJob({
     container: 'mkv',
@@ -128,4 +146,24 @@ test('detectShellProfile and buildCompanionCommands generate valid sh, pwsh and 
 
   const cmdRestart = buildCompanionCommands({ action: 'restart', shell: 'cmd', port: 8770 });
   assert.match(cmdRestart.command, /start "" \/b python/);
+});
+
+test('buildComponentInstallCommands generates copyable install commands for ffmpeg and yt-dlp across shells', () => {
+  const ffLinux = buildComponentInstallCommands({ component: 'ffmpeg', shell: 'sh', platform: 'linux' });
+  assert.match(ffLinux.command, /ffmpeg/i);
+  assert.match(ffLinux.instruction, /install ffmpeg/i);
+
+  const ffMac = buildComponentInstallCommands({ component: 'ffmpeg', shell: 'sh', platform: 'darwin' });
+  assert.match(ffMac.command, /brew install ffmpeg/i);
+
+  const ffWin = buildComponentInstallCommands({ component: 'ffmpeg', shell: 'pwsh', platform: 'windows' });
+  assert.match(ffWin.command, /winget install/i);
+  assert.match(ffWin.command, /FFmpeg/i);
+
+  const ytSh = buildComponentInstallCommands({ component: 'yt-dlp', shell: 'sh', platform: 'linux' });
+  assert.match(ytSh.command, /yt-dlp/i);
+
+  const ytCmd = buildComponentInstallCommands({ component: 'yt-dlp', shell: 'cmd', platform: 'windows' });
+  assert.match(ytCmd.command, /winget install/i);
+  assert.match(ytCmd.command, /yt-dlp/i);
 });

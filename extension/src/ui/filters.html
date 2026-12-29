@@ -250,31 +250,66 @@
 
     <!-- PANE 3: Filename Template & Track Order -->
     <div id="pane-prefs" class="panel hidden">
-      <h2>Filename Template &amp; Ordered Track Preferences</h2>
+      <h2>Filename Template, Output Container &amp; Metadata Defaults</h2>
       <div class="grid-2">
         <div class="field">
           <label for="pref-template">Filename template (tokens: {show}, {season}, {episode:00}, {title}, {resolution}, {vcodec}, {channels}, {ext})</label>
           <input id="pref-template" type="text" placeholder="{show} - {season}x{episode:00} ({vcodec}).{channels}.{ext}">
         </div>
         <div class="field">
-          <label for="pref-res">Preferred resolutions (priority order, comma-separated)</label>
-          <input id="pref-res" type="text" placeholder="2160p, 1080p, 720p, 480p">
+          <label for="pref-container">Default output container</label>
+          <select id="pref-container">
+            <option value="mkv">MKV (Matroska — lossless all codecs, subs &amp; cover art)</option>
+            <option value="mp4">MP4 (MPEG-4 + faststart, subs &amp; cover art)</option>
+            <option value="webm">WebM (VP9/AV1/Opus)</option>
+            <option value="mov">MOV (QuickTime + faststart &amp; cover art)</option>
+            <option value="avi">AVI (Audio Video Interleave)</option>
+            <option value="ts">TS (MPEG-TS)</option>
+            <option value="flv">FLV (Flash Video)</option>
+          </select>
         </div>
       </div>
       <div class="preview-box" id="template-preview">Preview: Example Show - 4x01 (h264).5.1.mkv</div>
       <div class="grid-2">
         <div class="field">
+          <label for="pref-res">Preferred resolutions (priority order, comma-separated)</label>
+          <input id="pref-res" type="text" placeholder="2160p, 1080p, 720p, 480p">
+        </div>
+        <div class="field">
           <label for="pref-audio">Preferred audio languages (3-letter ISO 639-2 order)</label>
           <input id="pref-audio" type="text" placeholder="deu, eng, jpn">
         </div>
+      </div>
+      <div class="grid-2">
         <div class="field">
           <label for="pref-subs">Preferred subtitle languages (3-letter ISO 639-2 order)</label>
           <input id="pref-subs" type="text" placeholder="deu, eng">
         </div>
+        <div class="field">
+          <label for="pref-thumb-mode">Default thumbnail mode</label>
+          <select id="pref-thumb-mode">
+            <option value="none">None</option>
+            <option value="website">Take from website (fallback: generate)</option>
+            <option value="generate">Generate frame from video</option>
+          </select>
+        </div>
       </div>
-      <div style="display:flex; gap:14px; align-items:center;">
-        <label><input type="checkbox" id="pref-clean" checked> Auto-clean release tags &amp; format clutter from filenames</label>
-        <button class="btn" id="save-prefs" style="margin-left:auto;">Save template &amp; preferences</button>
+      <div class="grid-2">
+        <div class="field">
+          <label for="pref-video-title">Default video stream title (leave empty to strip/clean)</label>
+          <input id="pref-video-title" type="text" placeholder="Empty (clean)">
+        </div>
+        <div class="field">
+          <label for="pref-meta-comment">Default extra metadata comment (optional)</label>
+          <input id="pref-meta-comment" type="text" placeholder="Optional note">
+        </div>
+      </div>
+      <div style="display:flex; gap:14px; align-items:center; flex-wrap:wrap;">
+        <label><input type="checkbox" id="pref-clean" checked> Auto-clean release clutter from filenames</label>
+        <label><input type="checkbox" id="pref-strip-meta" checked> Clean existing file/stream tags</label>
+        <label><input type="checkbox" id="pref-embed-url" checked> Embed source URL metadata</label>
+        <label><input type="checkbox" id="pref-thumb-sidecar"> Save .jpg thumbnail sidecar</label>
+        <button class="btn" id="save-prefs" style="margin-left:auto;">Save defaults</button>
       </div>
     </div>
   </div>

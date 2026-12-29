@@ -43,8 +43,15 @@ const DEMO_CONFIG = {
 
 let config = structuredClone(DEMO_CONFIG);
 let prefs = {
+  defaultContainer: 'mkv',
   filenameTemplate: '{show} - {season}x{episode:00} ({vcodec}).{channels}.{ext}',
   cleanTitle: true,
+  stripMetadata: true,
+  embedSourceUrl: true,
+  defaultVideoTitle: '',
+  defaultMetadataComment: '',
+  defaultThumbnailMode: 'none',
+  defaultThumbnailSaveSidecar: false,
   preferredResolutions: ['2160p', '1080p', '720p', '480p'],
   preferredAudioLanguages: ['deu', 'eng'],
   preferredSubtitleLanguages: ['deu', 'eng'],
@@ -288,6 +295,7 @@ function renderDomainGrid() {
 function updateTemplatePreview() {
   const tpl = document.getElementById('pref-template')?.value || '{title}';
   const clean = document.getElementById('pref-clean')?.checked !== false;
+  const cont = document.getElementById('pref-container')?.value || 'mkv';
   const sample = deriveFilename({
     tabTitle: '[Grp] Example.Show.S04E01.1080p.WEB-DL.x264-TEAM',
     domain: 'videos.example.org',
@@ -296,12 +304,12 @@ function updateTemplatePreview() {
     acodec: 'aac',
     channels: '6',
     lang: 'deu',
-    container: 'mkv',
+    container: cont,
     cleanTitle: clean,
     template: tpl,
   });
   const el = document.getElementById('template-preview');
-  if (el) el.textContent = `Preview: ${sample}.mkv`;
+  if (el) el.textContent = `Preview: ${sample}.${cont}`;
 }
 
 function renderAll() {
@@ -315,8 +323,15 @@ function renderAll() {
   document.getElementById('g-hide-drm').checked = Boolean(g.hideDrm);
   setAudioInputsFromRule('g', g, false);
 
+  document.getElementById('pref-container').value = prefs.defaultContainer || 'mkv';
   document.getElementById('pref-template').value = prefs.filenameTemplate || '{title}';
   document.getElementById('pref-clean').checked = prefs.cleanTitle !== false;
+  document.getElementById('pref-strip-meta').checked = prefs.stripMetadata !== false;
+  document.getElementById('pref-embed-url').checked = prefs.embedSourceUrl !== false;
+  document.getElementById('pref-video-title').value = prefs.defaultVideoTitle || '';
+  document.getElementById('pref-meta-comment').value = prefs.defaultMetadataComment || '';
+  document.getElementById('pref-thumb-mode').value = prefs.defaultThumbnailMode || 'none';
+  document.getElementById('pref-thumb-sidecar').checked = Boolean(prefs.defaultThumbnailSaveSidecar);
   document.getElementById('pref-res').value = (prefs.preferredResolutions || []).join(', ');
   document.getElementById('pref-audio').value = (prefs.preferredAudioLanguages || []).join(', ');
   document.getElementById('pref-subs').value = (prefs.preferredSubtitleLanguages || []).join(', ');
@@ -534,12 +549,20 @@ document.getElementById('save-global').addEventListener('click', async () => {
 // Save template & track preferences
 document.getElementById('pref-template').addEventListener('input', updateTemplatePreview);
 document.getElementById('pref-clean').addEventListener('change', updateTemplatePreview);
+document.getElementById('pref-container').addEventListener('change', updateTemplatePreview);
 
 document.getElementById('save-prefs').addEventListener('click', async () => {
   const splitList = (id) => document.getElementById(id).value.split(',').map((s) => s.trim()).filter(Boolean);
   prefs = {
+    defaultContainer: document.getElementById('pref-container').value || 'mkv',
     filenameTemplate: document.getElementById('pref-template').value.trim() || '{title}',
     cleanTitle: document.getElementById('pref-clean').checked,
+    stripMetadata: document.getElementById('pref-strip-meta').checked,
+    embedSourceUrl: document.getElementById('pref-embed-url').checked,
+    defaultVideoTitle: document.getElementById('pref-video-title').value.trim(),
+    defaultMetadataComment: document.getElementById('pref-meta-comment').value.trim(),
+    defaultThumbnailMode: document.getElementById('pref-thumb-mode').value || 'none',
+    defaultThumbnailSaveSidecar: document.getElementById('pref-thumb-sidecar').checked,
     preferredResolutions: splitList('pref-res'),
     preferredAudioLanguages: splitList('pref-audio'),
     preferredSubtitleLanguages: splitList('pref-subs'),
@@ -548,8 +571,15 @@ document.getElementById('save-prefs').addEventListener('click', async () => {
     await api.runtime.sendMessage({
       type: 'saveSettings',
       settings: {
+        defaultContainer: prefs.defaultContainer,
         filenameTemplate: prefs.filenameTemplate,
         cleanTitle: prefs.cleanTitle,
+        stripMetadata: prefs.stripMetadata,
+        embedSourceUrl: prefs.embedSourceUrl,
+        defaultVideoTitle: prefs.defaultVideoTitle,
+        defaultMetadataComment: prefs.defaultMetadataComment,
+        defaultThumbnailMode: prefs.defaultThumbnailMode,
+        defaultThumbnailSaveSidecar: prefs.defaultThumbnailSaveSidecar,
         preferences: {
           preferredResolutions: prefs.preferredResolutions,
           preferredAudioLanguages: prefs.preferredAudioLanguages,
@@ -560,7 +590,7 @@ document.getElementById('save-prefs').addEventListener('click', async () => {
       },
     });
   }
-  setStatus('Saved filename template & ordered track preferences.');
+  setStatus('Saved filename template, container & metadata defaults.');
 });
 
 if (api) {
@@ -571,8 +601,15 @@ if (api) {
     if (fRes?.ok && fRes.filterConfig) config = fRes.filterConfig;
     if (tRes?.settings) {
       prefs = {
+        defaultContainer: tRes.settings.defaultContainer || 'mkv',
         filenameTemplate: tRes.settings.filenameTemplate || '{title}',
         cleanTitle: tRes.settings.cleanTitle !== false,
+        stripMetadata: tRes.settings.stripMetadata !== false,
+        embedSourceUrl: tRes.settings.embedSourceUrl !== false,
+        defaultVideoTitle: tRes.settings.defaultVideoTitle || '',
+        defaultMetadataComment: tRes.settings.defaultMetadataComment || '',
+        defaultThumbnailMode: tRes.settings.defaultThumbnailMode || 'none',
+        defaultThumbnailSaveSidecar: Boolean(tRes.settings.defaultThumbnailSaveSidecar),
         preferredResolutions: tRes.settings.preferences?.preferredResolutions || ['2160p', '1080p', '720p', '480p'],
         preferredAudioLanguages: tRes.settings.preferences?.preferredAudioLanguages || ['deu', 'eng'],
         preferredSubtitleLanguages: tRes.settings.preferences?.preferredSubtitleLanguages || ['deu', 'eng'],

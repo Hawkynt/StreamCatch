@@ -2,7 +2,7 @@
 import { DEFAULT_PREFERENCES, pickPreferredVariant, pickPreferredTracks } from '../domain/preferences.js';
 import { deriveSimilarDomainRule } from '../domain/filters.js';
 import { normalizeSegmentBars } from '../domain/progress.js';
-import { evaluateCompanionStatus, detectShellProfile, buildCompanionCommands } from '../domain/protocol.js';
+import { evaluateCompanionStatus, detectShellProfile, buildCompanionCommands, buildComponentInstallCommands } from '../domain/protocol.js';
 
 const api = (globalThis.browser?.runtime?.id ? globalThis.browser : null)
   || (globalThis.chrome?.runtime?.id ? globalThis.chrome : null);
@@ -12,7 +12,7 @@ const DEMO_STATE = {
   host: 'video.example.org',
   suggestedFilename: 'Alpine Winter Documentary',
   effective: { matchedPattern: '*.example.org', minSizeBytes: 524288, minDurationSeconds: 15, minHeight: 240, autoDownload: true },
-  companion: { ok: true, version: '0.1.0', protocolVersion: 2, ffmpeg: true, ytdlp: true, activeJobs: 2 },
+  companion: { ok: true, version: '0.1.0', protocolVersion: 3, ffmpeg: true, ytdlp: true, activeJobs: 2 },
   demoJobs: [
     {
       id: 'j1',
@@ -91,39 +91,63 @@ let companionActionChoice = null;
 
 function renderCompanionStatus(state) {
   const health = evaluateCompanionStatus(state?.companion);
+  const missingFfmpeg = Boolean(state?.companion?.ok && !state?.companion?.ffmpeg);
+  const missingYtdlp = Boolean(state?.companion?.ok && !state?.companion?.ytdlp);
   const dot = document.getElementById('dot');
   const label = document.getElementById('companion-label');
-  dot.className = health.state === 'ok' ? 'dot on' : (health.state === 'outdated' ? 'dot warn' : 'dot off');
-  label.textContent = health.label;
-  label.title = `${health.hint} (Click to toggle shell commands)`;
+  dot.className = health.state === 'ok'
+    ? (missingFfmpeg ? 'dot warn' : 'dot on')
+    : (health.state === 'outdated' ? 'dot warn' : 'dot off');
+  const extraHint = missingYtdlp && !missingFfmpeg ? ' · +yt-dlp' : '';
+  label.textContent = `${health.label}${extraHint}`;
+  label.title = `${health.hint}${missingYtdlp ? ' Optional yt-dlp is not installed.' : ''} (Click to toggle shell & install commands)`;
 
   const box = document.getElementById('companion-help');
   if (!box) return;
-  const shouldShow = companionHelpOpen !== null ? companionHelpOpen : (health.state !== 'ok');
+  const shouldShow = companionHelpOpen !== null ? companionHelpOpen : (health.state !== 'ok' || missingFfmpeg);
   if (!shouldShow) {
     box.classList.add('hidden');
     return;
   }
   box.classList.remove('hidden');
-  box.className = `companion-help${health.state === 'ok' ? ' ok' : ''}`;
+  box.className = `companion-help${health.state === 'ok' && !missingFfmpeg ? ' ok' : ''}`;
 
   const defaultShell = detectShellProfile(state?.companion?.platform || navigator.userAgent || '');
   const shell = companionShellChoice || defaultShell;
-  const action = companionActionChoice || (health.state === 'offline' ? 'start' : 'restart');
+  const defaultAction = health.state === 'offline'
+    ? 'start'
+    : (health.state === 'outdated' ? 'restart' : (missingFfmpeg ? 'install-ffmpeg' : (missingYtdlp ? 'install-ytdlp' : 'restart')));
+  const action = companionActionChoice || defaultAction;
   const port = state?.settings?.port || 8770;
   const scriptPath = state?.companion?.scriptPath || '';
-  const built = buildCompanionCommands({ action, shell, port, scriptPath });
+  const platform = state?.companion?.platform || navigator.userAgent || 'linux';
+
+  const built = action === 'install-ffmpeg'
+    ? buildComponentInstallCommands({ component: 'ffmpeg', shell, platform })
+    : (action === 'install-ytdlp'
+      ? buildComponentInstallCommands({ component: 'yt-dlp', shell, platform })
+      : buildCompanionCommands({ action, shell, port, scriptPath }));
 
   box.innerHTML = '';
   const top = document.createElement('div');
   top.className = 'ch-top';
   const msg = document.createElement('span');
   msg.className = 'ch-msg';
-  msg.textContent = health.hint;
+  msg.textContent = action === 'install-ffmpeg'
+    ? 'FFmpeg is required for MKV/MP4/AVI muxing and thumbnail generation.'
+    : (action === 'install-ytdlp'
+      ? 'yt-dlp is optional and enables probing adaptive sites like YouTube.'
+      : health.hint);
 
   const actSel = document.createElement('select');
-  actSel.title = 'Action';
-  for (const [val, txt] of [['start', 'Start'], ['restart', 'Restart']]) {
+  actSel.title = 'Command';
+  const actionChoices = [
+    ['start', 'Start companion'],
+    ['restart', 'Restart companion'],
+    ['install-ffmpeg', missingFfmpeg ? 'Install FFmpeg (missing)' : 'Install FFmpeg'],
+    ['install-ytdlp', missingYtdlp ? 'Install yt-dlp (missing)' : 'Install yt-dlp'],
+  ];
+  for (const [val, txt] of actionChoices) {
     const o = document.createElement('option');
     o.value = val;
     o.textContent = txt;
@@ -630,15 +654,37 @@ async function quickDownload(stream, container) {
   const pickedSubs = pickPreferredTracks(target.subtitleTracks || [], prefs.preferredSubtitleLanguages, {
     selectAllMatching: prefs.selectAllPreferredSubtitles !== false,
   });
+  const s = currentState?.settings || {};
+  const fname = currentState?.suggestedFilename || 'stream';
   const job = {
     sourceUrl: target.url,
     container,
-    filename: currentState?.suggestedFilename || 'stream',
-    connections: currentState?.settings?.connections || 8,
+    filename: fname,
+    connections: s.connections || 8,
     headers: target.headers || {},
     video: { url: best?.url || target.url, type: best?.type || target.streamType || 'progressive', initUrl: best?.initUrl, segments: best?.segments, drm: target.drm },
     audio: pickedAudio,
     subtitles: pickedSubs,
+    metadata: {
+      stripExisting: s.stripMetadata !== false,
+      title: fname,
+      videoTitle: s.defaultVideoTitle ?? '',
+      sourceUrl: currentState?.tab?.url || target.url,
+      embedSourceUrl: s.embedSourceUrl !== false,
+      comment: s.defaultMetadataComment || '',
+    },
+    ...(s.defaultThumbnailMode && s.defaultThumbnailMode !== 'none'
+      ? {
+          thumbnail: {
+            mode: s.defaultThumbnailMode,
+            url: currentState?.pageMeta?.thumbnailUrl || '',
+            fallbackGenerate: true,
+            timestampSeconds: 5,
+            embed: true,
+            saveSidecar: Boolean(s.defaultThumbnailSaveSidecar),
+          },
+        }
+      : {}),
   };
   const res = await api.runtime.sendMessage({ type: 'startDownload', tabId: currentState?.tab?.id, job });
   setStatus(

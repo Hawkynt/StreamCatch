@@ -31,12 +31,14 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 VERSION = "0.1.0"
-PROTOCOL_VERSION = 2
+PROTOCOL_VERSION = 3
 DEFAULT_PORT = 8770
 COMPANION_HEADER = "X-StreamCatch"
 NATIVE_HOST_NAME = "io.github.hawkynt.streamcatch"
 GECKO_ID = "streamcatch@hawkynt.github.io"
-CONTAINERS = ("mkv", "mp4")
+CONTAINERS = ("mkv", "mp4", "webm", "mov", "avi", "ts", "flv")
+SUBTITLE_CONTAINERS = {"mkv", "mp4", "mov", "webm"}
+COVER_ART_CONTAINERS = {"mkv", "mp4", "mov"}
 
 DRM_SYSTEM_IDS = {
     "edef8ba9-79d6-4ace-a3c8-27dcd51d21ed": "Widevine",
@@ -1027,22 +1029,41 @@ def build_mux_command(
     audio_files: Optional[List[Tuple[Path, Dict[str, Any]]]] = None,
     subtitle_files: Optional[List[Tuple[Path, Dict[str, Any]]]] = None,
     keep_video_audio: bool = False,
+    video_language: Optional[str] = None,
     video_audio_language: Optional[str] = None,
+    metadata: Optional[Dict[str, Any]] = None,
+    thumbnail_file: Optional[Path] = None,
+    transcode_fallback: bool = False,
 ) -> List[str]:
     audio_files = audio_files or []
     subtitle_files = subtitle_files or []
+    meta_cfg = metadata if isinstance(metadata, dict) else {}
+    strip_existing = bool(meta_cfg.get("stripExisting"))
+    supports_subs = container in SUBTITLE_CONTAINERS
+    active_subs = subtitle_files if supports_subs else []
+    embed_cover = bool(thumbnail_file and video_file is not None and container in COVER_ART_CONTAINERS)
+
     cmd: List[str] = [ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error"]
     maps: List[str] = []
     meta: List[str] = []
+    extra_codec: List[str] = []
     idx = 0
 
     if video_file is not None:
         cmd.extend(["-i", str(video_file)])
         maps.extend(["-map", f"{idx}:v:0?"])
+        if video_language:
+            meta.extend(["-metadata:s:v:0", f"language={video_language}"])
+        if "videoTitle" in meta_cfg and meta_cfg["videoTitle"] is not None:
+            meta.extend(["-metadata:s:v:0", f"title={meta_cfg['videoTitle']}"])
+        elif strip_existing:
+            meta.extend(["-metadata:s:v:0", "title="])
         if keep_video_audio or not audio_files:
             maps.extend(["-map", f"{idx}:a?"])
             if video_audio_language and not audio_files:
                 meta.extend(["-metadata:s:a:0", f"language={video_audio_language}"])
+            if strip_existing and not audio_files:
+                meta.extend(["-metadata:s:a:0", "title="])
         idx += 1
 
     audio_out_idx = 0
@@ -1051,28 +1072,78 @@ def build_mux_command(
         maps.extend(["-map", f"{idx}:a:0"])
         if info.get("language"):
             meta.extend([f"-metadata:s:a:{audio_out_idx}", f"language={info['language']}"])
-        if info.get("title") or info.get("name"):
-            meta.extend([f"-metadata:s:a:{audio_out_idx}", f"title={info.get('title') or info.get('name')}"])
+        title_val = info.get("title") if info.get("title") is not None else info.get("name")
+        if title_val:
+            meta.extend([f"-metadata:s:a:{audio_out_idx}", f"title={title_val}"])
+        elif strip_existing:
+            meta.extend([f"-metadata:s:a:{audio_out_idx}", "title="])
         audio_out_idx += 1
         idx += 1
 
     sub_out_idx = 0
-    for sf, info in subtitle_files:
+    for sf, info in active_subs:
         cmd.extend(["-i", str(sf)])
         maps.extend(["-map", f"{idx}:s:0"])
         if info.get("language"):
             meta.extend([f"-metadata:s:s:{sub_out_idx}", f"language={info['language']}"])
-        if info.get("title") or info.get("name"):
-            meta.extend([f"-metadata:s:s:{sub_out_idx}", f"title={info.get('title') or info.get('name')}"])
+        title_val = info.get("title") if info.get("title") is not None else info.get("name")
+        if title_val:
+            meta.extend([f"-metadata:s:s:{sub_out_idx}", f"title={title_val}"])
+        elif strip_existing:
+            meta.extend([f"-metadata:s:s:{sub_out_idx}", "title="])
         sub_out_idx += 1
         idx += 1
 
+    if embed_cover and container in ("mp4", "mov"):
+        cmd.extend(["-i", str(thumbnail_file)])
+        maps.extend(["-map", f"{idx}:v:0"])
+        extra_codec.extend(["-c:v:1", "mjpeg", "-disposition:v:1", "attached_pic"])
+        idx += 1
+
+    if strip_existing:
+        cmd.extend(["-map_metadata", "-1"])
+
     cmd.extend(maps)
-    cmd.extend(["-c:v", "copy", "-c:a", "copy"])
-    if subtitle_files:
-        cmd.extend(["-c:s", "mov_text" if container == "mp4" else "srt"])
+
+    if transcode_fallback:
+        if container == "webm":
+            cmd.extend(["-c:v:0", "libvpx-vp9", "-crf", "32", "-b:v:0", "0", "-c:a", "libopus"])
+        elif container == "avi":
+            cmd.extend(["-c:v:0", "mpeg4", "-q:v", "4", "-c:a", "aac"])
+        else:
+            cmd.extend(["-c:v:0", "libx264", "-crf", "21", "-c:a", "aac"])
+    else:
+        cmd.extend(["-c:v:0", "copy", "-c:a", "copy"])
+
+    cmd.extend(extra_codec)
+
+    if active_subs:
+        sub_codec = "mov_text" if container in ("mp4", "mov") else ("webvtt" if container == "webm" else "srt")
+        cmd.extend(["-c:s", sub_codec])
+
+    if embed_cover and container == "mkv":
+        cmd.extend([
+            "-attach", str(thumbnail_file),
+            "-metadata:s:t", "mimetype=image/jpeg",
+            "-metadata:s:t", "filename=cover.jpg",
+        ])
+
+    if meta_cfg.get("title") is not None:
+        meta.extend(["-metadata", f"title={meta_cfg['title']}"])
+    src_url = str(meta_cfg.get("sourceUrl") or "").strip() if meta_cfg.get("embedSourceUrl") else ""
+    custom_comment = str(meta_cfg.get("comment") or "").strip()
+    if src_url:
+        meta.extend(["-metadata", f"purl={src_url}"])
+    comment_parts = []
+    if src_url:
+        comment_parts.append(f"Source: {src_url}")
+    if custom_comment:
+        comment_parts.append(custom_comment)
+    if comment_parts:
+        meta.extend(["-metadata", f"comment={' | '.join(comment_parts)}"])
+
     cmd.extend(meta)
-    if container == "mp4":
+    if container in ("mp4", "mov"):
         cmd.extend(["-movflags", "+faststart"])
     cmd.append(str(out_file))
     return cmd
@@ -1104,7 +1175,7 @@ def validate_job_payload(payload: Any) -> Optional[str]:
         return "DRM-protected streams cannot be downloaded"
     container = payload.get("container", "mkv")
     if container not in CONTAINERS:
-        return f"unsupported container: {container} (expected mkv or mp4)"
+        return f"unsupported container: {container} (expected one of: {', '.join(CONTAINERS)})"
     if not video and not audio and not subs:
         return "select at least one video, audio, or subtitle track"
     filename = str(payload.get("filename") or "").strip()
@@ -1605,6 +1676,64 @@ class CompanionApp:
             on_segments=on_segments,
         )
 
+    def _prepare_thumbnail(
+        self,
+        thumb_cfg: Any,
+        video_file: Optional[Path],
+        staging: Path,
+        headers: Dict[str, str],
+        cancel_ev: threading.Event,
+    ) -> Optional[Path]:
+        if not isinstance(thumb_cfg, dict):
+            return None
+        mode = str(thumb_cfg.get("mode") or "none").strip().lower()
+        if mode not in ("website", "generate"):
+            return None
+        cover_path = staging / "cover.jpg"
+
+        if mode == "website":
+            url = str(thumb_cfg.get("url") or "").strip()
+            if url:
+                try:
+                    raw, _ = self.downloader.fetch_bytes(url, headers=headers, cancel_event=cancel_ev)
+                    if raw:
+                        if raw[:3] == b"\xff\xd8\xff":
+                            cover_path.write_bytes(raw)
+                            return cover_path
+                        raw_path = staging / "raw_thumb"
+                        raw_path.write_bytes(raw)
+                        if self.ffmpeg:
+                            res = subprocess.run(
+                                [self.ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-i", str(raw_path), "-frames:v", "1", "-q:v", "2", str(cover_path)],
+                                stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE,
+                            )
+                            if res.returncode == 0 and cover_path.exists() and cover_path.stat().st_size > 0:
+                                return cover_path
+                except CancelledError:
+                    raise
+                except Exception:
+                    pass
+            if not thumb_cfg.get("fallbackGenerate", True):
+                return None
+            mode = "generate"
+
+        if mode == "generate" and video_file is not None and self.ffmpeg:
+            ts = max(0.0, float(thumb_cfg.get("timestampSeconds") or 5.0))
+            for seek in (ts, 0.0):
+                res = subprocess.run(
+                    [
+                        self.ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                        "-ss", f"{seek:.2f}", "-i", str(video_file),
+                        "-vframes", "1", "-q:v", "2", str(cover_path),
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+                if res.returncode == 0 and cover_path.exists() and cover_path.stat().st_size > 0:
+                    return cover_path
+        return None
+
     def _run_job(self, job_id: str, payload: Dict[str, Any], cancel_ev: threading.Event, stop_ev: threading.Event) -> None:
         staging = self.output_dir / ".streamcatch-tmp" / job_id
         staging.mkdir(parents=True, exist_ok=True)
@@ -1703,31 +1832,53 @@ class CompanionApp:
             audio_files = [(results[f"audio_{i}"], audio_specs[i]) for i in range(len(audio_specs))]
             sub_files = [(results[f"sub_{i}"], sub_specs[i]) for i in range(len(sub_specs))]
 
-            cmd = build_mux_command(
-                self.ffmpeg,
-                container=container,
-                out_file=part_path,
-                video_file=video_file,
-                audio_files=audio_files,
-                subtitle_files=sub_files,
-                keep_video_audio=bool(payload.get("keepVideoAudio")),
-                video_audio_language=payload.get("videoAudioLanguage"),
-            )
-            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            with self._lock:
-                self._procs[job_id] = proc
-            _, stderr = proc.communicate()
-            with self._lock:
-                self._procs.pop(job_id, None)
+            thumb_cfg = payload.get("thumbnail") if isinstance(payload.get("thumbnail"), dict) else None
+            thumb_file = self._prepare_thumbnail(thumb_cfg, video_file, staging, default_headers, cancel_ev) if thumb_cfg else None
+            embed_thumb = thumb_file if (thumb_file and thumb_cfg.get("embed", True)) else None
+
+            meta_cfg = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
+            video_lang = payload.get("videoLanguage") or (video_spec.get("language") if isinstance(video_spec, dict) else None)
+
+            def run_ffmpeg(transcode: bool) -> Tuple[int, str]:
+                cmd = build_mux_command(
+                    self.ffmpeg,
+                    container=container,
+                    out_file=part_path,
+                    video_file=video_file,
+                    audio_files=audio_files,
+                    subtitle_files=sub_files,
+                    keep_video_audio=bool(payload.get("keepVideoAudio")),
+                    video_language=video_lang,
+                    video_audio_language=payload.get("videoAudioLanguage"),
+                    metadata=meta_cfg,
+                    thumbnail_file=embed_thumb,
+                    transcode_fallback=transcode,
+                )
+                proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                with self._lock:
+                    self._procs[job_id] = proc
+                _, err_text = proc.communicate()
+                with self._lock:
+                    self._procs.pop(job_id, None)
+                return proc.returncode, err_text
+
+            rc, stderr = run_ffmpeg(False)
+            if rc != 0 and not cancel_ev.is_set():
+                part_path.unlink(missing_ok=True)
+                rc, stderr = run_ffmpeg(True)
 
             if cancel_ev.is_set():
                 part_path.unlink(missing_ok=True)
                 raise CancelledError("download cancelled")
-            if proc.returncode != 0:
+            if rc != 0:
                 part_path.unlink(missing_ok=True)
-                raise RuntimeError(f"ffmpeg failed ({proc.returncode}): {stderr.strip()}")
+                raise RuntimeError(f"ffmpeg failed ({rc}): {stderr.strip()}")
 
             os.replace(part_path, final_path)
+            if thumb_file and thumb_file.exists():
+                want_sidecar = bool(thumb_cfg.get("saveSidecar")) or not bool(thumb_cfg.get("embed", True)) or (container not in COVER_ART_CONTAINERS)
+                if want_sidecar:
+                    shutil.copyfile(thumb_file, final_path.with_suffix(".jpg"))
             self._update_job(job_id, state="done", outputPath=str(final_path), etaSeconds=0)
         except CancelledError:
             self._update_job(job_id, state="cancelled")

@@ -17,6 +17,12 @@ const DEFAULT_SETTINGS = {
   cleanTitle: true,
   connections: 8,
   useExtractor: true,
+  stripMetadata: true,
+  defaultVideoTitle: '',
+  embedSourceUrl: true,
+  defaultMetadataComment: '',
+  defaultThumbnailMode: 'none',
+  defaultThumbnailSaveSidecar: false,
   preferences: {
     preferredResolutions: ['2160p', '1080p', '720p', '480p'],
     preferredAudioLanguages: ['deu', 'eng'],
@@ -548,6 +554,26 @@ async function maybeAutoDownload(tabId, normUrl) {
       },
       audio: pickedAudio,
       subtitles: pickedSubs,
+      metadata: {
+        stripExisting: settings.stripMetadata !== false,
+        title: filename,
+        videoTitle: settings.defaultVideoTitle ?? '',
+        sourceUrl: finalCtx.pageUrl || candidate.url,
+        embedSourceUrl: settings.embedSourceUrl !== false,
+        comment: settings.defaultMetadataComment || '',
+      },
+      ...(settings.defaultThumbnailMode && settings.defaultThumbnailMode !== 'none'
+        ? {
+            thumbnail: {
+              mode: settings.defaultThumbnailMode,
+              url: finalCtx.pageMeta?.thumbnailUrl || '',
+              fallbackGenerate: true,
+              timestampSeconds: 5,
+              embed: true,
+              saveSidecar: Boolean(settings.defaultThumbnailSaveSidecar),
+            },
+          }
+        : {}),
     };
     const check = validateDownloadJob(job);
     if (!check.valid) {
@@ -927,6 +953,7 @@ async function probePageDom(tabId) {
       ogTitle: top.ogTitle || '',
       twitterTitle: top.twitterTitle || '',
       heading: top.heading || '',
+      thumbnailUrl: top.thumbnailUrl || '',
       media,
       tracks,
     };

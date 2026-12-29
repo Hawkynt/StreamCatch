@@ -246,28 +246,37 @@ priority titles or fallback) if, case-insensitively:
 - Basename is truncated to at most 180 UTF-8 code points (preserving room for `.mkv` / `.mp4` and
   duplicate counters ` (2)`).
 
-## 6. Track selection and MKV / MP4 muxing
+## 6. Track selection, metadata, thumbnails and multi-container muxing
 
 - Every download job specifies:
-  - `container`: `"mkv"` (default) or `"mp4"`.
-  - `video`: optional selected variant (`{ url, type, codecs, width, height, initUrl?, segments?, key?, headers? }`).
+  - `container`: `"mkv"` (default), `"mp4"`, `"webm"`, `"mov"`, `"avi"`, `"ts"`, or `"flv"`.
+  - `video`: optional selected variant (`{ url, type, codecs, width, height, language?, title?, initUrl?, segments?, key?, headers? }`).
   - `audio`: array of zero or more selected audio tracks (`{ url, type, language?, title?, codec?, initUrl?, segments?, key?, headers? }`).
   - `subtitles`: array of zero or more selected subtitle tracks (`{ url, format?, language?, title?, segments?, headers? }`).
+  - `videoLanguage`: optional 3-letter ISO 639-2 language tag applied to `-metadata:s:v:0 language=<iso639>`.
+  - `videoAudioLanguage`: optional 3-letter ISO 639-2 language tag applied to muxed video audio when no separate audio tracks are selected.
+  - `metadata`: optional `{ stripExisting?: boolean, title?: string, videoTitle?: string, sourceUrl?: string, embedSourceUrl?: boolean, comment?: string }`:
+    - When `stripExisting: true` (default for clean muxing), FFmpeg passes `-map_metadata -1` and clears inherited stream titles so release-group/encoder clutter inside source streams is removed.
+    - Sets container `-metadata title=<title>`, video stream `-metadata:s:v:0 title=<videoTitle>`, and when `embedSourceUrl` is true with a `sourceUrl`, embeds `-metadata purl=<sourceUrl>` and `-metadata comment="Source: <sourceUrl>"` (appending custom `comment` if provided).
+  - `thumbnail`: optional `{ mode: "none" | "website" | "generate", url?: string, timestampSeconds?: number, embed?: boolean, saveSidecar?: boolean }`:
+    - `"website"`: fetches the page's poster/`og:image`/`twitter:image` thumbnail URL (falling back to `"generate"` if fetching fails when `fallbackGenerate` is true).
+    - `"generate"`: extracts a JPEG frame from the downloaded video via FFmpeg (`-ss <ts> -vframes 1`).
+    - Embeds cover art in containers that support it (`mkv` via `-attach cover.jpg`, `mp4`/`mov` via `-disposition:v:1 attached_pic`), and writes a sidecar `<filename>.jpg` when `saveSidecar: true` or when the container (`avi`, `webm`, `ts`, `flv`) does not support embedded cover art.
   - At least one of `video`, `audio`, or `subtitles` must be selected.
 - **FFmpeg command construction (`build_mux_command`):**
-  - Inputs: video (if selected), each audio track in order, each subtitle track in order.
+  - Inputs: video (if selected), each audio track in order, each subtitle track in order, plus cover image input for `mp4`/`mov` when embedding a thumbnail.
   - Stream mapping: explicit `-map` for every input stream (`-map 0:v:0?`, `-map 0:a?` only when no
     separate audio tracks are selected or when the owner keeps muxed audio, `-map <i>:a:0` for each
-    selected audio track, `-map <j>:s:0` for each selected subtitle track).
-  - Default codec handling: `-c:v copy -c:a copy` (zero quality loss, fast remux). When `container == "mp4"`
-    and an audio/video codec is flagged incompatible with MP4 (or `remuxFallback: true` is requested
-    after a copy failure), FFmpeg falls back cleanly or converts subtitles (`-c:s mov_text` for MP4;
-    `-c:s srt` or `-c:s webvtt` / `copy` for MKV).
-  - Track metadata: for each audio track `k` and subtitle track `m`, sets
-    `-metadata:s:a:<k> language=<iso639>` and `-metadata:s:a:<k> title=<label>` (likewise `s:s:<m>`).
-    When no separate audio tracks are selected and `videoAudioLanguage` is provided (3-letter ISO
-    639-2 code), sets `-metadata:s:a:0 language=<iso639>` on the muxed video's audio stream.
-  - MP4 faststart: adds `-movflags +faststart` for `.mp4` outputs.
+    selected audio track, `-map <j>:s:0` for each selected subtitle track on subtitle-capable
+    containers: `mkv`, `mp4`, `mov`, `webm`).
+  - Default codec handling: `-c:v copy -c:a copy` (zero quality loss, fast remux). Subtitle codec:
+    `srt` (`mkv`), `mov_text` (`mp4`/`mov`), `webvtt` (`webm`); containers without standard embedded
+    text subtitle tracks (`avi`, `ts`, `flv`) omit subtitle muxing cleanly. If stream-copy fails on
+    strict containers (`webm`, `avi`, `flv`, `mp4`), the companion automatically retries with a
+    container-compatible transcode fallback.
+  - Track metadata: sets `language` and `title` on video (`s:v:0`), audio (`s:a:<k>`), and subtitle
+    (`s:s:<m>`) streams.
+  - Faststart: adds `-movflags +faststart` for `.mp4` and `.mov` outputs.
   - Atomic output: muxes to `<dest>.part.<ext>` inside the output directory and atomically renames to
     `<dest>.<ext>` (appending ` (2)`, ` (3)` if a file already exists unless `overwrite: true`).
 
@@ -365,11 +374,13 @@ HTTP endpoints:
   - Toggle **Show filtered (N)** to inspect suppressed items and why each was filtered.
   - Companion connection indicator (green up-to-date, amber offline or outdated when companion
     `version` / `protocolVersion` is older than expected) with copyable `sh`, `pwsh`, and `cmd`
-    commands to start or restart the companion.
+    commands to start/restart the companion or install missing optional/required components (`ffmpeg`, `yt-dlp`).
 - **Track picker & download manager (`src/ui/manager.html`):**
-  - Full-width view with three tabs: **Track Picker** (radio for video variant, checkboxes for
-    multiple audio tracks with flag + 3-letter ISO 639-2 language dropdowns, checkboxes for multiple
-    subtitle tracks, editable filename, container `MKV` / `MP4`, connection count), **All Open Tabs**
+  - Full-width view with three tabs: **Track Picker** (radio for video variant with flag + 3-letter
+    ISO 639-2 language dropdown, checkboxes for multiple audio tracks and multiple subtitle tracks
+    each with flag + ISO 639-2 language dropdowns, editable filename, container picker
+    `MKV`/`MP4`/`WebM`/`MOV`/`AVI`/`TS`/`FLV`, thumbnail source `None`/`Website`/`Generate frame`,
+    metadata cleaning & default title/source URL embedding, and connection count), **All Open Tabs**
     (overview of all open browser tabs with detected streams and one-click batch queueing for
     selected tabs), and **Downloads** (live queue with multi-segment progress bars, **Stop & Save**,
     **Cancel**, and **Clear finished**).

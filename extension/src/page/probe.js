@@ -3,15 +3,21 @@
   const metaContent = (sel) => document.querySelector(sel)?.getAttribute('content')?.trim() || '';
 
   let videoTitle = '';
+  let jsonLdThumb = '';
   for (const script of document.querySelectorAll('script[type="application/ld+json"]')) {
     try {
       const parsed = JSON.parse(script.textContent || '');
       const items = Array.isArray(parsed) ? parsed : (parsed['@graph'] || [parsed]);
       const vid = items.find((i) => i && String(i['@type'] || '').toLowerCase().includes('video'));
-      if (vid?.name) {
+      if (vid?.name && !videoTitle) {
         videoTitle = String(vid.name).trim();
-        break;
       }
+      if (vid?.thumbnailUrl && !jsonLdThumb) {
+        const rawT = Array.isArray(vid.thumbnailUrl) ? vid.thumbnailUrl[0] : vid.thumbnailUrl;
+        const candidateT = typeof rawT === 'string' ? rawT : (rawT?.url || '');
+        if (/^https?:\/\//i.test(candidateT)) jsonLdThumb = candidateT.trim();
+      }
+      if (videoTitle && jsonLdThumb) break;
     } catch {
       // ignore invalid JSON-LD
     }
@@ -20,6 +26,31 @@
   const ogTitle = metaContent('meta[property="og:title"]');
   const twitterTitle = metaContent('meta[name="twitter:title"]');
   const heading = document.querySelector('h1')?.textContent?.trim() || '';
+
+  let posterThumb = '';
+  for (const el of document.querySelectorAll('video[poster]')) {
+    try {
+      const abs = new URL(el.getAttribute('poster'), location.href).href;
+      if (/^https?:\/\//i.test(abs)) { posterThumb = abs; break; }
+    } catch {
+      // ignore invalid poster URL
+    }
+  }
+  const resolveMetaImg = (sel) => {
+    const raw = metaContent(sel);
+    if (!raw) return '';
+    try {
+      const abs = new URL(raw, location.href).href;
+      return /^https?:\/\//i.test(abs) ? abs : '';
+    } catch {
+      return '';
+    }
+  };
+  const thumbnailUrl = posterThumb
+    || jsonLdThumb
+    || resolveMetaImg('meta[property="og:image"]')
+    || resolveMetaImg('meta[name="twitter:image"]')
+    || '';
 
   const media = [];
   const tracks = [];
@@ -47,5 +78,5 @@
     }
   }
 
-  return { pageUrl: location.href, videoTitle, ogTitle, twitterTitle, heading, media, tracks };
+  return { pageUrl: location.href, videoTitle, ogTitle, twitterTitle, heading, thumbnailUrl, media, tracks };
 })();
