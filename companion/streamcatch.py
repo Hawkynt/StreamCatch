@@ -1879,11 +1879,7 @@ def _clean_lookup_query(raw_title: str, page_url: str = "") -> Tuple[str, Option
     return show_part or s, year, season, episode, ep_title
 
 
-def _fetch_wikidata_labels(qid_wd: str) -> Dict[str, str]:
-    wd_ent = _http_get_json(
-        f"https://www.wikidata.org/w/api.php?action=wbgetentities&ids={urllib.parse.quote(qid_wd)}&props=labels&languages=de|en|fr|es|ja|it&format=json"
-    )
-    labels = (((wd_ent or {}).get("entities") or {}).get(qid_wd) or {}).get("labels") or {}
+def _extract_wikidata_lang_map(labels: Dict[str, Any]) -> Dict[str, str]:
     lang_map = {"de": ("ger", "deu"), "en": ("eng",), "fr": ("fra",), "es": ("spa",), "ja": ("jpn",), "it": ("ita",)}
     out: Dict[str, str] = {}
     for w_lang, codes in lang_map.items():
@@ -1892,6 +1888,106 @@ def _fetch_wikidata_labels(qid_wd: str) -> Dict[str, str]:
             for c in codes:
                 out[c] = str(val)
     return out
+
+
+def _fetch_wikidata_labels(qid_wd: str) -> Dict[str, str]:
+    wd_ent = _http_get_json(
+        f"https://www.wikidata.org/w/api.php?action=wbgetentities&ids={urllib.parse.quote(qid_wd)}&props=labels&languages=de|en|fr|es|ja|it&format=json"
+    )
+    labels = (((wd_ent or {}).get("entities") or {}).get(qid_wd) or {}).get("labels") or {}
+    return _extract_wikidata_lang_map(labels)
+
+
+def _lookup_wikidata_episode_labels(
+    showname: str,
+    episodename: str,
+    season: Optional[int] = None,
+    episode: Optional[int] = None,
+    alt_ep_title: str = "",
+) -> Dict[str, str]:
+    if not showname or not (episodename or alt_ep_title):
+        return {}
+    show_low = showname.lower()
+    ep_low = episodename.lower()
+    alt_low = str(alt_ep_title or "").strip().lower()
+
+    candidate_qids: List[str] = []
+    queries: List[str] = []
+    if episodename:
+        queries.append(f'"{episodename}" "{showname}"')
+        queries.append(f'"{episodename}" {showname} episode')
+    if alt_ep_title and alt_low != ep_low:
+        queries.append(f'"{alt_ep_title}" "{showname}"')
+
+    for q in queries:
+        res = _http_get_json(
+            f"https://www.wikidata.org/w/api.php?action=query&list=search&srsearch={urllib.parse.quote(q)}&srnamespace=0&srlimit=6&format=json"
+        )
+        hits = ((res or {}).get("query") or {}).get("search")
+        if isinstance(hits, list):
+            for h in hits:
+                qid = str(h.get("title") or "")
+                if qid.startswith("Q") and qid not in candidate_qids:
+                    candidate_qids.append(qid)
+        if candidate_qids:
+            break
+
+    # Fallback to label prefix search if full-text returned nothing
+    if not candidate_qids and episodename:
+        wd_ep_s = _http_get_json(
+            f"https://www.wikidata.org/w/api.php?action=wbsearchentities&search={urllib.parse.quote(episodename)}&language=en&format=json&limit=8"
+        )
+        hits = (wd_ep_s or {}).get("search")
+        if isinstance(hits, list):
+            for h in hits:
+                qid = str(h.get("id") or "")
+                if qid.startswith("Q") and qid not in candidate_qids:
+                    candidate_qids.append(qid)
+
+    if not candidate_qids:
+        return {}
+
+    ids_param = "|".join(candidate_qids[:8])
+    wd_ent = _http_get_json(
+        f"https://www.wikidata.org/w/api.php?action=wbgetentities&ids={urllib.parse.quote(ids_param)}&props=labels|descriptions&languages=de|en|fr|es|ja|it&format=json"
+    )
+    entities = (wd_ent or {}).get("entities")
+    if not isinstance(entities, dict):
+        return {}
+
+    se_re = None
+    if season is not None and episode is not None:
+        se_re = re.compile(rf"\bS0?{int(season)}\s*E0?{int(episode)}\b", flags=re.I)
+
+    best_score = 0
+    best_labels: Dict[str, Any] = {}
+    for qid in candidate_qids[:8]:
+        ent = entities.get(qid)
+        if not isinstance(ent, dict):
+            continue
+        labels = ent.get("labels") or {}
+        descs = ent.get("descriptions") or {}
+        desc_all = " ".join(str((d or {}).get("value") or "").lower() for d in descs.values())
+        lbl_all = [str((l or {}).get("value") or "").lower() for l in labels.values()]
+        is_ep_desc = any(w in desc_all for w in ("episode", "folge", "épisode", "episodio", "episod"))
+        if not is_ep_desc:
+            continue
+        score = 1
+        if show_low in desc_all:
+            score += 5
+        if ep_low and any(l == ep_low for l in lbl_all):
+            score += 4
+        if alt_low and any(l == alt_low for l in lbl_all):
+            score += 3
+        if se_re and se_re.search(desc_all):
+            score += 6
+        if score > best_score:
+            best_score = score
+            best_labels = labels
+
+    if best_score < 6:
+        return {}
+    return _extract_wikidata_lang_map(best_labels)
 
 
 def lookup_media_metadata(payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -2018,26 +2114,15 @@ def lookup_media_metadata(payload: Dict[str, Any]) -> Dict[str, Any]:
 
         # 4) Wikidata localized episode title lookup (German, French, Spanish, Japanese, Italian, English)
         if kind == "show" and episodename and showname:
-            ep_qid = None
-            show_low = showname.lower()
-            for q_ep in (f"{episodename} {showname}", episodename):
-                wd_ep_s = _http_get_json(
-                    f"https://www.wikidata.org/w/api.php?action=wbsearchentities&search={urllib.parse.quote(q_ep)}&language=en&format=json&limit=5"
-                )
-                hits = (wd_ep_s or {}).get("search") if isinstance(wd_ep_s, dict) else None
-                if isinstance(hits, list):
-                    for h in hits:
-                        desc = str(h.get("description") or "").lower()
-                        lbl = str(h.get("label") or "").lower()
-                        if ("episode" in desc or "folge" in desc) and (show_low in desc or lbl == episodename.lower()):
-                            ep_qid = h.get("id")
-                            break
-                if ep_qid:
-                    break
-            if ep_qid:
-                ep_loc = _fetch_wikidata_labels(ep_qid)
-                if ep_loc:
-                    episode_titles.update(ep_loc)
+            ep_loc = _lookup_wikidata_episode_labels(
+                showname,
+                episodename,
+                season=season,
+                episode=episode,
+                alt_ep_title=parsed_ep_title,
+            )
+            if ep_loc:
+                episode_titles.update(ep_loc)
 
     return {
         "ok": True,

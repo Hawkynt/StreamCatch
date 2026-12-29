@@ -2103,6 +2103,48 @@ class CompanionTests(unittest.TestCase):
         self.assertTrue(streamcatch._imdb_title_matches("Dexter", "Dexter"))
         self.assertTrue(streamcatch._imdb_title_matches("Die Hard", "Die Hard"))
 
+    def test_wikidata_episode_picker_disambiguates_common_title_using_show_and_season_episode(self):
+        import streamcatch
+
+        calls: list[str] = []
+
+        def fake_get_json(url: str, timeout: float = 4.0):
+            calls.append(url)
+            if "list=search" in url and "Beauty" in url and "Dexter" in url:
+                return {
+                    "query": {
+                        "search": [
+                            {"title": "Q179673"},
+                            {"title": "Q21694016"},
+                        ]
+                    }
+                }
+            if "action=wbgetentities" in url:
+                return {
+                    "entities": {
+                        "Q179673": {
+                            "labels": {"en": {"value": "Beauty and the Beast"}, "de": {"value": "Die Schöne und das Biest"}},
+                            "descriptions": {"en": {"value": "1991 animated film directed by Gary Trousdale"}},
+                        },
+                        "Q21694016": {
+                            "labels": {"en": {"value": "Beauty and the Beast"}, "de": {"value": "Der Mörder und das Biest"}, "it": {"value": "La bella e la bestia"}},
+                            "descriptions": {"en": {"value": "episode of Dexter (S5 E4)"}, "de": {"value": "Folge von Dexter"}},
+                        },
+                    }
+                }
+            return None
+
+        orig = streamcatch._http_get_json
+        streamcatch._http_get_json = fake_get_json
+        try:
+            loc = streamcatch._lookup_wikidata_episode_labels("Dexter", "Beauty and the Beast", season=5, episode=4)
+            self.assertEqual(loc.get("ger"), "Der Mörder und das Biest")
+            self.assertEqual(loc.get("deu"), "Der Mörder und das Biest")
+            self.assertEqual(loc.get("eng"), "Beauty and the Beast")
+            self.assertEqual(loc.get("ita"), "La bella e la bestia")
+        finally:
+            streamcatch._http_get_json = orig
+
     def test_pause_and_resume_preserves_completed_segments_and_finishes_cleanly(self):
         import streamcatch
 
