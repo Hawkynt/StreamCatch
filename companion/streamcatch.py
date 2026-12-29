@@ -2753,11 +2753,24 @@ class CompanionApp:
         stored_payload = copy.deepcopy(payload)
         has_async_meta = isinstance(stored_payload.get("metadataQuery"), dict) and not isinstance(stored_payload.get("resolvedMeta"), dict)
         temp_file = f".streamcatch-{job_id}.part.{container}"
+        meta_src_url = str((stored_payload.get("metadata") or {}).get("sourceUrl") or "")
+        page_host = str(stored_payload.get("pageHost") or "").strip().lower()
+        if not page_host and meta_src_url:
+            page_host = self.downloader._host_key(meta_src_url)
+        hoster_host = str(stored_payload.get("hosterHost") or "").strip().lower()
+        if not hoster_host:
+            ref_hdr = str((stored_payload.get("headers") or {}).get("Referer") or (stored_payload.get("headers") or {}).get("referer") or "")
+            if ref_hdr:
+                hoster_host = self.downloader._host_key(ref_hdr)
+        favicon_url = str(stored_payload.get("faviconUrl") or "").strip()
         job = {
             "id": job_id,
             "sourceUrl": source_url,
             "videoUrl": video_url,
             "host": host_name,
+            "pageHost": page_host,
+            "hosterHost": hoster_host,
+            "faviconUrl": favicon_url,
             "filename": filename,
             "container": container,
             "tempFile": temp_file,

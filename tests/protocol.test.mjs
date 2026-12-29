@@ -14,6 +14,7 @@ import {
   buildComponentInstallCommands,
   resolveEffectiveUserAgent,
   formatConcurrencyBadge,
+  resolveHosterFavicon,
 } from '../extension/src/domain/protocol.js';
 
 test('protocol constants match specification', () => {
@@ -235,4 +236,41 @@ test('resolveEffectiveUserAgent supports browser cloning, request passthrough, c
     resolveEffectiveUserAgent({ mode: 'custom', browserUserAgent: browserUA, customUserAgent: 'CustomAgent/2.0' }),
     'CustomAgent/2.0',
   );
+});
+
+test('resolveHosterFavicon picks embedded hoster favicon or tab favicon with clean CDN tooltip and fallback', () => {
+  // Direct hoster tab: uses captured browser favIconUrl first, falls back to /favicon.ico
+  const direct = resolveHosterFavicon({
+    host: 'edge-cdn.media-net.example',
+    pageHost: 'hoster.example',
+    faviconUrl: 'https://hoster.example/assets/icon.png',
+    metadata: { sourceUrl: 'https://hoster.example/v/abc123' },
+  });
+  assert.equal(direct.host, 'hoster.example');
+  assert.equal(direct.primaryUrl, 'https://hoster.example/assets/icon.png');
+  assert.equal(direct.fallbackUrl, 'https://hoster.example/favicon.ico');
+  assert.equal(direct.monogram, 'H');
+  assert.match(direct.tooltip, /hoster\.example/i);
+  assert.match(direct.tooltip, /edge-cdn\.media-net\.example/i);
+
+  // Embedded iframe hoster: prefers actual iframe hoster's favicon over parent page favicon
+  const iframe = resolveHosterFavicon({
+    host: 'cdn1.stream.example',
+    hosterHost: 'embed-player.example',
+    pageHost: 'catalog.example',
+    faviconUrl: 'https://catalog.example/favicon.ico',
+    metadata: { sourceUrl: 'https://catalog.example/watch/ep1' },
+  });
+  assert.equal(iframe.host, 'embed-player.example');
+  assert.equal(iframe.primaryUrl, 'https://embed-player.example/favicon.ico');
+  assert.equal(iframe.fallbackUrl, 'https://catalog.example/favicon.ico');
+  assert.equal(iframe.monogram, 'E');
+
+  // Legacy job without faviconUrl/pageHost still derives host from metadata.sourceUrl
+  const legacy = resolveHosterFavicon({
+    host: 'cdn.example',
+    metadata: { sourceUrl: 'https://www.videos.example.org/watch/1' },
+  });
+  assert.equal(legacy.host, 'videos.example.org');
+  assert.equal(legacy.primaryUrl, 'https://videos.example.org/favicon.ico');
 });

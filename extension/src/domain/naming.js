@@ -277,6 +277,7 @@ export function selectFilenameContext(snapshot = null, live = null) {
       tabTitle: live?.tabTitle || '',
       pageUrl: live?.pageUrl || '',
       domain: live?.domain || '',
+      favIconUrl: live?.favIconUrl || '',
       pageMeta: live?.pageMeta || null,
     };
   }
@@ -285,6 +286,7 @@ export function selectFilenameContext(snapshot = null, live = null) {
       tabTitle: snapshot.tabTitle || '',
       pageUrl: snapshot.pageUrl || '',
       domain: snapshot.domain || '',
+      favIconUrl: snapshot.favIconUrl || '',
       pageMeta: snapshot.pageMeta || null,
     };
   }
@@ -292,6 +294,7 @@ export function selectFilenameContext(snapshot = null, live = null) {
     tabTitle: live.tabTitle || snapshot.tabTitle || '',
     pageUrl: snapshot.pageUrl || live.pageUrl || '',
     domain: snapshot.domain || live.domain || '',
+    favIconUrl: live.favIconUrl || snapshot.favIconUrl || '',
     pageMeta: live.pageMeta || snapshot.pageMeta || null,
   };
 }

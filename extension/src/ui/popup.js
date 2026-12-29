@@ -8,6 +8,7 @@ import {
   buildCompanionCommands,
   buildComponentInstallCommands,
   formatConcurrencyBadge,
+  resolveHosterFavicon,
 } from '../domain/protocol.js';
 
 const api = (globalThis.browser?.runtime?.id ? globalThis.browser : null)
@@ -391,13 +392,45 @@ function renderPopupDownloads(jobs) {
 
     const top = document.createElement('div');
     top.className = 'top';
+    const fav = resolveHosterFavicon(j);
+    const makeFavFallback = () => {
+      const sp = document.createElement('span');
+      sp.className = 'job-favicon-fallback';
+      sp.textContent = fav.monogram;
+      sp.title = fav.tooltip;
+      return sp;
+    };
+    let favEl;
+    if (fav.primaryUrl) {
+      const img = document.createElement('img');
+      img.className = 'job-favicon';
+      img.width = 16;
+      img.height = 16;
+      img.alt = fav.host || '';
+      img.title = fav.tooltip;
+      img.decoding = 'async';
+      img.referrerPolicy = 'no-referrer';
+      let triedFb = false;
+      img.onerror = () => {
+        if (!triedFb && fav.fallbackUrl) {
+          triedFb = true;
+          img.src = fav.fallbackUrl;
+          return;
+        }
+        img.replaceWith(makeFavFallback());
+      };
+      img.src = fav.primaryUrl;
+      favEl = img;
+    } else {
+      favEl = makeFavFallback();
+    }
     const name = document.createElement('span');
     name.className = 'name';
     name.textContent = `${j.filename}.${j.container || 'mkv'}`;
     const b = document.createElement('span');
-    b.className = `badge ${j.state === 'done' ? 'mp4' : j.state === 'failed' ? 'drm' : j.state === 'recording' ? 'live' : ''}`;
-    b.textContent = j.state === 'recording' ? 'LIVE' : j.state;
-    top.append(name, b);
+    b.className = `badge ${j.state === 'done' ? 'mp4' : j.state === 'failed' ? 'drm' : j.state === 'recording' ? 'live' : j.state === 'paused' ? 'paused' : ''}`;
+    b.textContent = j.state === 'recording' ? 'LIVE' : (j.state === 'paused' ? 'PAUSED' : j.state);
+    top.append(favEl, name, b);
 
     if (j.autoAdjusted && ['queued', 'downloading', 'recording'].includes(j.state)) {
       const cb = formatConcurrencyBadge({

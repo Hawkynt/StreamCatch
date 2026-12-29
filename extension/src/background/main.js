@@ -724,6 +724,9 @@ async function maybeAutoDownload(tabId, normUrl) {
       filename,
       connections: settings.connections ?? 'auto',
       headers: applyUserAgentPolicy(candidate.headers, settings),
+      pageHost: finalCtx.domain || host,
+      hosterHost: tabHost(candidate.headers?.Referer || candidate.headers?.Origin || '') || finalCtx.domain || host,
+      faviconUrl: finalCtx.favIconUrl || tab?.favIconUrl || '',
       video: {
         url: best?.url || candidate.url,
         type: best?.type || candidate.streamType || 'progressive',
@@ -1023,6 +1026,7 @@ api.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
         tabTitle: changeInfo.title || '',
         pageUrl: changeInfo.url,
         domain: tabHost(changeInfo.url),
+        favIconUrl: changeInfo.favIconUrl || tab?.favIconUrl || '',
         pageMeta: null,
       });
       void persistTab(tabId);
@@ -1031,12 +1035,13 @@ api.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
       void updateTabBadge(tabId);
     }
   }
-  if (changeInfo.title && tab?.url) {
+  if ((changeInfo.title || changeInfo.favIconUrl) && tab?.url) {
     const cur = tabContextCache.get(tabId);
     tabContextCache.set(tabId, {
-      tabTitle: changeInfo.title,
+      tabTitle: changeInfo.title || cur?.tabTitle || tab.title || '',
       pageUrl: tab.url,
       domain: tabHost(tab.url),
+      favIconUrl: changeInfo.favIconUrl || tab.favIconUrl || (cur?.pageUrl === tab.url ? cur.favIconUrl : '') || '',
       pageMeta: cur?.pageUrl === tab.url ? cur.pageMeta : null,
     });
   }
@@ -1047,6 +1052,7 @@ api.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
       tabTitle: tab.title || cur?.tabTitle || '',
       pageUrl: tab.url,
       domain: tabHost(tab.url),
+      favIconUrl: tab.favIconUrl || (cur?.pageUrl === tab.url ? cur.favIconUrl : '') || '',
       pageMeta: cur?.pageUrl === tab.url ? cur.pageMeta : null,
     });
     void scanTabDomAndBadge(tabId, tab.url);
@@ -1241,7 +1247,7 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
         return {
           ok: true,
-          tab: { id: tab.id, url: tab.url, title: tab.title },
+          tab: { id: tab.id, url: tab.url, title: tab.title, favIconUrl: tab.favIconUrl || '' },
           pageMeta,
           suggestedFilename,
           autoEvent: autoEvents.get(tab.id) || null,
@@ -1302,8 +1308,23 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
       case 'startDownload': {
         const settings = await getSettings();
+        let tabFav = msg.job?.faviconUrl || '';
+        let tabPageHost = msg.job?.pageHost || '';
+        if ((!tabFav || !tabPageHost) && Number.isInteger(msg.tabId)) {
+          try {
+            const t = await api.tabs.get(msg.tabId);
+            if (!tabFav && t?.favIconUrl) tabFav = t.favIconUrl;
+            if (!tabPageHost && t?.url) tabPageHost = tabHost(t.url);
+          } catch {
+            // ignore
+          }
+        }
+        const refHost = tabHost(msg.job?.headers?.Referer || msg.job?.headers?.Origin || '');
         const payload = {
           ...msg.job,
+          ...(tabFav ? { faviconUrl: tabFav } : {}),
+          ...(tabPageHost ? { pageHost: tabPageHost } : {}),
+          ...(refHost && !msg.job?.hosterHost ? { hosterHost: refHost } : {}),
           headers: applyUserAgentPolicy(msg.job?.headers, settings),
         };
         const check = validateDownloadJob(payload);

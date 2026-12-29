@@ -8,6 +8,7 @@ import {
   buildCompanionCommands,
   buildComponentInstallCommands,
   formatConcurrencyBadge,
+  resolveHosterFavicon,
 } from '../domain/protocol.js';
 import { BUILTIN_TEMPLATE_PRESETS, resolvePresetById, applyMediaPreset } from '../domain/templates.js';
 
@@ -571,6 +572,37 @@ function renderHostLimits(hosts = {}) {
   }
 }
 
+function createHosterFaviconEl(job) {
+  const fav = resolveHosterFavicon(job);
+  const makeFallback = () => {
+    const sp = document.createElement('span');
+    sp.className = 'job-favicon-fallback';
+    sp.textContent = fav.monogram;
+    sp.title = fav.tooltip;
+    return sp;
+  };
+  if (!fav.primaryUrl) return makeFallback();
+  const img = document.createElement('img');
+  img.className = 'job-favicon';
+  img.width = 16;
+  img.height = 16;
+  img.alt = fav.host || '';
+  img.title = fav.tooltip;
+  img.decoding = 'async';
+  img.referrerPolicy = 'no-referrer';
+  let triedFallback = false;
+  img.onerror = () => {
+    if (!triedFallback && fav.fallbackUrl) {
+      triedFallback = true;
+      img.src = fav.fallbackUrl;
+      return;
+    }
+    img.replaceWith(makeFallback());
+  };
+  img.src = fav.primaryUrl;
+  return img;
+}
+
 const expandedJobMetaIds = new Set();
 
 function formatRetrievedMetaShort(rm) {
@@ -1028,6 +1060,7 @@ function renderJobsInto(box, jobs, withCheckboxes = false) {
       };
       top.appendChild(cb);
     }
+    const favEl = createHosterFaviconEl(j);
     const name = document.createElement('span');
     name.className = 'name';
     name.textContent = `${j.filename}.${j.container}`;
@@ -1035,7 +1068,7 @@ function renderJobsInto(box, jobs, withCheckboxes = false) {
     badge.className = `badge ${j.state === 'done' ? 'mp4' : j.state === 'failed' ? 'drm' : j.state === 'recording' ? 'live' : j.state === 'paused' ? 'paused' : ''}`;
     badge.dataset.jobStateBadge = '1';
     badge.textContent = j.state === 'recording' ? 'LIVE REC' : (j.state === 'paused' ? 'PAUSED' : j.state);
-    top.append(name, badge);
+    top.append(favEl, name, badge);
 
     const metaSt = document.createElement('span');
     metaSt.className = `badge muted${(isActive && (j.metadataStatus === 'resolving' || j.metadataStatus === 'edited')) ? '' : ' hidden'}`;
@@ -1596,6 +1629,8 @@ document.getElementById('start-btn').addEventListener('click', async () => {
     filename,
     connections: parseConnInput(document.getElementById('connections').value, 'auto'),
     headers: activeStream.headers || {},
+    ...(lastTabState?.host ? { pageHost: lastTabState.host } : {}),
+    ...(lastTabState?.tab?.favIconUrl ? { faviconUrl: lastTabState.tab.favIconUrl } : {}),
     video,
     audio,
     subtitles,

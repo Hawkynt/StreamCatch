@@ -224,6 +224,65 @@ export function formatConcurrencyBadge({
   };
 }
 
+function cleanHostname(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  if (/^https?:\/\//i.test(s)) {
+    try {
+      return new URL(s).hostname.toLowerCase().replace(/^www\./, '');
+    } catch {
+      return '';
+    }
+  }
+  return s.toLowerCase().replace(/^www\./, '').replace(/:\d+$/, '');
+}
+
+function isSafeFaviconUrl(url) {
+  const s = String(url || '').trim();
+  return /^https?:\/\//i.test(s) || /^data:image\//i.test(s);
+}
+
+export function resolveHosterFavicon(job = {}) {
+  const pageHost = cleanHostname(job?.pageHost || job?.metadata?.sourceUrl || '');
+  const hosterHost = cleanHostname(job?.hosterHost || '');
+  const mediaHost = cleanHostname(job?.host || job?.videoUrl || job?.sourceUrl || '');
+  const displayHost = hosterHost || pageHost || mediaHost || '';
+  const storedFavicon = isSafeFaviconUrl(job?.faviconUrl) ? String(job.faviconUrl).trim() : '';
+
+  const isEmbeddedHoster = Boolean(hosterHost && pageHost && hosterHost !== pageHost);
+  let primaryUrl = '';
+  let fallbackUrl = '';
+
+  if (isEmbeddedHoster) {
+    primaryUrl = `https://${hosterHost}/favicon.ico`;
+    fallbackUrl = storedFavicon || (pageHost ? `https://${pageHost}/favicon.ico` : '');
+  } else if (storedFavicon) {
+    primaryUrl = storedFavicon;
+    fallbackUrl = displayHost ? `https://${displayHost}/favicon.ico` : '';
+  } else if (displayHost) {
+    primaryUrl = `https://${displayHost}/favicon.ico`;
+    fallbackUrl = mediaHost && mediaHost !== displayHost ? `https://${mediaHost}/favicon.ico` : '';
+  }
+  if (fallbackUrl === primaryUrl) fallbackUrl = '';
+
+  const letterMatch = displayHost.match(/[a-z0-9]/i);
+  const monogram = letterMatch ? letterMatch[0].toUpperCase() : '?';
+  const tipParts = [];
+  if (displayHost) tipParts.push(`Hoster: ${displayHost}`);
+  if (pageHost && pageHost !== displayHost) tipParts.push(`Page: ${pageHost}`);
+  if (mediaHost && mediaHost !== displayHost && mediaHost !== pageHost) tipParts.push(`CDN: ${mediaHost}`);
+
+  return {
+    host: displayHost,
+    pageHost,
+    mediaHost,
+    primaryUrl,
+    fallbackUrl,
+    monogram,
+    tooltip: tipParts.join(' · ') || 'Stream hoster',
+  };
+}
+
 export function validateDownloadJob(job) {
   if (!job || typeof job !== 'object') {
     return { valid: false, error: 'job payload must be an object' };
