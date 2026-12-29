@@ -19,7 +19,7 @@ const DEMO_STATE = {
   host: 'video.example.org',
   suggestedFilename: 'Alpine Winter Documentary',
   effective: { matchedPattern: '*.example.org', minSizeBytes: 524288, minDurationSeconds: 15, minHeight: 240, autoDownload: true },
-  companion: { ok: true, version: '0.1.0', protocolVersion: 5, ffmpeg: true, ytdlp: true, activeJobs: 2 },
+  companion: { ok: true, version: '0.1.0', protocolVersion: 7, ffmpeg: true, ytdlp: true, activeJobs: 2 },
   demoJobs: [
     {
       id: 'j1',
@@ -31,11 +31,32 @@ const DEMO_STATE = {
       segmentsDone: 142,
       segmentsTotal: 220,
       speedBps: 18_400_000,
+      host: 'cdn1.example.org',
+      hosterHost: 'streamhub.example.org',
       mediaInfo: { width: 1920, height: 1080, vcodec: 'hevc', acodec: 'eac3', channels: '5.1', bitrateKbps: 4800 },
       segmentStates: [
         { start: 0.0, span: 0.25, done: 1.0, state: 'done' },
         { start: 0.25, span: 0.25, done: 0.72, state: 'active' },
         { start: 0.5, span: 0.25, done: 0.45, state: 'active' },
+        { start: 0.75, span: 0.25, done: 0.0, state: 'pending' },
+      ],
+    },
+    {
+      id: 'j2',
+      filename: 'Northern Lights - S02E03',
+      container: 'mkv',
+      state: 'paused',
+      bytesDownloaded: 128_000_000,
+      totalBytes: 310_000_000,
+      segmentsDone: 58,
+      segmentsTotal: 140,
+      speedBps: 0,
+      host: 'edge4.archive.example.net',
+      hosterHost: 'archive.example.net',
+      segmentStates: [
+        { start: 0.0, span: 0.25, done: 1.0, state: 'done' },
+        { start: 0.25, span: 0.25, done: 0.65, state: 'paused' },
+        { start: 0.5, span: 0.25, done: 0.0, state: 'pending' },
         { start: 0.75, span: 0.25, done: 0.0, state: 'pending' },
       ],
     },
@@ -346,7 +367,7 @@ function renderPopupDownloads(jobs) {
   const el = document.getElementById('popup-downloads');
   const hdrCnt = document.getElementById('hdr-dl-count');
   const list = Array.isArray(jobs) ? jobs : [];
-  const active = list.filter((j) => ['queued', 'probing', 'downloading', 'recording', 'muxing'].includes(j.state));
+  const active = list.filter((j) => ['queued', 'probing', 'downloading', 'paused', 'recording', 'muxing'].includes(j.state));
   if (hdrCnt) hdrCnt.textContent = String(active.length > 0 ? active.length : list.length);
   if (!el) return;
 
@@ -460,8 +481,9 @@ function renderPopupDownloads(jobs) {
     if (j.state === 'queued' || j.state === 'probing' || j.state === 'downloading') {
       const pauseBtn = document.createElement('button');
       pauseBtn.className = 'btn sm secondary';
-      pauseBtn.textContent = '⏸';
+      pauseBtn.innerHTML = '<svg width="10" height="10" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true"><rect x="2" y="1.5" width="3" height="9" rx="0.8"/><rect x="7" y="1.5" width="3" height="9" rx="0.8"/></svg>';
       pauseBtn.title = 'Pause download';
+      pauseBtn.setAttribute('aria-label', 'Pause download');
       pauseBtn.onclick = async () => {
         if (!api) return;
         await api.runtime.sendMessage({ type: 'pauseJob', jobId: j.id });
@@ -471,8 +493,9 @@ function renderPopupDownloads(jobs) {
     } else if (j.state === 'paused') {
       const resumeBtn = document.createElement('button');
       resumeBtn.className = 'btn sm';
-      resumeBtn.textContent = '▶';
+      resumeBtn.innerHTML = '<svg width="10" height="10" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true"><polygon points="2.5,1.5 10.5,6 2.5,10.5"/></svg>';
       resumeBtn.title = 'Resume download';
+      resumeBtn.setAttribute('aria-label', 'Resume download');
       resumeBtn.onclick = async () => {
         if (!api) return;
         await api.runtime.sendMessage({ type: 'resumeJob', jobId: j.id });

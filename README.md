@@ -19,8 +19,8 @@
 
 > A cross-browser media stream detector and adaptive multi-segment downloader for Chrome, Vivaldi,
 > Edge, Brave and Firefox on Linux, Windows and macOS — pick exact video, audio and subtitle tracks,
-> auto-detect Movie/Show metadata with localized stream naming, filter noise per domain, and mux
-> straight into MKV, MP4, WebM, MOV, AVI, TS or FLV.
+> monitor live throughput on the Downloads Dashboard, auto-detect Movie/Show metadata with localized
+> stream naming, filter noise per domain, and mux straight into MKV, MP4, WebM, MOV, AVI, TS or FLV.
 
 ![The StreamCatch toolbar popup](screenshots/popup.png)
 
@@ -46,30 +46,40 @@ third-party cloud relays.
   filters depend on internal stream properties (codecs, bitrate, audio channels, duration, track
   counts) and as soon as the first block of any download arrives, surfacing `HEVC`, `AV1`, `H264`,
   `EAC3`, `AAC`, `OPUS`, bitrate, channels (`5.1`, `2.0`), resolution and framerate live.
-- **Multi-container muxing, exact track picking & live metadata editing** — remux selected video,
-  multiple audio tracks and multiple subtitle tracks directly into **MKV**, **MP4**, **WebM**,
-  **MOV**, **AVI**, **TS** or **FLV** (with automatic codec transcode fallback when stream copy is
-  incompatible). Every video, audio and subtitle track has a flag + 3-letter ISO 639-2 language
-  picker and editable MKV/MP4 stream name — and queued or running downloads expose retrieved
-  metadata and remain live-editable right up until muxing begins.
+- **Downloads Dashboard, hoster favicons & per-entry speed sparklines** — live KPI cards (Live
+  Speed, Total Downloaded, Active / Paused, Completed / Failed), an aggregate throughput area chart,
+  queue status bar, top-hoster volume/speed breakdown with hoster favicons, and an inline
+  speed-history sparkline beside every download's segmented progress bar.
+- **Pause & Resume, temp-first staging & live metadata editing** — pause active HLS, DASH or ranged
+  downloads without losing completed chunks and resume cleanly later. Transfers write to a
+  `.streamcatch-tmp/` staging directory while online metadata lookup and first-block `ffprobe`
+  resolve in parallel; retrieved metadata stays live-editable until muxing starts and the final
+  output renames atomically once complete.
+- **Multi-container muxing & exact track picking** — remux selected video, multiple audio tracks and
+  multiple subtitle tracks directly into **MKV**, **MP4**, **WebM**, **MOV**, **AVI**, **TS** or
+  **FLV** (with automatic transcode fallback when stream copy is incompatible). Every video, audio
+  and subtitle track includes a flag + 3-letter ISO 639-2 language picker and editable MKV/MP4
+  stream name.
 - **Metadata cleaning, source URL embedding & cover art thumbnails** — strips dirty container/stream
   tags (`-map_metadata -1`), sets clean container & stream titles, embeds the originating page URL
-  (`purl` + `comment`), and attaches thumbnails either fetched from the website (`<video poster>`,
+  (`purl` + `comment`), and attaches thumbnails fetched from the website (`<video poster>`,
   `og:image`, JSON-LD) or generated via FFmpeg frame capture (embedded cover art in MKV/MP4/MOV plus
   optional `.jpg` sidecar).
 - **Movie / Show metadata lookup & Interactive Template Builder** — queries open public metadata APIs
-  (TVmaze, IMDb suggest, Wikidata) to distinguish Movies vs. TV Episodes and pull localized titles.
-  Supports numeric zero-padding (`{year:0000}`, `{episode:00}`), language/region aliases
-  (`{name:ger}`, `{episodename:us}`), and ellipsis truncation (`{name:15}`, `{name:us,15}`). Includes
-  a syntax-colored **Template Builder** with context-aware `{` and `:` live autocomplete + rendered
-  samples, hover tooltips, built-in and custom user presets (global or bound per domain), and live
-  preview against recently fetched videos.
-- **Master-detail per-domain filters & opt-in auto-download** — selectable rule grid with search,
-  one-click **Clone to domain…**, right-click *"Filter domain to similar items only"*, audio track
-  count rules (`none (0)`, `exact N`, `at least N`, `at most N`, `range`), resolution/codec/bitrate/
-  channel/size/duration thresholds, and opt-in auto-download with green badge flash, Shadow-DOM page
-  toast, atomic deduplication, and originating-page filename snapshotting so fast navigation never
-  steals filenames.
+  (TVmaze, IMDb suggest, Wikidata) to classify Movies vs. TV Episodes and pull localized titles
+  (defaulting resolved episodes to `{show} - S{season}E{episode:00}.{ext}` and movies to
+  `{name} ({year:0000}).{ext}`). Supports numeric zero-padding (`{year:0000}`, `{episode:00}`),
+  language/region aliases (`{name:ger}`, `{episodename:us}`), and ellipsis truncation (`{name:15}`,
+  `{name:us,15}`). Includes a syntax-colored **Template Builder** with context-aware `{` and `:`
+  autocomplete, live samples, built-in and custom user presets (global or multi-domain bound), and
+  live preview.
+- **Shared multi-domain filters, visual chip pickers & opt-in auto-download** — apply one rule or
+  template preset across multiple domains/wildcards via visual chip pickers (domains, codecs,
+  resolutions, languages). Selectable rule grid with search, one-click **Clone to domain…**,
+  right-click *"Filter domain to similar items only"*, audio track count rules (`none (0)`,
+  `exact N`, `at least N`, `at most N`, `range`), resolution/codec/bitrate/channel/size/duration
+  thresholds, and opt-in auto-download with green badge flash, Shadow-DOM page toast, atomic
+  deduplication, and originating-page filename snapshotting.
 - **Adaptive 3-level live concurrency & segmented progress** — adjust concurrent segments **live**
   globally, per hoster, or per running file (`auto` or `1–128`). Automatically scales back on hoster
   rate limits (`HTTP 429`/`503`/`509`, connection resets, non-ranged hosts) or bandwidth saturation
@@ -133,13 +143,21 @@ python3 companion/streamcatch.py status
 
 ## 🖼️ Screenshots
 
-| Toolbar popup | Track picker & downloads |
+| Toolbar popup | Downloads dashboard & speed charts |
 |---|---|
-| ![The toolbar popup](screenshots/popup.png) | ![The track picker and download manager](screenshots/manager.png) |
+| ![The toolbar popup](screenshots/popup.png) | ![Downloads dashboard with throughput charts and per-entry sparklines](screenshots/downloads-dashboard.png) |
 
-| Per-domain filter rules | Interactive Template Builder |
+| Track picker & stream naming | All open tabs batch queue |
+|---|---|
+| ![The track picker and download manager](screenshots/manager.png) | ![Detected streams across all open browser tabs](screenshots/all-tabs.png) |
+
+| Per-domain filter rules & shared host chips | Interactive Template Builder |
 |---|---|
 | ![Per-domain filter rules](screenshots/filters.png) | ![Interactive Template Builder](screenshots/template-builder.png) |
+
+### Settings Backup & Import
+
+![Settings backup and import](screenshots/backup.png)
 
 ## 🏗️ Architecture
 
@@ -151,7 +169,7 @@ flowchart LR
     Sniff["webRequest + MAIN fetch/XHR Sniffer + All-Frames DOM Probe"]
     Domain["Pure Domain Engine (classify · parse · filter · templates · naming · protocol)"]
     BG["Background Worker (tab state · auto-download · dedup · UA policy)"]
-    UI["UI (Popup · Track Picker · Live Queue · Filter & Template Builder)"]
+    UI["UI (Popup · Track Picker · Downloads Dashboard · Filter & Template Builder)"]
     Sniff --> BG
     BG <--> Domain
     UI <--> BG
@@ -201,15 +219,15 @@ sequenceDiagram
     Comp-->>Ext: Resolved metadata → apply preset to filename & stream names
   end
   Ext->>Comp: POST /jobs (dedup check, tracks, metadata, thumbnail, UA)
-  Comp->>Net: Partitioned concurrent segments (start + middle + end)
+  Comp->>Net: Partitioned concurrent segments to temp staging (pause/resume supported)
   Net-->>Comp: First segment / range block
   Comp->>FF: ffprobe first block (codecs, bitrate, channels)
-  FF-->>Comp: Live mediaInfo → updated in Download Queue
+  FF-->>Comp: Live mediaInfo & speedHistory → updated in Downloads Dashboard
   opt Hoster HTTP 429 or bandwidth plateau
     Comp->>Comp: Scale back effective concurrency & record adjustReason
   end
   Comp->>FF: Strip dirty tags, embed source URL & cover art, mux MKV/MP4/AVI/…
-  FF-->>Comp: Atomic output file on disk
+  FF-->>Comp: Atomic rename to final resolved filename on disk
 ```
 
 The extension's domain (`extension/src/domain`) has zero browser imports and is unit-tested directly
@@ -261,9 +279,9 @@ All fields, rules and wire endpoints are specified in [docs/SPEC.md](docs/SPEC.m
 ## 🛠️ Building & Testing
 
 ```bash
-npm test                 # 66 node:test + 22 Python unittest cases (Node 22+, Python 3.9+, FFmpeg)
-node tools/build.mjs     # dist/: unpacked Chromium & Firefox builds, CRX, ZIP, XPI, companion
-bash tools/screenshots.sh # regenerate screenshots/*.png via headless Firefox
+npm test                  # 72 node:test + 28 Python unittest cases (Node 22+, Python 3.9+, FFmpeg)
+node tools/build.mjs      # dist/: unpacked Chromium & Firefox builds, CRX, ZIP, XPI, companion
+bash tools/screenshots.sh # regenerate all 7 screenshots/*.png via headless Firefox
 ```
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for signing keys, CI and the merge train.

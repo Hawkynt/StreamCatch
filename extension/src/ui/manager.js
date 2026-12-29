@@ -2031,6 +2031,8 @@ if (api) {
   });
   renderAllTabs([
     { tabId: 1, host: 'video.example.org', suggestedFilename: 'Alpine Winter Documentary', accepted: [{ streamType: 'hls', drm: false }] },
-    { tabId: 2, host: 'video.example.org', suggestedFilename: 'Episode 02 - Summit', accepted: [{ streamType: 'hls', drm: false, autoQueued: true }] },
+    { tabId: 2, host: 'video.example.org', suggestedFilename: 'Northern Lights - S02E03', accepted: [{ streamType: 'hls', drm: false, autoQueued: true }] },
+    { tabId: 3, host: 'talks.example.org', suggestedFilename: 'Rust Async Deep Dive', accepted: [{ streamType: 'dash', drm: false }, { streamType: 'hls', drm: false }] },
+    { tabId: 4, host: 'licensed.example.com', suggestedFilename: 'Protected Preview', accepted: [{ streamType: 'dash', drm: true }] },
   ]);
 }

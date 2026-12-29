@@ -393,6 +393,7 @@ Implemented in `companion/streamcatch.py` (Python 3.9+ standard library only):
 | --- | --- |
 | `serve` | Start the loopback companion server (`--port 8770`, `--output-dir <dir>`). |
 | `native-host` | WebExtension Native Messaging stdio host (`io.github.hawkynt.streamcatch`) that autostarts `serve` on demand when the browser extension connects. |
+| `detect-browsers` | Print installed browsers and native-messaging manifest paths detected on the local machine. |
 | `install-host` | Cross-platform installer registering the Native Messaging host manifest for Vivaldi, Chrome, Chromium, Brave, Edge and Firefox (auto-detecting installed StreamCatch extension IDs from browser profiles). |
 | `probe <url>` | Inspect an HLS, DASH, progressive URL (or `yt-dlp` URL) and print JSON tracks. |
 | `download` | Submit or run a download job from CLI (`--url`, `--container mkv\|mp4`, `--output`, `--connections`). |
@@ -407,6 +408,9 @@ HTTP endpoints:
 | `POST /metadata/lookup` | `{ title, pageUrl?, mediaType?, season?, episode?, year?, omdbApiKey? }` → `{ ok, kind: "movie"\|"show", imdbId?, name, showname, year?, season?, episode?, episodename?, titles: { eng, ger, deu, ... }, episodeTitles: { eng, ger, deu, ... }, posterUrl? }` using public open metadata APIs (TVmaze, IMDb suggest, Wikidata, optional OMDb). |
 | `GET /jobs` | `{ jobs: [...], hosts: {...} }` — all jobs newest first with live progress (`bytesDownloaded`, `totalBytes`, `segmentsDone`, `segmentsTotal`, `segmentStates`, `mediaInfo`, `requestedConnections`, `effectiveConnections`, `autoAdjusted`, `adjustReason`, `host`, `pageHost`, `hosterHost`, `faviconUrl`, `speedBps`, `speedHistory`, `etaSeconds`, `state`, `outputPath`, `error?`) plus active per-hoster concurrency states. As soon as the first block/segment is downloaded, the companion probes it with `ffprobe` and populates `mediaInfo` (`vcodec`, `acodec`, `channels`, `bitrateKbps`, `width`, `height`, `fps`, `audioStreams`, `subtitleStreams`) live. |
 | `POST /jobs/<id>/connections` | Live-adjust a running or queued job's concurrency (`{ connections: "auto" \| 1..128 }`) without restarting the download. |
+| `POST /jobs/<id>/metadata` | Live-edit a queued, downloading, paused, or recording job's filename, container title, video/audio/subtitle stream titles and languages before muxing starts; marks edited fields so background metadata lookups preserve manual overrides. |
+| `POST /jobs/<id>/pause` | Pause a queued, probing, or downloading job immediately, aborting active sockets while preserving all completed chunks/segments on disk and recording a `0` throughput sample in `speedHistory`. |
+| `POST /jobs/<id>/resume` | Resume a paused job from its preserved completed chunks/segments without re-downloading finished parts. |
 | `POST /jobs` | Enqueue a download job (§6). Rejects `drm: true` streams with HTTP `400 { error: "DRM-protected streams cannot be downloaded" }`. Deduplicates against active jobs matching normalized `sourceUrl`/`video.url` or `(filename, container)` (and, when `auto: true`, against `done` jobs and non-empty existing output files) by returning `200 { job, deduplicated: true, reason }` unless `allowDuplicate: true`. Otherwise answers `201 { job, deduplicated: false }`. |
 | `POST /jobs/<id>/stop` | Stop an active live recording cleanly and mux all captured segments into the final `.mkv`/`.mp4`. |
 | `POST /jobs/<id>/cancel` | Cancel a queued or running job and discard partial data. |
@@ -448,11 +452,13 @@ HTTP endpoints:
     sparklines, multi-segment progress bars, live metadata editor, **Pause** / **Resume**,
     **Stop & Save**, **Abort**, and **Clear finished**).
 - **Per-domain & global filters editor (`src/ui/filters.html`):**
-  - Tabbed layout (**Per-Domain Rules** | **Global Defaults** | **Template Builder & Defaults**).
+  - Tabbed layout (**Per-Domain Rules** | **Global Defaults** | **Template Builder & Defaults** | **Backup & Import**).
   - Selectable per-domain rules grid where clicking any row loads it into the rule editor below,
-    with search filtering, inline **Clone to domain…** workflow, audio stream count rule picker
-    (`inherit`, `any`, `none (0)`, `exact N`, `at least N`, `at most N`, `between min–max`),
-    rename-safe saving, and live filename template preview.
+    supporting shared multi-domain rules and visual chip pickers (domains/wildcards, codecs,
+    preferred resolutions, and audio/subtitle languages), search filtering, inline **Clone to
+    domain…** workflow, audio stream count rule picker (`inherit`, `any`, `none (0)`, `exact N`,
+    `at least N`, `at most N`, `between min–max`), rename-safe saving, and live filename template
+    preview.
   - **Settings Backup & Import (`streamcatch.settings.v1`):** export all settings, global/per-domain
     filter rules, custom user template presets, and companion concurrency/hoster limits to a portable
     JSON file (or clipboard), and import from file or pasted JSON in **Merge** (non-destructive) or

@@ -20,7 +20,10 @@ shoot() { # out_name width height url_path
     --screenshot "$root/screenshots/$name.png" "http://127.0.0.1:8798/src/ui/$path"
 }
 mkdir -p "$root/screenshots"
-shoot popup 380 545
-shoot manager 960 780
-shoot filters 960 880
-shoot template-builder 960 1120 "filters.html?tab=prefs"
+shoot popup 380 650
+shoot manager 980 1050
+shoot downloads-dashboard 980 940 "manager.html?view=downloads"
+shoot all-tabs 980 460 "manager.html?view=tabs"
+shoot filters 980 1060
+shoot template-builder 980 1120 "filters.html?tab=prefs"
+shoot backup 980 640 "filters.html?tab=backup"
