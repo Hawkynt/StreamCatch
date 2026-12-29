@@ -157,6 +157,11 @@ map of per-domain rules (`domains`), keyed by lowercase hostname or wildcard (`e
 | `blockedUrlPatterns` | `string[]` | `["doubleclick\\.net", "googlesyndication", "/ads/", "adserver", "beacon", "pixel", "preroll"]` | Case-insensitive regular expressions (invalid regexes fall back to literal substring match); matching URLs are rejected. |
 | `hideSegmentsWhenManifestPresent` | `boolean` | `true` | Hide raw `segment` entries when the tab has at least one `hls` or `dash` manifest. |
 | `requireVideo` | `boolean` | `false` | When `true`, reject audio-only and subtitle-only candidates. |
+| `allowedVideoCodecs` | `string[]` | `[]` | Optional normalized video codec allowlist (e.g. `["h264", "hevc", "av1"]`) evaluated against manifest or first-block `ffprobe` telemetry. |
+| `allowedAudioCodecs` | `string[]` | `[]` | Optional normalized audio codec allowlist (e.g. `["aac", "eac3", "ac3", "opus"]`). |
+| `minBitrateKbps` | `number` | `0` | Minimum overall/video bitrate in kbps (`0` = no floor). |
+| `minAudioChannels` | `number` | `0` | Minimum audio channel count (e.g. `2` for stereo, `6` for 5.1, `0` = no floor). |
+| `templatePresetId` | `string` | `""` | Optional template preset ID applied automatically for downloads on this domain. |
 | `minAudioTracks` | `number \| null` | `null` | Minimum required audio track count (`0` for none, `1` for ≥ 1, `2` for ≥ 2, `null` = no lower bound). Legacy `requireAudio: true` maps to `minAudioTracks: 1` when `minAudioTracks` is unset. |
 | `maxAudioTracks` | `number \| null` | `null` | Maximum allowed audio track count (`0` with `minAudioTracks: 0` = no audio; equal `min`/`max` = exact count e.g. exactly 1 or 2 audio streams; `null` = no upper bound). |
 | `requireAudio` | `boolean` | `false` | Legacy shorthand equivalent to `minAudioTracks: 1` when `minAudioTracks` is unset. |
@@ -220,11 +225,22 @@ priority titles or fallback) if, case-insensitively:
 - Generic episode metadata parser extracts `{show}`, `{season}` and `{episode}` from standard
   patterns in titles or URLs (`S04E01`, `4x01`, `Season 4 Episode 1`, `Staffel 4 Episode 1`,
   `/season-4/episode-1`).
-- Template tokens: `{title}`, `{show}`, `{season}`, `{episode}`, `{domain}`, `{resolution}` (e.g.
-  `1080p`), `{vcodec}` (normalized e.g. `h264`, `hevc`, `av1`, `vp9`), `{acodec}` (`aac`, `opus`,
-  `ac3`, `eac3`), `{channels}` (e.g. `5.1`, `2.0`), `{lang}` (3-letter ISO 639-2), `{date}`
-  (`YYYY-MM-DD`), and optional trailing `{ext}` (container extension, stripped from basename before
-  muxing so extensions are never doubled).
+- Template tokens: `{title}`, `{name}`, `{showname}`, `{show}`, `{season}`, `{episode}`,
+  `{episodename}`, `{year}`, `{domain}`, `{resolution}`, `{width}`, `{height}`, `{vcodec}` (`h264`,
+  `hevc`, `av1`, `vp9`), `{acodec}` (`aac`, `opus`, `ac3`, `eac3`), `{channels}` (`5.1`, `2.0`),
+  `{bitrate}`, `{fps}`, `{lang}`, `{date}`, localized title tokens (`{ger-name}`, `{eng-name}`,
+  `{ger-showname}`, `{eng-showname}`, `{ger-episodename}`, `{eng-episodename}`, or any 3-letter ISO
+  code), and optional trailing `{ext}` (stripped from basename before muxing so extensions are never
+  doubled).
+- **Template Presets (Movie + Show) & Stream Naming:** A preset stores separate templates for
+  **Movie** vs. **Show / Episode** items: output `filename`, container `title`, `videoTitle`,
+  `videoLanguage`, and ordered per-track `audioRules` / `subtitleRules` (`[{ language, title }]`,
+  e.g. Track 1 `deu` → `{ger-name}` / `{ger-episodename}`, Track 2 `eng` → `{eng-name}` /
+  `{eng-episodename}`). Users can select built-in presets, save/clone/delete custom presets, and
+  bind a preset per domain.
+- **Interactive Template Builder:** Provides syntax-colored token highlighting, `{` live
+  autocomplete with tooltips, preset management, and live preview rendered against recently fetched
+  videos or sample Movie/Show metadata.
 - Numeric zero-padding specifiers (`{episode:00}` -> `01`, `{season:00}` -> `04`) are supported.
   Empty optional tokens collapse surrounding brackets/parentheses/dots cleanly (e.g.
   `"{title} [{resolution}]"` with no resolution becomes `"{title}"`).
@@ -353,8 +369,9 @@ HTTP endpoints:
 | Endpoint | Behaviour |
 | --- | --- |
 | `GET /status` | `{ ok, version, protocolVersion, pid, scriptPath, platform, ffmpeg, ffprobe, ytdlp, outputDir, settings, activeJobs }` |
-| `POST /probe` | `{ url, headers?, useExtractor? }` → `{ ok, streamType, drm, drmReason?, title?, durationSeconds?, variants, audioTracks, subtitleTracks }` |
-| `GET /jobs` | `{ jobs: [...], hosts: {...} }` — all jobs newest first with live progress (`bytesDownloaded`, `totalBytes`, `segmentsDone`, `segmentsTotal`, `segmentStates`, `requestedConnections`, `effectiveConnections`, `autoAdjusted`, `adjustReason`, `host`, `speedBps`, `etaSeconds`, `state`, `outputPath`, `error?`) plus active per-hoster concurrency states. |
+| `POST /probe` | `{ url, headers?, useExtractor?, probeSample? }` → `{ ok, streamType, drm, drmReason?, title?, durationSeconds?, variants, audioTracks, subtitleTracks, mediaInfo? }` (when `probeSample: true`, fetches the first block/segment and runs `ffprobe` for exact codecs, bitrate, channels and track counts). |
+| `POST /metadata/lookup` | `{ title, pageUrl?, mediaType?, season?, episode?, year?, omdbApiKey? }` → `{ ok, kind: "movie"\|"show", imdbId?, name, showname, year?, season?, episode?, episodename?, titles: { eng, ger, deu, ... }, episodeTitles: { eng, ger, deu, ... }, posterUrl? }` using public open metadata APIs (TVmaze, IMDb suggest, Wikidata, optional OMDb). |
+| `GET /jobs` | `{ jobs: [...], hosts: {...} }` — all jobs newest first with live progress (`bytesDownloaded`, `totalBytes`, `segmentsDone`, `segmentsTotal`, `segmentStates`, `mediaInfo`, `requestedConnections`, `effectiveConnections`, `autoAdjusted`, `adjustReason`, `host`, `speedBps`, `etaSeconds`, `state`, `outputPath`, `error?`) plus active per-hoster concurrency states. As soon as the first block/segment is downloaded, the companion probes it with `ffprobe` and populates `mediaInfo` (`vcodec`, `acodec`, `channels`, `bitrateKbps`, `width`, `height`, `fps`, `audioStreams`, `subtitleStreams`) live. |
 | `POST /jobs/<id>/connections` | Live-adjust a running or queued job's concurrency (`{ connections: "auto" \| 1..128 }`) without restarting the download. |
 | `POST /jobs` | Enqueue a download job (§6). Rejects `drm: true` streams with HTTP `400 { error: "DRM-protected streams cannot be downloaded" }`. Deduplicates against active jobs matching normalized `sourceUrl`/`video.url` or `(filename, container)` (and, when `auto: true`, against `done` jobs and non-empty existing output files) by returning `200 { job, deduplicated: true, reason }` unless `allowDuplicate: true`. Otherwise answers `201 { job, deduplicated: false }`. |
 | `POST /jobs/<id>/stop` | Stop an active live recording cleanly and mux all captured segments into the final `.mkv`/`.mp4`. |

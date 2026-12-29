@@ -3,7 +3,7 @@
 export const COMPANION_HEADER = 'X-StreamCatch';
 export const DEFAULT_PORT = 8770;
 export const EXPECTED_COMPANION_VERSION = '0.1.0';
-export const EXPECTED_PROTOCOL_VERSION = 4;
+export const EXPECTED_PROTOCOL_VERSION = 5;
 export const CONTAINERS = Object.freeze(['mkv', 'mp4', 'webm', 'mov', 'avi', 'ts', 'flv']);
 export const CONTAINER_LABELS = Object.freeze({
   mkv: 'MKV (Matroska — lossless all codecs, subs & cover art)',

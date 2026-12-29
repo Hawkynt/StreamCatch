@@ -14,7 +14,7 @@
     <div class="tabs" role="tablist">
       <button class="active" id="tab-domains" data-pane="pane-domains">Per-Domain Rules (<span id="domain-count">0</span>)</button>
       <button id="tab-global" data-pane="pane-global">Global Defaults</button>
-      <button id="tab-prefs" data-pane="pane-prefs">Filename Template &amp; Track Order</button>
+      <button id="tab-prefs" data-pane="pane-prefs">Template Builder &amp; Defaults</button>
     </div>
 
     <div class="status-msg" id="status"></div>
@@ -174,14 +174,42 @@
           </div>
 
           <div class="section-box">
-            <h4>Domain Track Selection Priority</h4>
+            <h4>Domain Track Selection &amp; Codec / Preset Rules</h4>
             <div class="field">
-              <label for="d-pref-res">Preferred resolutions (comma-separated, e.g. 1080p, 720p)</label>
-              <input id="d-pref-res" type="text" placeholder="inherit global">
+              <label for="d-preset">Template preset for this domain</label>
+              <select id="d-preset">
+                <option value="">Inherit global preset</option>
+              </select>
             </div>
-            <div class="field">
-              <label for="d-pref-audio">Preferred audio ISO 639-2 codes (e.g. deu, eng)</label>
-              <input id="d-pref-audio" type="text" placeholder="inherit global">
+            <div class="grid-2">
+              <div class="field">
+                <label for="d-vcodecs">Allowed video codecs (e.g. hevc, av1, h264)</label>
+                <input id="d-vcodecs" type="text" placeholder="any">
+              </div>
+              <div class="field">
+                <label for="d-acodecs">Allowed audio codecs (e.g. eac3, aac, opus)</label>
+                <input id="d-acodecs" type="text" placeholder="any">
+              </div>
+            </div>
+            <div class="grid-2">
+              <div class="field">
+                <label for="d-min-bitrate">Min bitrate (kbps)</label>
+                <input id="d-min-bitrate" type="number" min="0" placeholder="0 (any)">
+              </div>
+              <div class="field">
+                <label for="d-min-channels">Min audio channels (2=stereo, 6=5.1)</label>
+                <input id="d-min-channels" type="number" min="0" max="8" placeholder="0 (any)">
+              </div>
+            </div>
+            <div class="grid-2">
+              <div class="field">
+                <label for="d-pref-res">Preferred resolutions (e.g. 1080p, 720p)</label>
+                <input id="d-pref-res" type="text" placeholder="inherit global">
+              </div>
+              <div class="field">
+                <label for="d-pref-audio">Preferred audio ISO codes (e.g. deu, eng)</label>
+                <input id="d-pref-audio" type="text" placeholder="inherit global">
+              </div>
             </div>
           </div>
         </div>
@@ -248,13 +276,94 @@
       </div>
     </div>
 
-    <!-- PANE 3: Filename Template & Track Order -->
+    <!-- PANE 3: Interactive Template Builder, Presets & Output Defaults -->
     <div id="pane-prefs" class="panel hidden">
-      <h2>Filename Template, Output Container &amp; Metadata Defaults</h2>
+      <h2>Interactive Template Builder &amp; Presets (Movie + Show Stream Naming)</h2>
+
+      <div class="section-box">
+        <div class="toolbar-row">
+          <select id="tb-preset-select" style="flex:1; min-width:220px; padding:5px 8px; border-radius:6px; border:1px solid var(--line); background:var(--input-bg); color:var(--fg);"></select>
+          <button type="button" class="btn sm" id="tb-save-preset-btn">Save preset</button>
+          <button type="button" class="btn sm secondary" id="tb-clone-preset-btn">Save as new preset…</button>
+          <button type="button" class="btn sm danger" id="tb-delete-preset-btn" disabled>Delete</button>
+        </div>
+        <div class="clone-bar hidden" id="tb-save-as-bar">
+          <span style="font-weight:600;">New preset name:</span>
+          <input id="tb-new-preset-name" type="text" placeholder="e.g. My Anime DE/JP Preset">
+          <button type="button" class="btn sm" id="tb-save-as-confirm">Create</button>
+          <button type="button" class="btn sm secondary" id="tb-save-as-cancel">Cancel</button>
+        </div>
+        <div style="display:flex; gap:14px; align-items:center; flex-wrap:wrap;">
+          <label><input type="checkbox" id="tb-set-default"> Use active preset as global default</label>
+          <label><input type="checkbox" id="pref-meta-lookup" checked> Auto-lookup Movie/Show metadata &amp; localized titles (TVmaze / IMDb / Wikidata)</label>
+        </div>
+      </div>
+
+      <div class="tabs" role="tablist" id="tb-kind-tabs" style="padding-bottom:6px;">
+        <button type="button" class="active" data-tb-kind="show">📺 Show / Episode Rules</button>
+        <button type="button" data-tb-kind="movie">🎬 Movie Rules</button>
+      </div>
+
+      <div class="section-box">
+        <h4>Clickable Token Palette (hover for tooltip · click to insert · or type <code>{</code> for autocomplete)</h4>
+        <div class="token-palette" id="tb-token-palette"></div>
+      </div>
+
+      <div class="grid-2">
+        <div class="section-box">
+          <h4>File &amp; Video Stream Templates</h4>
+          <div class="field tpl-input-wrap">
+            <label for="tb-filename">Filename template</label>
+            <input id="tb-filename" type="text" data-tpl-input="1" placeholder="{showname} - S{season:00}E{episode:00}.{ext}">
+            <div class="tpl-highlight" id="tb-filename-hl"></div>
+          </div>
+          <div class="field tpl-input-wrap">
+            <label for="tb-container-title">MKV / MP4 container title</label>
+            <input id="tb-container-title" type="text" data-tpl-input="1" placeholder="{showname} - S{season:00}E{episode:00} - {episodename}">
+            <div class="tpl-highlight" id="tb-container-title-hl"></div>
+          </div>
+          <div class="grid-2">
+            <div class="field tpl-input-wrap">
+              <label for="tb-video-title">Video stream name</label>
+              <input id="tb-video-title" type="text" data-tpl-input="1" placeholder="{name}">
+              <div class="tpl-highlight" id="tb-video-title-hl"></div>
+            </div>
+            <div class="field">
+              <label for="tb-video-lang">Default video language</label>
+              <select id="tb-video-lang"></select>
+            </div>
+          </div>
+        </div>
+
+        <div class="section-box">
+          <h4>Audio &amp; Subtitle Stream Naming Rules (by Track Order)</h4>
+          <div style="display:flex; align-items:center; justify-content:space-between;">
+            <span class="muted">Audio tracks (#1, #2, … — sets MKV language + stream name)</span>
+            <button type="button" class="btn sm secondary" id="tb-add-audio">+ Add audio</button>
+          </div>
+          <div id="tb-audio-rules" style="display:flex; flex-direction:column; gap:6px;"></div>
+          <div style="display:flex; align-items:center; justify-content:space-between; margin-top:6px;">
+            <span class="muted">Subtitle tracks (#1, #2, …)</span>
+            <button type="button" class="btn sm secondary" id="tb-add-sub">+ Add subtitle</button>
+          </div>
+          <div id="tb-sub-rules" style="display:flex; flex-direction:column; gap:6px;"></div>
+        </div>
+      </div>
+
+      <div class="section-box">
+        <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+          <h4 style="margin-right:auto;">Live Rendered Preview</h4>
+          <label class="muted" for="tb-sample-select">Example video:</label>
+          <select id="tb-sample-select" style="padding:3px 7px; border-radius:6px; border:1px solid var(--line); background:var(--input-bg); color:var(--fg); font-size:11px;"></select>
+        </div>
+        <div class="preview-grid" id="tb-live-preview"></div>
+      </div>
+
+      <h2 style="margin-top:4px;">Fallback Template, Output Container, Metadata &amp; Network Defaults</h2>
       <div class="grid-2">
         <div class="field">
-          <label for="pref-template">Filename template (tokens: {show}, {season}, {episode:00}, {title}, {resolution}, {vcodec}, {channels}, {ext})</label>
-          <input id="pref-template" type="text" placeholder="{show} - {season}x{episode:00} ({vcodec}).{channels}.{ext}">
+          <label for="pref-template">Fallback filename template (when no preset active)</label>
+          <input id="pref-template" type="text" data-tpl-input="1" placeholder="{show} - {season}x{episode:00} ({vcodec}).{channels}.{ext}">
         </div>
         <div class="field">
           <label for="pref-container">Default output container</label>

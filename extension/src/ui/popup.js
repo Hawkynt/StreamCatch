@@ -18,7 +18,7 @@ const DEMO_STATE = {
   host: 'video.example.org',
   suggestedFilename: 'Alpine Winter Documentary',
   effective: { matchedPattern: '*.example.org', minSizeBytes: 524288, minDurationSeconds: 15, minHeight: 240, autoDownload: true },
-  companion: { ok: true, version: '0.1.0', protocolVersion: 4, ffmpeg: true, ytdlp: true, activeJobs: 2 },
+  companion: { ok: true, version: '0.1.0', protocolVersion: 5, ffmpeg: true, ytdlp: true, activeJobs: 2 },
   demoJobs: [
     {
       id: 'j1',
@@ -30,6 +30,7 @@ const DEMO_STATE = {
       segmentsDone: 142,
       segmentsTotal: 220,
       speedBps: 18_400_000,
+      mediaInfo: { width: 1920, height: 1080, vcodec: 'hevc', acodec: 'eac3', channels: '5.1', bitrateKbps: 4800 },
       segmentStates: [
         { start: 0.0, span: 0.25, done: 1.0, state: 'done' },
         { start: 0.25, span: 0.25, done: 0.72, state: 'active' },
@@ -467,11 +468,20 @@ function renderPopupDownloads(jobs) {
 
     const meta = document.createElement('div');
     meta.className = 'muted';
+    const mi = j.mediaInfo;
+    const miText = mi
+      ? [
+          mi.height ? `${mi.height}p` : '',
+          mi.vcodec ? mi.vcodec.toUpperCase() : '',
+          mi.acodec ? `${mi.acodec.toUpperCase()}${mi.channels ? ` ${mi.channels}` : ''}` : '',
+          mi.bitrateKbps ? `${(mi.bitrateKbps / 1000).toFixed(1)} Mbps` : '',
+        ].filter(Boolean).join(' · ')
+      : '';
     meta.textContent = j.state === 'done'
-      ? `Done · ${fmtSize(j.bytesDownloaded)}`
+      ? `Done · ${fmtSize(j.bytesDownloaded)}${miText ? ` · ${miText}` : ''}`
       : j.state === 'failed'
         ? `Failed: ${j.error || 'error'}`
-        : `${pct}% · ${j.segmentsDone || 0}/${j.segmentsTotal || '?'} segs · ${fmtSize(j.bytesDownloaded)} · ${fmtRate(j.speedBps)}`;
+        : `${pct}% · ${j.segmentsDone || 0}/${j.segmentsTotal || '?'} segs · ${fmtSize(j.bytesDownloaded)} · ${fmtRate(j.speedBps)}${miText ? ` · ${miText}` : ''}`;
     card.appendChild(meta);
     el.appendChild(card);
   }

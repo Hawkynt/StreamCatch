@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 VERSION = "0.1.0"
-PROTOCOL_VERSION = 4
+PROTOCOL_VERSION = 5
 DEFAULT_PORT = 8770
 COMPANION_HEADER = "X-StreamCatch"
 NATIVE_HOST_NAME = "io.github.hawkynt.streamcatch"
@@ -1119,6 +1119,7 @@ class MultiHostDownloader:
         on_progress: Optional[Callable[[int, int, int, int], None]] = None,
         on_segments: Optional[Callable[[List[Dict[str, Any]]], None]] = None,
         job_ctrl: Optional[AdaptiveConcurrencyController] = None,
+        on_first_block: Optional[Callable[[Path], None]] = None,
     ) -> Path:
         ctrl = job_ctrl or AdaptiveConcurrencyController(
             requested=connections if connections is not None else self.max_connections_per_job,
@@ -1142,6 +1143,11 @@ class MultiHostDownloader:
 
             data, _ = self.fetch_bytes(url, headers=headers, cancel_event=cancel_event, on_chunk=single_chunk if (on_progress or on_segments) else None, job_ctrl=ctrl)
             dest.write_bytes(data)
+            if on_first_block:
+                try:
+                    on_first_block(dest)
+                except Exception:
+                    pass
             if on_progress:
                 on_progress(len(data), max(total_bytes, len(data)), 1, 1)
             if on_segments:
@@ -1218,6 +1224,11 @@ class MultiHostDownloader:
 
             part = dest.parent / f"{dest.name}.chunk_{idx:04d}.part"
             part.write_bytes(data)
+            if idx == 0 and on_first_block:
+                try:
+                    on_first_block(part)
+                except Exception:
+                    pass
             with prog_lock:
                 chunk_paths[idx] = part
                 chunk_received[idx] = chunk_totals[idx]
@@ -1250,6 +1261,7 @@ class MultiHostDownloader:
         on_progress: Optional[Callable[[int, int, int, int], None]] = None,
         on_segments: Optional[Callable[[List[Dict[str, Any]]], None]] = None,
         job_ctrl: Optional[AdaptiveConcurrencyController] = None,
+        on_first_block: Optional[Callable[[Path], None]] = None,
     ) -> Path:
         ctrl = job_ctrl or AdaptiveConcurrencyController(
             requested=connections if connections is not None else self.max_connections_per_job,
@@ -1278,6 +1290,7 @@ class MultiHostDownloader:
         done_bytes = len(init_bytes)
         done_segs = 0
         total_segs = len(segments)
+        probed_first = {"done": False}
         num_parts = min(max(4, ctrl.effective, min(16, ctrl.target_cap)), max(1, total_segs))
         partitions: List[Tuple[int, int]] = []
         for p in range(num_parts):
@@ -1344,12 +1357,21 @@ class MultiHostDownloader:
                     raise
                 part = dest.parent / f"{dest.name}.seg_{idx:06d}.part"
                 part.write_bytes(raw)
+                fire_probe_path = None
                 observe_args = None
                 with prog_lock:
                     part_paths[idx] = part
                     part_done[p_idx] += 1
                     done_bytes += len(raw)
                     done_segs += 1
+                    if on_first_block and not probed_first["done"] and (idx == 0 or done_segs == 1):
+                        probed_first["done"] = True
+                        if init_bytes:
+                            sample = dest.parent / f"{dest.name}.probe_sample.part"
+                            sample.write_bytes(init_bytes + raw)
+                            fire_probe_path = sample
+                        else:
+                            fire_probe_path = part
                     win_state["bytes"] += len(raw)
                     now_m = time.monotonic()
                     dt = now_m - win_state["t"]
@@ -1360,6 +1382,14 @@ class MultiHostDownloader:
                     if on_progress:
                         on_progress(done_bytes, 0, done_segs, total_segs)
                     emit_part_states_locked()
+                if fire_probe_path is not None:
+                    try:
+                        on_first_block(fire_probe_path)
+                    except Exception:
+                        pass
+                    finally:
+                        if fire_probe_path.name.endswith(".probe_sample.part"):
+                            fire_probe_path.unlink(missing_ok=True)
                 if observe_args is not None:
                     ctrl.observe_throughput(*observe_args)
             with prog_lock:
@@ -1398,6 +1428,326 @@ def unique_output_path(output_dir: Path, filename: str, container: str, overwrit
         n += 1
 
 
+def _normalize_vcodec(raw: str) -> str:
+    s = str(raw or "").lower()
+    if "av1" in s or "av01" in s:
+        return "av1"
+    if "hevc" in s or "h265" in s or "hvc1" in s:
+        return "hevc"
+    if "h264" in s or "avc" in s:
+        return "h264"
+    if "vp9" in s:
+        return "vp9"
+    if "vp8" in s:
+        return "vp8"
+    return s
+
+
+def _normalize_acodec(raw: str) -> str:
+    s = str(raw or "").lower()
+    if "eac3" in s or "ec-3" in s:
+        return "eac3"
+    if "ac3" in s or "ac-3" in s:
+        return "ac3"
+    if "opus" in s:
+        return "opus"
+    if "flac" in s:
+        return "flac"
+    if "aac" in s or "mp4a" in s:
+        return "aac"
+    if "mp3" in s:
+        return "mp3"
+    if "vorbis" in s:
+        return "vorbis"
+    return s
+
+
+def _format_channels(count: int, layout: str = "") -> str:
+    lay = str(layout or "").lower()
+    if "7.1" in lay or count >= 8:
+        return "7.1"
+    if "5.1" in lay or count == 6:
+        return "5.1"
+    if "stereo" in lay or count == 2:
+        return "2.0"
+    if "mono" in lay or count == 1:
+        return "1.0"
+    return f"{count}ch" if count > 0 else ""
+
+
+def probe_media_file(ffprobe_bin: Optional[str], path: Path) -> Optional[Dict[str, Any]]:
+    if not ffprobe_bin or not path.exists() or path.stat().st_size == 0:
+        return None
+    try:
+        proc = subprocess.run(
+            [ffprobe_bin, "-v", "error", "-show_format", "-show_streams", "-of", "json", str(path)],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return None
+        data = json.loads(proc.stdout)
+    except Exception:
+        return None
+
+    streams = data.get("streams") or []
+    fmt = data.get("format") or {}
+    v_stream = next((s for s in streams if s.get("codec_type") == "video" and not (s.get("disposition") or {}).get("attached_pic")), None)
+    a_streams = [s for s in streams if s.get("codec_type") == "audio"]
+    s_streams = [s for s in streams if s.get("codec_type") == "subtitle"]
+
+    fps = 0.0
+    if v_stream:
+        rfr = str(v_stream.get("avg_frame_rate") or v_stream.get("r_frame_rate") or "0/1")
+        if "/" in rfr:
+            num, den = rfr.split("/", 1)
+            try:
+                if float(den) > 0:
+                    fps = round(float(num) / float(den), 2)
+            except ValueError:
+                pass
+
+    audio_list = []
+    for idx, a in enumerate(a_streams):
+        ch = int(a.get("channels") or 0)
+        tags = {k.lower(): v for k, v in (a.get("tags") or {}).items()}
+        audio_list.append({
+            "index": idx,
+            "codec": _normalize_acodec(a.get("codec_name") or ""),
+            "channels": _format_channels(ch, a.get("channel_layout") or ""),
+            "channelCount": ch,
+            "language": tags.get("language") or "",
+            "title": tags.get("title") or "",
+            "bitrateKbps": int(int(a.get("bit_rate") or 0) / 1000) if str(a.get("bit_rate") or "").isdigit() else 0,
+        })
+
+    sub_list = []
+    for idx, s in enumerate(s_streams):
+        tags = {k.lower(): v for k, v in (s.get("tags") or {}).items()}
+        sub_list.append({
+            "index": idx,
+            "codec": str(s.get("codec_name") or "").lower(),
+            "language": tags.get("language") or "",
+            "title": tags.get("title") or "",
+        })
+
+    raw_br = fmt.get("bit_rate") or (v_stream.get("bit_rate") if v_stream else 0) or 0
+    try:
+        br_kbps = int(int(raw_br) / 1000)
+    except (TypeError, ValueError):
+        br_kbps = 0
+    try:
+        dur = round(float(fmt.get("duration") or 0.0), 2)
+    except (TypeError, ValueError):
+        dur = 0.0
+
+    primary_audio = audio_list[0] if audio_list else {}
+    return {
+        "vcodec": _normalize_vcodec(v_stream.get("codec_name") or "") if v_stream else "",
+        "width": int(v_stream.get("width") or 0) if v_stream else 0,
+        "height": int(v_stream.get("height") or 0) if v_stream else 0,
+        "fps": fps,
+        "acodec": primary_audio.get("codec", ""),
+        "channels": primary_audio.get("channels", ""),
+        "channelCount": primary_audio.get("channelCount", 0),
+        "bitrateKbps": br_kbps,
+        "durationSeconds": dur,
+        "audioCount": len(audio_list),
+        "subtitleCount": len(sub_list),
+        "audioStreams": audio_list,
+        "subtitleStreams": sub_list,
+    }
+
+
+def _http_get_json(url: str, timeout: float = 4.0) -> Optional[Any]:
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": f"StreamCatch/{VERSION}", "Accept": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8", errors="replace"))
+    except Exception:
+        return None
+
+
+def _clean_lookup_query(raw_title: str) -> Tuple[str, Optional[int], Optional[int], Optional[int], str]:
+    s = str(raw_title or "").strip()
+    s = re.sub(r"^\[[^\]]+\]\s*", "", s)
+    # Strip trailing site suffix
+    s = re.sub(r"\s+[-|—–]\s+(?:watch|stream|online|hd|free).*$", "", s, flags=re.I).strip()
+    year: Optional[int] = None
+    ym = re.search(r"[\(\[\s]((?:19|20)\d{2})[\)\]\s]?", s)
+    if ym:
+        year = int(ym.group(1))
+    season: Optional[int] = None
+    episode: Optional[int] = None
+    ep_title = ""
+    show_part = s
+    m = re.search(r"\bS(\d{1,2})E(\d{1,3})\b", s, flags=re.I)
+    if not m:
+        m = re.search(r"\b(\d{1,2})x(\d{1,3})\b", s, flags=re.I)
+    if not m:
+        m = re.search(r"\b(?:season|staffel)\s*(\d{1,2})\s*[-–—,|]*\s*(?:episode|folge|ep\.?)\s*(\d{1,3})\b", s, flags=re.I)
+    if m:
+        season = int(m.group(1))
+        episode = int(m.group(2))
+        show_part = s[:m.start()].strip(" -–—:|.")
+        rest = s[m.end():].strip(" -–—:|.")
+        rest = re.sub(r"\b(?:2160p|1080p|720p|480p|web-?dl|webrip|bluray|hdtv|x264|x265|hevc|av1|aac|ddp[\d.]+).*$", "", rest, flags=re.I).strip(" ()[]-–—")
+        ep_title = rest
+    else:
+        if ym:
+            show_part = s[:ym.start()].strip(" -–—:|.")
+        show_part = re.sub(r"\b(?:2160p|1080p|720p|480p|web-?dl|webrip|bluray|hdtv|x264|x265|hevc|av1|aac|ddp[\d.]+).*$", "", show_part, flags=re.I).strip(" ()[]-–—")
+    show_part = re.sub(r"[._]+", " ", show_part).strip()
+    return show_part or s, year, season, episode, ep_title
+
+
+def lookup_media_metadata(payload: Dict[str, Any]) -> Dict[str, Any]:
+    raw_title = str(payload.get("title") or "").strip()
+    page_url = str(payload.get("pageUrl") or "").strip()
+    media_type_req = str(payload.get("mediaType") or "auto").strip().lower()
+    online = payload.get("online", True) is not False
+
+    clean_name, parsed_year, parsed_season, parsed_episode, parsed_ep_title = _clean_lookup_query(raw_title)
+
+    # URL fallback for season/episode
+    if parsed_season is None and page_url:
+        try:
+            path = urllib.parse.urlsplit(page_url).path
+            u1 = re.search(r"/(?:series|serie|show|shows|tv|media)/([^/]+)/(?:season|staffel)-?(\d{1,2})/(?:episode|folge|ep)-?(\d{1,3})", path, flags=re.I)
+            if u1:
+                if not clean_name or clean_name.lower() == "stream":
+                    clean_name = urllib.parse.unquote(u1.group(1)).replace("-", " ").title()
+                parsed_season = int(u1.group(2))
+                parsed_episode = int(u1.group(3))
+        except Exception:
+            pass
+
+    season = int(payload["season"]) if payload.get("season") not in (None, "") else parsed_season
+    episode = int(payload["episode"]) if payload.get("episode") not in (None, "") else parsed_episode
+    year = int(payload["year"]) if payload.get("year") not in (None, "") else parsed_year
+
+    kind = media_type_req if media_type_req in ("movie", "show") else ("show" if (season is not None and episode is not None) else "movie")
+    imdb_id = ""
+    poster_url = ""
+    name = clean_name
+    showname = clean_name
+    episodename = parsed_ep_title
+    titles: Dict[str, str] = {"eng": name, "ger": name, "deu": name}
+    episode_titles: Dict[str, str] = {}
+    if episodename:
+        episode_titles = {"eng": episodename, "ger": episodename, "deu": episodename}
+    source = "local"
+
+    if online and clean_name:
+        # 1) TVmaze public REST API for TV shows & episode titles
+        if kind == "show" or media_type_req == "auto":
+            tv = _http_get_json(f"https://api.tvmaze.com/singlesearch/shows?q={urllib.parse.quote(clean_name)}&embed=episodes")
+            if isinstance(tv, dict) and tv.get("name"):
+                if kind == "show" or (season is not None and episode is not None):
+                    kind = "show"
+                    showname = str(tv["name"])
+                    name = showname
+                    titles["eng"] = showname
+                    if not year and tv.get("premiered"):
+                        try:
+                            year = int(str(tv["premiered"])[:4])
+                        except ValueError:
+                            pass
+                    imdb_id = str((tv.get("externals") or {}).get("imdb") or imdb_id)
+                    if not poster_url and isinstance(tv.get("image"), dict):
+                        poster_url = str(tv["image"].get("original") or tv["image"].get("medium") or "")
+                    eps = ((tv.get("_embedded") or {}).get("episodes")) or []
+                    if season is not None and episode is not None:
+                        ep_hit = next((e for e in eps if e.get("season") == season and e.get("number") == episode), None)
+                        if ep_hit and ep_hit.get("name"):
+                            episodename = str(ep_hit["name"])
+                            episode_titles["eng"] = episodename
+                            episode_titles.setdefault("ger", episodename)
+                            episode_titles.setdefault("deu", episodename)
+                    source = "tvmaze"
+
+        # 2) IMDb public suggestion JSON for movies/shows, IMDb ID, year & poster
+        slug = re.sub(r"[^a-z0-9]+", "_", clean_name.lower()).strip("_")
+        if slug:
+            imdb_data = _http_get_json(f"https://v3.sg.media-imdb.com/suggestion/{slug[0]}/{urllib.parse.quote(slug)}.json")
+            items = (imdb_data or {}).get("d") if isinstance(imdb_data, dict) else None
+            if isinstance(items, list):
+                best = None
+                for it in items:
+                    qid = str(it.get("qid") or "").lower()
+                    if not str(it.get("id") or "").startswith("tt"):
+                        continue
+                    if kind == "show" and "tv" in qid:
+                        best = it
+                        break
+                    if kind == "movie" and qid in ("movie", "tvmovie", "short", "video"):
+                        best = it
+                        break
+                    if best is None:
+                        best = it
+                if best:
+                    imdb_id = str(best.get("id") or imdb_id)
+                    if best.get("l") and source == "local":
+                        name = str(best["l"])
+                        showname = name
+                        titles["eng"] = name
+                    if best.get("y") and not year:
+                        try:
+                            year = int(best["y"])
+                        except ValueError:
+                            pass
+                    if not poster_url and isinstance(best.get("i"), dict):
+                        poster_url = str(best["i"].get("imageUrl") or "")
+                    qid = str(best.get("qid") or "").lower()
+                    if media_type_req == "auto" and season is None:
+                        kind = "show" if "tv" in qid else "movie"
+                    if source == "local":
+                        source = "imdb"
+
+        # 3) Wikidata public API for multilingual localized titles (German, English, French, Spanish, Japanese)
+        if name:
+            wd_q = imdb_id or name
+            wd_search = _http_get_json(
+                f"https://www.wikidata.org/w/api.php?action=wbsearchentities&search={urllib.parse.quote(wd_q)}&language=en&format=json&limit=3"
+            )
+            wd_hits = (wd_search or {}).get("search") if isinstance(wd_search, dict) else None
+            if isinstance(wd_hits, list) and wd_hits:
+                qid_wd = wd_hits[0].get("id")
+                if qid_wd:
+                    wd_ent = _http_get_json(
+                        f"https://www.wikidata.org/w/api.php?action=wbgetentities&ids={urllib.parse.quote(qid_wd)}&props=labels&languages=de|en|fr|es|ja|it&format=json"
+                    )
+                    labels = (((wd_ent or {}).get("entities") or {}).get(qid_wd) or {}).get("labels") or {}
+                    lang_map = {"de": ("ger", "deu"), "en": ("eng",), "fr": ("fra",), "es": ("spa",), "ja": ("jpn",), "it": ("ita",)}
+                    for w_lang, codes in lang_map.items():
+                        val = (labels.get(w_lang) or {}).get("value")
+                        if val:
+                            for c in codes:
+                                titles[c] = str(val)
+                    if source == "local":
+                        source = "wikidata"
+
+    return {
+        "ok": True,
+        "kind": kind,
+        "imdbId": imdb_id,
+        "name": name,
+        "showname": showname,
+        "year": year,
+        "season": season,
+        "episode": episode,
+        "episodename": episodename,
+        "titles": titles,
+        "episodeTitles": episode_titles,
+        "posterUrl": poster_url,
+        "source": source,
+    }
+
+
 def build_mux_command(
     ffmpeg_bin: str,
     container: str,
@@ -1408,6 +1758,7 @@ def build_mux_command(
     keep_video_audio: bool = False,
     video_language: Optional[str] = None,
     video_audio_language: Optional[str] = None,
+    video_audio_title: Optional[str] = None,
     metadata: Optional[Dict[str, Any]] = None,
     thumbnail_file: Optional[Path] = None,
     transcode_fallback: bool = False,
@@ -1439,7 +1790,9 @@ def build_mux_command(
             maps.extend(["-map", f"{idx}:a?"])
             if video_audio_language and not audio_files:
                 meta.extend(["-metadata:s:a:0", f"language={video_audio_language}"])
-            if strip_existing and not audio_files:
+            if video_audio_title is not None and not audio_files:
+                meta.extend(["-metadata:s:a:0", f"title={video_audio_title}"])
+            elif strip_existing and not audio_files:
                 meta.extend(["-metadata:s:a:0", "title="])
         idx += 1
 
@@ -1633,7 +1986,69 @@ class CompanionApp:
             "activeJobs": active,
         }
 
-    def probe_url(self, url: str, headers: Optional[Dict[str, str]] = None, use_extractor: bool = False) -> Dict[str, Any]:
+    def _probe_first_sample(
+        self,
+        stream_type: str,
+        parsed: Dict[str, Any],
+        url: str,
+        headers: Optional[Dict[str, str]],
+    ) -> Optional[Dict[str, Any]]:
+        if not self.ffprobe:
+            return None
+        tmp_dir = self.output_dir / ".streamcatch-tmp" / f"probe_{uuid.uuid4().hex[:8]}"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            sample_path = tmp_dir / "sample.bin"
+            if stream_type == "hls":
+                media_parsed = parsed
+                if parsed.get("kind") == "master" and parsed.get("variants"):
+                    v_url = parsed["variants"][0]["url"]
+                    raw_m, _ = self.downloader.fetch_bytes(v_url, headers=headers)
+                    media_parsed = parse_hls_manifest(raw_m.decode("utf-8", errors="replace"), v_url)
+                segs = media_parsed.get("segments") or []
+                if not segs:
+                    return None
+                init_b = b""
+                if media_parsed.get("initUrl"):
+                    init_b, _ = self.downloader.fetch_bytes(media_parsed["initUrl"], headers=headers)
+                seg0 = segs[0]
+                raw0, _ = self.downloader.fetch_bytes(seg0["url"], headers=headers)
+                key_info = seg0.get("key")
+                if key_info and key_info.get("method") == "AES-128" and key_info.get("uri"):
+                    kb, _ = self.downloader.fetch_bytes(key_info["uri"], headers=headers)
+                    if len(kb) == 16:
+                        raw0 = aes128_cbc_decrypt(raw0, kb, parse_hls_iv(key_info.get("iv"), seg0.get("sequence", 0)))
+                sample_path.write_bytes(init_b + raw0)
+                return probe_media_file(self.ffprobe, sample_path)
+            if stream_type == "dash":
+                variants = parsed.get("variants") or []
+                if not variants:
+                    return None
+                v0 = variants[0]
+                init_b = b""
+                if v0.get("initUrl"):
+                    init_b, _ = self.downloader.fetch_bytes(v0["initUrl"], headers=headers)
+                segs = v0.get("segments") or []
+                raw0 = b""
+                if segs:
+                    raw0, _ = self.downloader.fetch_bytes(segs[0]["url"], headers=headers)
+                elif v0.get("url"):
+                    raw0, _ = self.downloader.fetch_bytes(v0["url"], headers=headers, byte_range=(0, 262143))
+                if not (init_b or raw0):
+                    return None
+                sample_path.write_bytes(init_b + raw0)
+                return probe_media_file(self.ffprobe, sample_path)
+            raw0, _ = self.downloader.fetch_bytes(url, headers=headers, byte_range=(0, 262143))
+            if raw0:
+                sample_path.write_bytes(raw0)
+                return probe_media_file(self.ffprobe, sample_path)
+            return None
+        except Exception:
+            return None
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    def probe_url(self, url: str, headers: Optional[Dict[str, str]] = None, use_extractor: bool = False, probe_sample: bool = False) -> Dict[str, Any]:
         if use_extractor:
             return probe_with_ytdlp(url, ytdlp_bin=self.ytdlp)
         raw, resp_hdrs = self.downloader.fetch_bytes(url, headers=headers)
@@ -1641,11 +2056,21 @@ class CompanionApp:
         lower_url = url.lower().split("?", 1)[0]
         if lower_url.endswith(".m3u8") or "mpegurl" in ctype or raw.lstrip().startswith(b"#EXTM3U"):
             parsed = parse_hls_manifest(raw.decode("utf-8", errors="replace"), url)
-            return {"ok": True, **parsed}
+            out = {"ok": True, **parsed}
+            if probe_sample and not parsed.get("drm"):
+                mi = self._probe_first_sample("hls", parsed, url, headers)
+                if mi:
+                    out["mediaInfo"] = mi
+            return out
         if lower_url.endswith(".mpd") or "dash+xml" in ctype or b"<MPD" in raw[:512]:
             parsed = parse_dash_manifest(raw.decode("utf-8", errors="replace"), url)
-            return {"ok": True, **parsed}
-        return {
+            out = {"ok": True, **parsed}
+            if probe_sample and not parsed.get("drm"):
+                mi = self._probe_first_sample("dash", parsed, url, headers)
+                if mi:
+                    out["mediaInfo"] = mi
+            return out
+        out = {
             "ok": True,
             "streamType": "progressive",
             "drm": False,
@@ -1655,6 +2080,11 @@ class CompanionApp:
             "audioTracks": [],
             "subtitleTracks": [],
         }
+        if probe_sample:
+            mi = self._probe_first_sample("progressive", out, url, headers)
+            if mi:
+                out["mediaInfo"] = mi
+        return out
 
     def list_jobs(self) -> List[Dict[str, Any]]:
         with self._lock:
@@ -1712,6 +2142,7 @@ class CompanionApp:
             "segmentsDone": 0,
             "segmentsTotal": 0,
             "segmentStates": [],
+            "mediaInfo": None,
             "requestedConnections": snap["requestedConnections"],
             "effectiveConnections": snap["effectiveConnections"],
             "autoAdjusted": snap["autoAdjusted"],
@@ -1981,6 +2412,7 @@ class CompanionApp:
         max_duration: Optional[float] = None,
         on_segments: Optional[Callable[[List[Dict[str, Any]]], None]] = None,
         job_ctrl: Optional[AdaptiveConcurrencyController] = None,
+        on_first_block: Optional[Callable[[Path], None]] = None,
     ) -> Path:
         t_headers = {**default_headers, **(track.get("headers") or {})}
         t_type = (track.get("type") or "progressive").lower()
@@ -2033,6 +2465,7 @@ class CompanionApp:
                 on_progress=progress_cb,
                 on_segments=on_segments,
                 job_ctrl=job_ctrl,
+                on_first_block=on_first_block,
             )
 
         if (t_type == "dash" or url.lower().split("?", 1)[0].endswith(".mpd")) and not track.get("segments"):
@@ -2072,6 +2505,7 @@ class CompanionApp:
                 on_progress=progress_cb,
                 on_segments=on_segments,
                 job_ctrl=job_ctrl,
+                on_first_block=on_first_block,
             )
 
         if track.get("segments"):
@@ -2086,6 +2520,7 @@ class CompanionApp:
                 on_progress=progress_cb,
                 on_segments=on_segments,
                 job_ctrl=job_ctrl,
+                on_first_block=on_first_block,
             )
 
         ext = Path(urllib.parse.urlsplit(url).path).suffix or (".vtt" if track.get("format") == "vtt" else ".bin")
@@ -2236,6 +2671,13 @@ class CompanionApp:
                     return
                 self._update_job(job_id, segmentStates=states)
 
+            def on_primary_first_block(sample_path: Path) -> None:
+                if cancel_ev.is_set():
+                    return
+                mi = probe_media_file(self.ffprobe, sample_path)
+                if mi:
+                    self._update_job(job_id, mediaInfo=mi)
+
             with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, max(1, len(tasks)))) as track_pool:
                 fut_map = {
                     track_pool.submit(
@@ -2251,6 +2693,7 @@ class CompanionApp:
                         max_duration,
                         on_primary_segments if key == primary_key else None,
                         ctrl,
+                        on_primary_first_block if key == primary_key else None,
                     ): key
                     for key, spec, stem in tasks
                 }
@@ -2290,6 +2733,7 @@ class CompanionApp:
                     keep_video_audio=bool(payload.get("keepVideoAudio")),
                     video_language=video_lang,
                     video_audio_language=payload.get("videoAudioLanguage"),
+                    video_audio_title=payload.get("videoAudioTitle"),
                     metadata=meta_cfg,
                     thumbnail_file=embed_thumb,
                     transcode_fallback=transcode,
@@ -2404,10 +2848,23 @@ def create_http_server(host: str, port: int, app: CompanionApp) -> _ThreadedServ
                     self._send_json(400, {"error": "url is required"})
                     return
                 try:
-                    res = app.probe_url(url, headers=body.get("headers"), use_extractor=bool(body.get("useExtractor")))
+                    res = app.probe_url(
+                        url,
+                        headers=body.get("headers"),
+                        use_extractor=bool(body.get("useExtractor")),
+                        probe_sample=bool(body.get("probeSample")),
+                    )
                     self._send_json(200, res)
                 except Exception as exc:
                     self._send_json(502, {"ok": False, "error": str(exc)})
+                return
+
+            if path == "/metadata/lookup":
+                try:
+                    res = lookup_media_metadata(body)
+                    self._send_json(200, res)
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
                 return
 
             if path == "/jobs":
@@ -2573,34 +3030,57 @@ def _chromium_path_extension_id(unpacked_dir: Path) -> str:
     return "".join(chr(ord("a") + int(c, 16)) for c in digest)
 
 
-def _chromium_browser_roots(home: Path, plat: str) -> List[Path]:
+def _browser_specs(home: Path, plat: str) -> List[Dict[str, Any]]:
     if plat == "darwin":
         base = home / "Library" / "Application Support"
         return [
-            base / "Vivaldi",
-            base / "Google" / "Chrome",
-            base / "Chromium",
-            base / "BraveSoftware" / "Brave-Browser",
-            base / "Microsoft Edge",
+            {"id": "vivaldi", "name": "Vivaldi", "family": "chromium", "root": base / "Vivaldi", "nmDir": base / "Vivaldi" / "NativeMessagingHosts"},
+            {"id": "chrome", "name": "Google Chrome", "family": "chromium", "root": base / "Google" / "Chrome", "nmDir": base / "Google" / "Chrome" / "NativeMessagingHosts"},
+            {"id": "chromium", "name": "Chromium", "family": "chromium", "root": base / "Chromium", "nmDir": base / "Chromium" / "NativeMessagingHosts"},
+            {"id": "brave", "name": "Brave", "family": "chromium", "root": base / "BraveSoftware" / "Brave-Browser", "nmDir": base / "BraveSoftware" / "Brave-Browser" / "NativeMessagingHosts"},
+            {"id": "edge", "name": "Microsoft Edge", "family": "chromium", "root": base / "Microsoft Edge", "nmDir": base / "Microsoft Edge" / "NativeMessagingHosts"},
+            {"id": "firefox", "name": "Firefox", "family": "firefox", "root": base / "Firefox", "nmDir": base / "Mozilla" / "NativeMessagingHosts"},
         ]
     if plat == "windows":
         local = Path(os.environ.get("LOCALAPPDATA") or (home / "AppData" / "Local"))
+        roaming = Path(os.environ.get("APPDATA") or (home / "AppData" / "Roaming"))
         return [
-            local / "Vivaldi" / "User Data",
-            local / "Google" / "Chrome" / "User Data",
-            local / "Chromium" / "User Data",
-            local / "BraveSoftware" / "Brave-Browser" / "User Data",
-            local / "Microsoft" / "Edge" / "User Data",
+            {"id": "vivaldi", "name": "Vivaldi", "family": "chromium", "root": local / "Vivaldi" / "User Data", "regKey": rf"Software\Vivaldi\NativeMessagingHosts\{NATIVE_HOST_NAME}"},
+            {"id": "chrome", "name": "Google Chrome", "family": "chromium", "root": local / "Google" / "Chrome" / "User Data", "regKey": rf"Software\Google\Chrome\NativeMessagingHosts\{NATIVE_HOST_NAME}"},
+            {"id": "chromium", "name": "Chromium", "family": "chromium", "root": local / "Chromium" / "User Data", "regKey": rf"Software\Chromium\NativeMessagingHosts\{NATIVE_HOST_NAME}"},
+            {"id": "brave", "name": "Brave", "family": "chromium", "root": local / "BraveSoftware" / "Brave-Browser" / "User Data", "regKey": rf"Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\{NATIVE_HOST_NAME}"},
+            {"id": "edge", "name": "Microsoft Edge", "family": "chromium", "root": local / "Microsoft" / "Edge" / "User Data", "regKey": rf"Software\Microsoft\Edge\NativeMessagingHosts\{NATIVE_HOST_NAME}"},
+            {"id": "firefox", "name": "Firefox", "family": "firefox", "root": roaming / "Mozilla" / "Firefox", "regKey": rf"Software\Mozilla\NativeMessagingHosts\{NATIVE_HOST_NAME}"},
         ]
     cfg = home / ".config"
     return [
-        cfg / "vivaldi",
-        cfg / "vivaldi-snapshot",
-        cfg / "google-chrome",
-        cfg / "chromium",
-        cfg / "BraveSoftware" / "Brave-Browser",
-        cfg / "microsoft-edge",
+        {"id": "vivaldi", "name": "Vivaldi", "family": "chromium", "root": cfg / "vivaldi", "nmDir": cfg / "vivaldi" / "NativeMessagingHosts"},
+        {"id": "vivaldi-snapshot", "name": "Vivaldi Snapshot", "family": "chromium", "root": cfg / "vivaldi-snapshot", "nmDir": cfg / "vivaldi-snapshot" / "NativeMessagingHosts"},
+        {"id": "chrome", "name": "Google Chrome", "family": "chromium", "root": cfg / "google-chrome", "nmDir": cfg / "google-chrome" / "NativeMessagingHosts"},
+        {"id": "chromium", "name": "Chromium", "family": "chromium", "root": cfg / "chromium", "nmDir": cfg / "chromium" / "NativeMessagingHosts"},
+        {"id": "brave", "name": "Brave", "family": "chromium", "root": cfg / "BraveSoftware" / "Brave-Browser", "nmDir": cfg / "BraveSoftware" / "Brave-Browser" / "NativeMessagingHosts"},
+        {"id": "edge", "name": "Microsoft Edge", "family": "chromium", "root": cfg / "microsoft-edge", "nmDir": cfg / "microsoft-edge" / "NativeMessagingHosts"},
+        {"id": "firefox", "name": "Firefox", "family": "firefox", "root": home / ".mozilla" / "firefox", "nmDir": home / ".mozilla" / "native-messaging-hosts"},
     ]
+
+
+def _chromium_browser_roots(home: Path, plat: str) -> List[Path]:
+    return [s["root"] for s in _browser_specs(home, plat) if s["family"] == "chromium"]
+
+
+def detect_installed_browsers(home_dir: Optional[Path] = None, force_platform: Optional[str] = None) -> List[Dict[str, Any]]:
+    plat = (force_platform or platform.system()).lower()
+    home = Path(home_dir or Path.home())
+    out: List[Dict[str, Any]] = []
+    for spec in _browser_specs(home, plat):
+        out.append({
+            "id": spec["id"],
+            "name": spec["name"],
+            "family": spec["family"],
+            "detected": spec["root"].exists(),
+            "configPath": str(spec["root"]),
+        })
+    return out
 
 
 def discover_installed_extension_ids(home: Path, plat: str) -> List[str]:
@@ -2635,10 +3115,12 @@ def install_native_host(
     extension_ids: Optional[List[str]] = None,
     home_dir: Optional[Path] = None,
     force_platform: Optional[str] = None,
+    browsers: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     plat = (force_platform or platform.system()).lower()
     home = Path(home_dir or Path.home())
     script_path = Path(__file__).resolve()
+    selected_browsers = {b.strip().lower() for b in (browsers or []) if b and b.strip()} or None
 
     all_ids = set(discover_installed_extension_ids(home, plat))
     for eid in (extension_ids or []):
@@ -2674,46 +3156,57 @@ def install_native_host(
     }
 
     written: List[Path] = []
+    wired_browsers: List[str] = []
+    specs = _browser_specs(home, plat)
 
     if plat == "windows":
+        need_chromium = any(s["family"] == "chromium" and (selected_browsers is None or s["id"] in selected_browsers) for s in specs)
+        need_firefox = any(s["family"] == "firefox" and (selected_browsers is None or s["id"] in selected_browsers) for s in specs)
         c_path = launcher_dir / f"{NATIVE_HOST_NAME}.chromium.json"
         f_path = launcher_dir / f"{NATIVE_HOST_NAME}.firefox.json"
-        c_path.write_text(json.dumps(chromium_manifest, indent=2) + "\n", encoding="utf-8")
-        f_path.write_text(json.dumps(firefox_manifest, indent=2) + "\n", encoding="utf-8")
-        written.extend([c_path, f_path])
+        if need_chromium:
+            c_path.write_text(json.dumps(chromium_manifest, indent=2) + "\n", encoding="utf-8")
+            written.append(c_path)
+        if need_firefox:
+            f_path.write_text(json.dumps(firefox_manifest, indent=2) + "\n", encoding="utf-8")
+            written.append(f_path)
         try:
             import winreg  # type: ignore
-            for key_path, m_path in (
-                (rf"Software\Google\Chrome\NativeMessagingHosts\{NATIVE_HOST_NAME}", c_path),
-                (rf"Software\Vivaldi\NativeMessagingHosts\{NATIVE_HOST_NAME}", c_path),
-                (rf"Software\Chromium\NativeMessagingHosts\{NATIVE_HOST_NAME}", c_path),
-                (rf"Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\{NATIVE_HOST_NAME}", c_path),
-                (rf"Software\Microsoft\Edge\NativeMessagingHosts\{NATIVE_HOST_NAME}", c_path),
-                (rf"Software\Mozilla\NativeMessagingHosts\{NATIVE_HOST_NAME}", f_path),
-            ):
-                with winreg.CreateKey(winreg.HKEY_CURRENT_USER, key_path) as k:
+            for spec in specs:
+                if selected_browsers is not None and spec["id"] not in selected_browsers:
+                    continue
+                m_path = f_path if spec["family"] == "firefox" else c_path
+                with winreg.CreateKey(winreg.HKEY_CURRENT_USER, spec["regKey"]) as k:
                     winreg.SetValueEx(k, "", 0, winreg.REG_SZ, str(m_path))
+                wired_browsers.append(spec["id"])
         except Exception:
-            pass
+            for spec in specs:
+                if selected_browsers is None or spec["id"] in selected_browsers:
+                    wired_browsers.append(spec["id"])
     else:
-        for browser_root in _chromium_browser_roots(home, plat):
-            if browser_root.exists() or "vivaldi" in browser_root.name.lower() or "chrome" in browser_root.name.lower():
-                nm_dir = browser_root / "NativeMessagingHosts"
-                nm_dir.mkdir(parents=True, exist_ok=True)
-                target = nm_dir / f"{NATIVE_HOST_NAME}.json"
-                target.write_text(json.dumps(chromium_manifest, indent=2) + "\n", encoding="utf-8")
-                written.append(target)
-        ff_dir = (home / "Library" / "Application Support" / "Mozilla" / "NativeMessagingHosts") if plat == "darwin" else (home / ".mozilla" / "native-messaging-hosts")
-        ff_dir.mkdir(parents=True, exist_ok=True)
-        ff_target = ff_dir / f"{NATIVE_HOST_NAME}.json"
-        ff_target.write_text(json.dumps(firefox_manifest, indent=2) + "\n", encoding="utf-8")
-        written.append(ff_target)
+        for spec in specs:
+            if selected_browsers is not None:
+                if spec["id"] not in selected_browsers:
+                    continue
+            else:
+                if spec["family"] == "chromium" and not (
+                    spec["root"].exists() or "vivaldi" in spec["id"] or spec["id"] == "chrome"
+                ):
+                    continue
+            nm_dir = spec["nmDir"]
+            nm_dir.mkdir(parents=True, exist_ok=True)
+            target = nm_dir / f"{NATIVE_HOST_NAME}.json"
+            manifest_obj = firefox_manifest if spec["family"] == "firefox" else chromium_manifest
+            target.write_text(json.dumps(manifest_obj, indent=2) + "\n", encoding="utf-8")
+            written.append(target)
+            wired_browsers.append(spec["id"])
 
     return {
         "ok": True,
         "host": NATIVE_HOST_NAME,
         "launcher": str(launcher),
         "extensionIds": sorted(all_ids),
+        "browsers": wired_browsers,
         "manifests": written,
     }
 
@@ -2728,8 +3221,11 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     sub.add_parser("native-host", help="Run as a WebExtension Native Messaging host (autostarts serve)")
 
+    sub.add_parser("detect-browsers", help="Print detected installed browsers as JSON")
+
     p_inst = sub.add_parser("install-host", help="Register Native Messaging host for Vivaldi, Chrome, Edge, Brave and Firefox")
     p_inst.add_argument("--extension-id", action="append", default=[], help="Additional Chromium extension ID (32 chars a-p)")
+    p_inst.add_argument("--browsers", default="", help="Comma-separated browser IDs to wire (e.g. vivaldi,firefox)")
 
     p_probe = sub.add_parser("probe", help="Probe a stream URL and print tracks as JSON")
     p_probe.add_argument("url")
@@ -2762,8 +3258,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.cmd == "native-host":
         return handle_native_messaging_stdio()
 
+    if args.cmd == "detect-browsers":
+        print(json.dumps(detect_installed_browsers(), indent=2))
+        return 0
+
     if args.cmd == "install-host":
-        res = install_native_host(extension_ids=args.extension_id)
+        chosen = [b.strip() for b in (args.browsers or "").split(",") if b.strip()] or None
+        res = install_native_host(extension_ids=args.extension_id, browsers=chosen)
         out = {**res, "manifests": [str(p) for p in res["manifests"]]}
         print(json.dumps(out, indent=2))
         return 0

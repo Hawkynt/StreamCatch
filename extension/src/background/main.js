@@ -3,6 +3,7 @@ import { classifyStream, extractRelevantHeaders, parseContentRangeTotal, normali
 import { sniffManifestText } from '../domain/manifests.js';
 import { DEFAULT_GLOBAL_FILTER, resolveEffectiveFilter, evaluateFilter, shouldAutoDownload, findDuplicateJob } from '../domain/filters.js';
 import { deriveFilename, selectFilenameContext, samePageUrl } from '../domain/naming.js';
+import { resolvePresetById, applyMediaPreset } from '../domain/templates.js';
 import { DEFAULT_PREFERENCES, pickPreferredVariant, pickPreferredTracks } from '../domain/preferences.js';
 import { computeBadgeState, isDocumentNavigation, claimedUrlSetFromJobs, excludeClaimedStreams } from '../domain/badge.js';
 import { COMPANION_HEADER, DEFAULT_PORT, validateDownloadJob, resolveEffectiveUserAgent } from '../domain/protocol.js';
@@ -27,6 +28,9 @@ const DEFAULT_SETTINGS = {
   defaultMetadataComment: '',
   defaultThumbnailMode: 'none',
   defaultThumbnailSaveSidecar: false,
+  defaultPresetId: '',
+  enableMetadataLookup: true,
+  userPresets: [],
   preferences: {
     preferredResolutions: ['2160p', '1080p', '720p', '480p'],
     preferredAudioLanguages: ['deu', 'eng'],
@@ -473,14 +477,24 @@ async function maybeAutoDownload(tabId, normUrl) {
     }
 
     const settingsForProbe = await getSettings();
-    // Probe HLS/DASH manifests so minHeight, requireAudio, drm, isLive and tracks are verified first
-    if ((candidate.streamType === 'hls' || candidate.streamType === 'dash') && (!candidate.variants || candidate.variants.length === 0)) {
+    const needsSampleProbe = Boolean(
+      (Array.isArray(effective.allowedVideoCodecs) && effective.allowedVideoCodecs.length > 0)
+      || (Array.isArray(effective.allowedAudioCodecs) && effective.allowedAudioCodecs.length > 0)
+      || Number(effective.minBitrateKbps) > 0
+      || Number(effective.minAudioChannels) > 0,
+    );
+    // Probe HLS/DASH manifests (and first-block sample when codec/bitrate/channel filters are active)
+    if (
+      ((candidate.streamType === 'hls' || candidate.streamType === 'dash') && (!candidate.variants || candidate.variants.length === 0))
+      || (needsSampleProbe && !candidate.mediaInfo)
+    ) {
       const probed = await companionFetch('/probe', {
         method: 'POST',
         body: JSON.stringify({
           url: candidate.url,
           headers: applyUserAgentPolicy(candidate.headers, settingsForProbe),
           useExtractor: false,
+          probeSample: needsSampleProbe,
         }),
       });
       if (probed?.ok) {
@@ -493,6 +507,7 @@ async function maybeAutoDownload(tabId, normUrl) {
           variants: probed.variants || [],
           audioTracks: probed.audioTracks || [],
           subtitleTracks: probed.subtitleTracks || [],
+          mediaInfo: probed.mediaInfo || candidate.mediaInfo || null,
         });
         // Only update the tab's current bucket if it hasn't navigated away
         if (tabStreams.get(tabId) === bucket) {
@@ -546,21 +561,80 @@ async function maybeAutoDownload(tabId, normUrl) {
     const finalCtx = selectFilenameContext(originSnapshot, liveCtx);
 
     const container = settings.defaultContainer || 'mkv';
-    const filename = deriveFilename({
+    let filename = deriveFilename({
       pageMeta: finalCtx.pageMeta,
       tabTitle: finalCtx.tabTitle,
       pageUrl: finalCtx.pageUrl,
       url: candidate.url,
-      resolution: best?.height ? `${best.height}p` : '',
-      vcodec: best?.codecs || '',
-      acodec: pickedAudio[0]?.codec || best?.codecs || '',
-      channels: pickedAudio[0]?.channels || '',
+      resolution: best?.height ? `${best.height}p` : (candidate.mediaInfo?.height ? `${candidate.mediaInfo.height}p` : ''),
+      vcodec: best?.codecs || candidate.mediaInfo?.vcodec || '',
+      acodec: pickedAudio[0]?.codec || candidate.mediaInfo?.acodec || best?.codecs || '',
+      channels: pickedAudio[0]?.channels || candidate.mediaInfo?.channels || '',
       lang: pickedAudio[0]?.language || '',
       container,
       cleanTitle: settings.cleanTitle !== false,
       domain: finalCtx.domain || host,
       template: settings.filenameTemplate,
     });
+
+    let containerTitle = filename;
+    let videoTitle = settings.defaultVideoTitle ?? '';
+    let videoLanguage = '';
+    let videoAudioLanguage = '';
+    let videoAudioTitle;
+    let resolvedThumbUrl = finalCtx.pageMeta?.thumbnailUrl || '';
+    let finalAudio = pickedAudio;
+    let finalSubs = pickedSubs;
+
+    const activePresetId = effective.templatePresetId || settings.defaultPresetId || '';
+    if (activePresetId) {
+      const preset = resolvePresetById(activePresetId, settings.userPresets || []);
+      let metaRes = null;
+      try {
+        metaRes = await companionFetch('/metadata/lookup', {
+          method: 'POST',
+          body: JSON.stringify({
+            title: finalCtx.pageMeta?.videoTitle || finalCtx.pageMeta?.ogTitle || finalCtx.tabTitle || filename,
+            pageUrl: finalCtx.pageUrl || '',
+            online: settings.enableMetadataLookup !== false,
+          }),
+        });
+      } catch {
+        // fallback cleanly to local title
+      }
+      const applied = applyMediaPreset(preset, {
+        ...(metaRes || { name: filename, showname: filename, title: filename }),
+        domain: finalCtx.domain || host,
+        container,
+        resolution: best?.height ? `${best.height}p` : '',
+        vcodec: best?.codecs || candidate.mediaInfo?.vcodec || '',
+        acodec: pickedAudio[0]?.codec || candidate.mediaInfo?.acodec || '',
+        channels: pickedAudio[0]?.channels || candidate.mediaInfo?.channels || '',
+        mediaInfo: candidate.mediaInfo || null,
+      }, { audioCount: pickedAudio.length || 1, subtitleCount: pickedSubs.length });
+      if (applied.filename) filename = applied.filename;
+      containerTitle = applied.containerTitle || filename;
+      videoTitle = applied.videoTitle;
+      videoLanguage = applied.videoLanguage || '';
+      if (metaRes?.posterUrl && !resolvedThumbUrl) resolvedThumbUrl = metaRes.posterUrl;
+      if (pickedAudio.length > 0) {
+        finalAudio = pickedAudio.map((t, idx) => ({
+          ...t,
+          language: applied.audioTracks[idx]?.language || t.language || '',
+          title: applied.audioTracks[idx]?.title || t.title || t.name || '',
+        }));
+      } else if (applied.audioTracks[0]) {
+        videoAudioLanguage = applied.audioTracks[0].language || '';
+        videoAudioTitle = applied.audioTracks[0].title || '';
+      }
+      if (pickedSubs.length > 0) {
+        finalSubs = pickedSubs.map((t, idx) => ({
+          ...t,
+          language: applied.subtitleTracks[idx]?.language || t.language || '',
+          title: applied.subtitleTracks[idx]?.title || t.title || t.name || '',
+        }));
+      }
+    }
 
     const job = {
       sourceUrl: candidate.url,
@@ -576,12 +650,15 @@ async function maybeAutoDownload(tabId, normUrl) {
         segments: best?.segments,
         drm: candidate.drm,
       },
-      audio: pickedAudio,
-      subtitles: pickedSubs,
+      audio: finalAudio,
+      subtitles: finalSubs,
+      ...(videoLanguage ? { videoLanguage } : {}),
+      ...(videoAudioLanguage ? { videoAudioLanguage } : {}),
+      ...(videoAudioTitle !== undefined ? { videoAudioTitle } : {}),
       metadata: {
         stripExisting: settings.stripMetadata !== false,
-        title: filename,
-        videoTitle: settings.defaultVideoTitle ?? '',
+        title: containerTitle,
+        videoTitle,
         sourceUrl: finalCtx.pageUrl || candidate.url,
         embedSourceUrl: settings.embedSourceUrl !== false,
         comment: settings.defaultMetadataComment || '',
@@ -590,7 +667,7 @@ async function maybeAutoDownload(tabId, normUrl) {
         ? {
             thumbnail: {
               mode: settings.defaultThumbnailMode,
-              url: finalCtx.pageMeta?.thumbnailUrl || '',
+              url: resolvedThumbUrl,
               fallbackGenerate: true,
               timestampSeconds: 5,
               embed: true,
@@ -1099,6 +1176,7 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             url: msg.url,
             headers: applyUserAgentPolicy(msg.headers, settings),
             useExtractor: Boolean(msg.useExtractor),
+            probeSample: Boolean(msg.probeSample),
           }),
         });
         if (msg.tabId && msg.url) {
@@ -1112,10 +1190,17 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             variants: res.variants || [],
             audioTracks: res.audioTracks || [],
             subtitleTracks: res.subtitleTracks || [],
+            mediaInfo: res.mediaInfo || null,
           });
         }
         return res;
       }
+
+      case 'lookupMetadata':
+        return await companionFetch('/metadata/lookup', {
+          method: 'POST',
+          body: JSON.stringify(msg.payload || {}),
+        });
 
       case 'directDownload': {
         if (!msg.url || msg.drm) {

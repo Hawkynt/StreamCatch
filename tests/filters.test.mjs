@@ -450,3 +450,41 @@ test('cloneDomainRule deep-clones an existing domain rule onto a new domain with
   assert.equal(cloneDomainRule(domains, '*.example.org', '').ok, false);
   assert.equal(cloneDomainRule(domains, '*.example.org', '*.example.org').ok, false);
 });
+
+test('evaluateFilter enforces probed mediaInfo codec, bitrate and audio channel criteria', () => {
+  const rule = {
+    ...DEFAULT_GLOBAL_FILTER,
+    allowedVideoCodecs: ['hevc', 'av1'],
+    allowedAudioCodecs: ['eac3', 'opus'],
+    minBitrateKbps: 2000,
+    minAudioChannels: 6,
+  };
+
+  const goodProbed = {
+    url: 'https://cdn.example/master.m3u8',
+    streamType: 'hls',
+    mediaInfo: {
+      vcodec: 'hevc',
+      acodec: 'eac3',
+      channels: '5.1',
+      channelCount: 6,
+      bitrateKbps: 4500,
+      width: 1920,
+      height: 1080,
+      audioCount: 2,
+    },
+  };
+  assert.equal(evaluateFilter(goodProbed, rule, {}).accepted, true);
+
+  const wrongVcodec = { ...goodProbed, mediaInfo: { ...goodProbed.mediaInfo, vcodec: 'h264' } };
+  assert.equal(evaluateFilter(wrongVcodec, rule, {}).accepted, false);
+
+  const wrongAcodec = { ...goodProbed, mediaInfo: { ...goodProbed.mediaInfo, acodec: 'aac' } };
+  assert.equal(evaluateFilter(wrongAcodec, rule, {}).accepted, false);
+
+  const lowBitrate = { ...goodProbed, mediaInfo: { ...goodProbed.mediaInfo, bitrateKbps: 800 } };
+  assert.equal(evaluateFilter(lowBitrate, rule, {}).accepted, false);
+
+  const stereoOnly = { ...goodProbed, mediaInfo: { ...goodProbed.mediaInfo, channels: '2.0', channelCount: 2 } };
+  assert.equal(evaluateFilter(stereoOnly, rule, {}).accepted, false);
+});

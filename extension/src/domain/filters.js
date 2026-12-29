@@ -1,6 +1,7 @@
 // Per-domain and global stream filter engine (spec §4).
 
 import { extractUrlExtension, normalizeStreamUrl } from './streams.js';
+import { normalizeVideoCodec, normalizeAudioCodec } from './naming.js';
 
 export const DEFAULT_GLOBAL_FILTER = Object.freeze({
   enabled: true,
@@ -23,6 +24,10 @@ export const DEFAULT_GLOBAL_FILTER = Object.freeze({
   minAudioTracks: null,
   maxAudioTracks: null,
   minHeight: 0,
+  allowedVideoCodecs: [],
+  allowedAudioCodecs: [],
+  minBitrateKbps: 0,
+  minAudioChannels: 0,
   autoDownload: false,
   hideDrm: false,
 });
@@ -37,6 +42,9 @@ export function countCandidateAudioTracks(candidate) {
 
   const audioList = Array.isArray(candidate.audioTracks) ? candidate.audioTracks : [];
   if (audioList.length > 0) return audioList.length;
+  if (candidate.mediaInfo && Number.isInteger(candidate.mediaInfo.audioCount)) {
+    return candidate.mediaInfo.audioCount;
+  }
 
   if (candidate.hasAudio === false) return 0;
 
@@ -304,6 +312,7 @@ export function evaluateFilter(candidate, rule, context = {}) {
   if (r.minHeight > 0) {
     const heights = [];
     if (Number(candidate.height) > 0) heights.push(Number(candidate.height));
+    if (Number(candidate.mediaInfo?.height) > 0) heights.push(Number(candidate.mediaInfo.height));
     if (Array.isArray(candidate.variants)) {
       for (const v of candidate.variants) {
         if (Number(v?.height) > 0) heights.push(Number(v.height));
@@ -313,6 +322,73 @@ export function evaluateFilter(candidate, rule, context = {}) {
       const maxH = Math.max(...heights);
       if (maxH < r.minHeight) {
         return { accepted: false, reason: `below minimum resolution (${maxH}p < ${r.minHeight}p)` };
+      }
+    }
+  }
+
+  // First-block / manifest codec, bitrate and audio channel criteria
+  const mi = candidate.mediaInfo || null;
+  if (Array.isArray(r.allowedVideoCodecs) && r.allowedVideoCodecs.length > 0) {
+    const allowed = new Set(r.allowedVideoCodecs.map((c) => normalizeVideoCodec(c)).filter(Boolean));
+    const observed = [];
+    if (mi?.vcodec) observed.push(normalizeVideoCodec(mi.vcodec));
+    for (const v of candidate.variants || []) {
+      if (v?.codecs) {
+        const vc = normalizeVideoCodec(v.codecs);
+        if (vc) observed.push(vc);
+      }
+    }
+    const cleanObs = observed.filter(Boolean);
+    if (cleanObs.length > 0 && !cleanObs.some((c) => allowed.has(c))) {
+      return { accepted: false, reason: `video codec ${cleanObs[0]} not in allowed list (${[...allowed].join(', ')})` };
+    }
+  }
+
+  if (Array.isArray(r.allowedAudioCodecs) && r.allowedAudioCodecs.length > 0) {
+    const allowed = new Set(r.allowedAudioCodecs.map((c) => normalizeAudioCodec(c)).filter(Boolean));
+    const observed = [];
+    if (mi?.acodec) observed.push(normalizeAudioCodec(mi.acodec));
+    for (const a of candidate.audioTracks || []) {
+      if (a?.codec) {
+        const ac = normalizeAudioCodec(a.codec);
+        if (ac) observed.push(ac);
+      }
+    }
+    const cleanObs = observed.filter(Boolean);
+    if (cleanObs.length > 0 && !cleanObs.some((c) => allowed.has(c))) {
+      return { accepted: false, reason: `audio codec ${cleanObs[0]} not in allowed list (${[...allowed].join(', ')})` };
+    }
+  }
+
+  if (r.minBitrateKbps > 0) {
+    const bitrates = [];
+    if (Number(mi?.bitrateKbps) > 0) bitrates.push(Number(mi.bitrateKbps));
+    for (const v of candidate.variants || []) {
+      if (Number(v?.bandwidth) > 0) bitrates.push(Math.round(Number(v.bandwidth) / 1000));
+    }
+    if (bitrates.length > 0) {
+      const maxKbps = Math.max(...bitrates);
+      if (maxKbps < r.minBitrateKbps) {
+        return { accepted: false, reason: `below minimum bitrate (${maxKbps} kbps < ${r.minBitrateKbps} kbps)` };
+      }
+    }
+  }
+
+  if (r.minAudioChannels > 0) {
+    const chCounts = [];
+    if (Number(mi?.channelCount) > 0) chCounts.push(Number(mi.channelCount));
+    for (const a of candidate.audioTracks || []) {
+      const rawCh = String(a?.channels || '').trim().split('/')[0];
+      if (rawCh === '7.1') chCounts.push(8);
+      else if (rawCh === '5.1') chCounts.push(6);
+      else if (rawCh === '2.0') chCounts.push(2);
+      else if (rawCh === '1.0') chCounts.push(1);
+      else if (Number(rawCh) > 0) chCounts.push(Number(rawCh));
+    }
+    if (chCounts.length > 0) {
+      const maxCh = Math.max(...chCounts);
+      if (maxCh < r.minAudioChannels) {
+        return { accepted: false, reason: `below minimum audio channels (${maxCh}ch < ${r.minAudioChannels}ch)` };
       }
     }
   }

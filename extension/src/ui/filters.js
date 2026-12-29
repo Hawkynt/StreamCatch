@@ -7,7 +7,17 @@ import {
   buildAudioConstraintFields,
   cloneDomainRule,
 } from '../domain/filters.js';
-import { deriveFilename } from '../domain/naming.js';
+import { deriveFilename, parseEpisodeInfo } from '../domain/naming.js';
+import { LANGUAGES, formatLanguageOption } from '../domain/languages.js';
+import {
+  TEMPLATE_TOKENS,
+  BUILTIN_TEMPLATE_PRESETS,
+  DEMO_TEMPLATE_SAMPLES,
+  applyMediaPreset,
+  tokenizeTemplate,
+  getAutocompleteTokens,
+  resolvePresetById,
+} from '../domain/templates.js';
 
 const api = (globalThis.browser?.runtime?.id ? globalThis.browser : null)
   || (globalThis.chrome?.runtime?.id ? globalThis.chrome : null);
@@ -52,6 +62,9 @@ let prefs = {
   defaultMetadataComment: '',
   defaultThumbnailMode: 'none',
   defaultThumbnailSaveSidecar: false,
+  defaultPresetId: 'bilingual-de-en',
+  enableMetadataLookup: true,
+  userPresets: [],
   connections: 'auto',
   maxConnectionsPerHost: 'auto',
   maxConcurrentJobs: 3,
@@ -64,6 +77,337 @@ let prefs = {
 
 let selectedDomainKey = null; // null = creating a new rule
 let searchQuery = '';
+let activePresetId = 'bilingual-de-en';
+let editingPresetDraft = structuredClone(BUILTIN_TEMPLATE_PRESETS[0]);
+let activeBuilderKind = 'show'; // 'show' | 'movie'
+let activeTemplateInput = null;
+let exampleSamples = [...DEMO_TEMPLATE_SAMPLES];
+let activeAcMenu = null;
+let activeAcIndex = 0;
+
+function allPresets() {
+  return [...BUILTIN_TEMPLATE_PRESETS, ...(prefs.userPresets || [])];
+}
+
+function populateLangSelect(sel, selectedCode = '') {
+  sel.innerHTML = '';
+  const blank = document.createElement('option');
+  blank.value = '';
+  blank.textContent = formatLanguageOption(null);
+  sel.appendChild(blank);
+  for (const lang of LANGUAGES) {
+    const o = document.createElement('option');
+    o.value = lang.code;
+    o.textContent = formatLanguageOption(lang);
+    if (lang.code === selectedCode) o.selected = true;
+    sel.appendChild(o);
+  }
+}
+
+function closeAutocomplete() {
+  if (activeAcMenu) {
+    activeAcMenu.remove();
+    activeAcMenu = null;
+  }
+}
+
+function insertTokenAtCursor(inp, tokenStr, replaceStart = null, replaceEnd = null) {
+  if (!inp) return;
+  const val = inp.value || '';
+  const start = replaceStart !== null ? replaceStart : (inp.selectionStart ?? val.length);
+  const end = replaceEnd !== null ? replaceEnd : (inp.selectionEnd ?? val.length);
+  inp.value = val.slice(0, start) + tokenStr + val.slice(end);
+  const nextPos = start + tokenStr.length;
+  inp.focus();
+  inp.setSelectionRange?.(nextPos, nextPos);
+  inp.dispatchEvent(new Event('input', { bubbles: true }));
+  closeAutocomplete();
+}
+
+function renderTokenHighlight(text, box) {
+  if (!box) return;
+  box.innerHTML = '';
+  const parts = tokenizeTemplate(text || '');
+  if (parts.length === 0) {
+    const m = document.createElement('span');
+    m.className = 'muted';
+    m.textContent = '(empty)';
+    box.appendChild(m);
+    return;
+  }
+  for (const p of parts) {
+    if (p.type === 'literal') {
+      box.appendChild(document.createTextNode(p.raw));
+    } else {
+      const span = document.createElement('span');
+      span.className = `tok tok-${p.category}`;
+      span.textContent = p.raw;
+      span.title = p.desc;
+      box.appendChild(span);
+    }
+  }
+}
+
+function attachTemplateAutocomplete(inp) {
+  if (!inp || inp.dataset.acBound) return;
+  inp.dataset.acBound = '1';
+  inp.addEventListener('focus', () => { activeTemplateInput = inp; });
+  inp.addEventListener('input', () => {
+    activeTemplateInput = inp;
+    showAutocompleteFor(inp);
+  });
+  inp.addEventListener('keydown', (e) => {
+    if (!activeAcMenu) return;
+    const items = [...activeAcMenu.querySelectorAll('.ac-item')];
+    if (items.length === 0) return;
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      activeAcIndex = (activeAcIndex + 1) % items.length;
+      items.forEach((el, i) => el.classList.toggle('active', i === activeAcIndex));
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      activeAcIndex = (activeAcIndex - 1 + items.length) % items.length;
+      items.forEach((el, i) => el.classList.toggle('active', i === activeAcIndex));
+    } else if (e.key === 'Enter' || e.key === 'Tab') {
+      e.preventDefault();
+      items[activeAcIndex]?.click();
+    } else if (e.key === 'Escape') {
+      closeAutocomplete();
+    }
+  });
+}
+
+function showAutocompleteFor(inp) {
+  closeAutocomplete();
+  const ac = getAutocompleteTokens(inp.value, inp.selectionStart ?? inp.value.length);
+  if (!ac.active) return;
+  const host = inp.closest('.tpl-input-wrap') || inp.parentElement;
+  if (!host) return;
+  if (getComputedStyle(host).position === 'static') host.style.position = 'relative';
+
+  const menu = document.createElement('div');
+  menu.className = 'ac-menu';
+  activeAcIndex = 0;
+  ac.items.slice(0, 12).forEach((t, idx) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `ac-item${idx === 0 ? ' active' : ''}`;
+    btn.title = `${t.desc} — Example: ${t.example}`;
+    const tok = document.createElement('span');
+    tok.className = `tok tok-${t.category}`;
+    tok.textContent = t.token;
+    const desc = document.createElement('span');
+    desc.className = 'ac-desc';
+    desc.textContent = t.desc;
+    const ex = document.createElement('span');
+    ex.className = 'ac-ex';
+    ex.textContent = t.example;
+    btn.append(tok, desc, ex);
+    btn.onmousedown = (ev) => {
+      ev.preventDefault();
+      insertTokenAtCursor(inp, t.token, ac.replaceStart, ac.replaceEnd);
+    };
+    menu.appendChild(btn);
+  });
+  host.appendChild(menu);
+  activeAcMenu = menu;
+}
+
+document.addEventListener('click', (e) => {
+  if (activeAcMenu && !activeAcMenu.contains(e.target) && e.target !== activeTemplateInput) {
+    closeAutocomplete();
+  }
+});
+
+function renderTokenPalette() {
+  const box = document.getElementById('tb-token-palette');
+  if (!box) return;
+  box.innerHTML = '';
+  for (const t of TEMPLATE_TOKENS) {
+    const chip = document.createElement('button');
+    chip.type = 'button';
+    chip.className = `tok-chip tok-${t.category}`;
+    chip.textContent = t.token;
+    chip.title = `${t.desc}\nExample: ${t.example}`;
+    chip.onclick = () => {
+      const target = activeTemplateInput || document.getElementById('tb-filename');
+      insertTokenAtCursor(target, t.token);
+    };
+    box.appendChild(chip);
+  }
+}
+
+function renderPresetSelectors() {
+  const all = allPresets();
+  const tbSel = document.getElementById('tb-preset-select');
+  if (tbSel) {
+    tbSel.innerHTML = '';
+    for (const p of all) {
+      const o = document.createElement('option');
+      o.value = p.id;
+      o.textContent = p.builtin ? `${p.name} (built-in)` : `${p.name} (user preset)`;
+      if (p.id === activePresetId) o.selected = true;
+      tbSel.appendChild(o);
+    }
+  }
+  const dSel = document.getElementById('d-preset');
+  if (dSel) {
+    const curVal = dSel.value;
+    dSel.innerHTML = '<option value="">Inherit global preset</option>';
+    for (const p of all) {
+      const o = document.createElement('option');
+      o.value = p.id;
+      o.textContent = p.builtin ? `${p.name} (built-in)` : `${p.name} (user)`;
+      dSel.appendChild(o);
+    }
+    dSel.value = curVal;
+  }
+  const currentPreset = resolvePresetById(activePresetId, prefs.userPresets || []);
+  const delBtn = document.getElementById('tb-delete-preset-btn');
+  if (delBtn) delBtn.disabled = Boolean(currentPreset.builtin);
+  const saveBtn = document.getElementById('tb-save-preset-btn');
+  if (saveBtn) saveBtn.textContent = currentPreset.builtin ? 'Save as user copy' : 'Save preset';
+  const defCb = document.getElementById('tb-set-default');
+  if (defCb) defCb.checked = prefs.defaultPresetId === activePresetId;
+}
+
+function renderStreamRuleList(boxId, rules, kindField) {
+  const box = document.getElementById(boxId);
+  if (!box) return;
+  box.innerHTML = '';
+  rules.forEach((r, idx) => {
+    const row = document.createElement('div');
+    row.className = 'stream-rule-row';
+    const num = document.createElement('span');
+    num.className = 'badge muted';
+    num.textContent = `#${idx + 1}`;
+    const langSel = document.createElement('select');
+    langSel.className = 'lang-select';
+    langSel.style.marginLeft = '0';
+    populateLangSelect(langSel, r.language || '');
+    langSel.onchange = () => {
+      rules[idx].language = langSel.value;
+      renderBuilderPreview();
+    };
+    const wrap = document.createElement('div');
+    wrap.className = 'tpl-input-wrap';
+    wrap.style.flex = '1';
+    const inp = document.createElement('input');
+    inp.type = 'text';
+    inp.value = r.title || '';
+    inp.placeholder = kindField === 'audio' ? '{ger-episodename} or {ger-name}' : '{ger-name} (DE)';
+    inp.oninput = () => {
+      rules[idx].title = inp.value;
+      renderBuilderPreview();
+    };
+    attachTemplateAutocomplete(inp);
+    wrap.appendChild(inp);
+
+    const rm = document.createElement('button');
+    rm.type = 'button';
+    rm.className = 'btn sm danger';
+    rm.textContent = '×';
+    rm.title = 'Remove track rule';
+    rm.onclick = () => {
+      rules.splice(idx, 1);
+      renderStreamRuleList(boxId, rules, kindField);
+      renderBuilderPreview();
+    };
+    row.append(num, langSel, wrap, rm);
+    box.appendChild(row);
+  });
+  if (rules.length === 0) {
+    const m = document.createElement('div');
+    m.className = 'muted';
+    m.textContent = 'No per-track naming rules yet (keeps detected names).';
+    box.appendChild(m);
+  }
+}
+
+function renderSampleSelector() {
+  const sel = document.getElementById('tb-sample-select');
+  if (!sel) return;
+  const prev = sel.value;
+  sel.innerHTML = '';
+  for (const s of exampleSamples) {
+    const o = document.createElement('option');
+    o.value = s.id;
+    o.textContent = s.label;
+    sel.appendChild(o);
+  }
+  if (prev && exampleSamples.some((s) => s.id === prev)) {
+    sel.value = prev;
+  } else {
+    const matchKind = exampleSamples.find((s) => s.kind === activeBuilderKind);
+    if (matchKind) sel.value = matchKind.id;
+  }
+}
+
+function renderBuilderPreview() {
+  const branch = editingPresetDraft[activeBuilderKind];
+  renderTokenHighlight(branch.filename, document.getElementById('tb-filename-hl'));
+  renderTokenHighlight(branch.containerTitle, document.getElementById('tb-container-title-hl'));
+  renderTokenHighlight(branch.videoTitle, document.getElementById('tb-video-title-hl'));
+
+  const sel = document.getElementById('tb-sample-select');
+  const sample = exampleSamples.find((s) => s.id === sel?.value)
+    || exampleSamples.find((s) => s.kind === activeBuilderKind)
+    || exampleSamples[0];
+  const sampleCtx = { ...sample, kind: activeBuilderKind, container: prefs.defaultContainer || 'mkv' };
+  const applied = applyMediaPreset(editingPresetDraft, sampleCtx, {
+    audioCount: Math.max(2, branch.audioRules.length),
+    subtitleCount: Math.max(1, branch.subtitleRules.length),
+  });
+  const ext = sampleCtx.container || 'mkv';
+  const grid = document.getElementById('tb-live-preview');
+  if (!grid) return;
+  grid.innerHTML = '';
+  const addRow = (k, v) => {
+    const dk = document.createElement('div');
+    dk.className = 'pk';
+    dk.textContent = k;
+    const dv = document.createElement('div');
+    dv.className = 'pv';
+    dv.textContent = v || '(empty)';
+    grid.append(dk, dv);
+  };
+  addRow('Output file', `${applied.filename}.${ext}`);
+  addRow('Container title', applied.containerTitle);
+  addRow('Video stream', `${applied.videoLanguage ? `[${applied.videoLanguage.toUpperCase()}] ` : ''}${applied.videoTitle || '(clean/empty)'}`);
+  applied.audioTracks.forEach((a, i) => {
+    if (a.language || a.title) {
+      addRow(`Audio #${i + 1}`, `${a.language ? `[${a.language.toUpperCase()}] ` : ''}${a.title || '(default)'}`);
+    }
+  });
+  applied.subtitleTracks.forEach((s, i) => {
+    if (s.language || s.title) {
+      addRow(`Subtitle #${i + 1}`, `${s.language ? `[${s.language.toUpperCase()}] ` : ''}${s.title || '(default)'}`);
+    }
+  });
+}
+
+function loadBuilderFromPreset(presetId) {
+  activePresetId = presetId;
+  editingPresetDraft = structuredClone(resolvePresetById(presetId, prefs.userPresets || []));
+  renderPresetSelectors();
+  loadBuilderKind(activeBuilderKind);
+}
+
+function loadBuilderKind(kind) {
+  activeBuilderKind = kind === 'movie' ? 'movie' : 'show';
+  for (const b of document.querySelectorAll('#tb-kind-tabs button')) {
+    b.classList.toggle('active', b.dataset.tbKind === activeBuilderKind);
+  }
+  const branch = editingPresetDraft[activeBuilderKind];
+  document.getElementById('tb-filename').value = branch.filename || '';
+  document.getElementById('tb-container-title').value = branch.containerTitle || '';
+  document.getElementById('tb-video-title').value = branch.videoTitle || '';
+  populateLangSelect(document.getElementById('tb-video-lang'), branch.videoLanguage || '');
+  renderStreamRuleList('tb-audio-rules', branch.audioRules, 'audio');
+  renderStreamRuleList('tb-sub-rules', branch.subtitleRules, 'sub');
+  renderSampleSelector();
+  renderBuilderPreview();
+}
 
 function setStatus(msg) {
   const el = document.getElementById('status');
@@ -183,6 +527,11 @@ function loadDomainRuleIntoForm(pattern, rule = {}, bannerMsg = '') {
 
   document.getElementById('d-allow-patterns').value = (rule.allowedUrlPatterns || []).join('\n');
   document.getElementById('d-block-patterns').value = (rule.blockedUrlPatterns || []).join('\n');
+  document.getElementById('d-preset').value = rule.templatePresetId || '';
+  document.getElementById('d-vcodecs').value = (rule.allowedVideoCodecs || []).join(', ');
+  document.getElementById('d-acodecs').value = (rule.allowedAudioCodecs || []).join(', ');
+  document.getElementById('d-min-bitrate').value = rule.minBitrateKbps ? String(rule.minBitrateKbps) : '';
+  document.getElementById('d-min-channels').value = rule.minAudioChannels ? String(rule.minAudioChannels) : '';
   document.getElementById('d-pref-res').value = (rule.preferredResolutions || []).join(', ');
   document.getElementById('d-pref-audio').value = (rule.preferredAudioLanguages || []).join(', ');
 
@@ -337,6 +686,7 @@ function renderAll() {
   document.getElementById('pref-meta-comment').value = prefs.defaultMetadataComment || '';
   document.getElementById('pref-thumb-mode').value = prefs.defaultThumbnailMode || 'none';
   document.getElementById('pref-thumb-sidecar').checked = Boolean(prefs.defaultThumbnailSaveSidecar);
+  document.getElementById('pref-meta-lookup').checked = prefs.enableMetadataLookup !== false;
   document.getElementById('pref-conn-job').value = String(prefs.connections ?? 'auto');
   document.getElementById('pref-conn-host').value = String(prefs.maxConnectionsPerHost ?? 'auto');
   document.getElementById('pref-max-jobs').value = String(prefs.maxConcurrentJobs ?? 3);
@@ -345,6 +695,9 @@ function renderAll() {
   document.getElementById('pref-res').value = (prefs.preferredResolutions || []).join(', ');
   document.getElementById('pref-audio').value = (prefs.preferredAudioLanguages || []).join(', ');
   document.getElementById('pref-subs').value = (prefs.preferredSubtitleLanguages || []).join(', ');
+  renderTokenPalette();
+  renderPresetSelectors();
+  loadBuilderFromPreset(activePresetId || prefs.defaultPresetId || 'bilingual-de-en');
   updateTemplatePreview();
 
   const keys = Object.keys(config.domains || {});
@@ -529,6 +882,16 @@ document.getElementById('save-domain-btn').addEventListener('click', async () =>
   if (dRes.length > 0) rule.preferredResolutions = dRes;
   const dAud = document.getElementById('d-pref-audio').value.split(',').map((s) => s.trim()).filter(Boolean);
   if (dAud.length > 0) rule.preferredAudioLanguages = dAud;
+  const dPreset = document.getElementById('d-preset').value;
+  if (dPreset) rule.templatePresetId = dPreset;
+  const dVc = document.getElementById('d-vcodecs').value.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
+  if (dVc.length > 0) rule.allowedVideoCodecs = dVc;
+  const dAc = document.getElementById('d-acodecs').value.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
+  if (dAc.length > 0) rule.allowedAudioCodecs = dAc;
+  const dBr = document.getElementById('d-min-bitrate').value.trim();
+  if (dBr !== '') rule.minBitrateKbps = Math.max(0, parseInt(dBr, 10) || 0);
+  const dCh = document.getElementById('d-min-channels').value.trim();
+  if (dCh !== '') rule.minAudioChannels = Math.max(0, parseInt(dCh, 10) || 0);
 
   if (selectedDomainKey && selectedDomainKey !== pattern && config.domains?.[selectedDomainKey]) {
     delete config.domains[selectedDomainKey];
@@ -556,6 +919,110 @@ document.getElementById('save-global').addEventListener('click', async () => {
   await persist('Saved global filter defaults.');
 });
 
+// Interactive Template Builder wiring
+for (const b of document.querySelectorAll('#tb-kind-tabs button')) {
+  b.addEventListener('click', () => loadBuilderKind(b.dataset.tbKind));
+}
+for (const id of ['tb-filename', 'tb-container-title', 'tb-video-title', 'pref-template']) {
+  attachTemplateAutocomplete(document.getElementById(id));
+}
+document.getElementById('tb-filename').addEventListener('input', (e) => {
+  editingPresetDraft[activeBuilderKind].filename = e.target.value;
+  renderBuilderPreview();
+});
+document.getElementById('tb-container-title').addEventListener('input', (e) => {
+  editingPresetDraft[activeBuilderKind].containerTitle = e.target.value;
+  renderBuilderPreview();
+});
+document.getElementById('tb-video-title').addEventListener('input', (e) => {
+  editingPresetDraft[activeBuilderKind].videoTitle = e.target.value;
+  renderBuilderPreview();
+});
+document.getElementById('tb-video-lang').addEventListener('change', (e) => {
+  editingPresetDraft[activeBuilderKind].videoLanguage = e.target.value;
+  renderBuilderPreview();
+});
+document.getElementById('tb-add-audio').addEventListener('click', () => {
+  editingPresetDraft[activeBuilderKind].audioRules.push({
+    language: 'eng',
+    title: activeBuilderKind === 'show' ? '{eng-episodename}' : '{eng-name}',
+  });
+  renderStreamRuleList('tb-audio-rules', editingPresetDraft[activeBuilderKind].audioRules, 'audio');
+  renderBuilderPreview();
+});
+document.getElementById('tb-add-sub').addEventListener('click', () => {
+  editingPresetDraft[activeBuilderKind].subtitleRules.push({
+    language: 'eng',
+    title: activeBuilderKind === 'show' ? '{eng-episodename} (EN)' : '{eng-name} (EN)',
+  });
+  renderStreamRuleList('tb-sub-rules', editingPresetDraft[activeBuilderKind].subtitleRules, 'sub');
+  renderBuilderPreview();
+});
+document.getElementById('tb-preset-select').addEventListener('change', (e) => {
+  loadBuilderFromPreset(e.target.value);
+});
+document.getElementById('tb-sample-select').addEventListener('change', renderBuilderPreview);
+
+async function persistUserPresets(msg) {
+  if (api) {
+    await api.runtime.sendMessage({
+      type: 'saveSettings',
+      settings: {
+        userPresets: prefs.userPresets,
+        defaultPresetId: prefs.defaultPresetId,
+        enableMetadataLookup: prefs.enableMetadataLookup,
+      },
+    });
+  }
+  renderPresetSelectors();
+  setStatus(msg);
+}
+
+document.getElementById('tb-set-default').addEventListener('change', async (e) => {
+  prefs.defaultPresetId = e.target.checked ? activePresetId : '';
+  await persistUserPresets(e.target.checked ? `Set "${editingPresetDraft.name}" as global default preset.` : 'Cleared global default preset.');
+});
+
+document.getElementById('tb-clone-preset-btn').addEventListener('click', () => {
+  document.getElementById('tb-save-as-bar').classList.remove('hidden');
+  const inp = document.getElementById('tb-new-preset-name');
+  inp.value = `${editingPresetDraft.name} (Copy)`;
+  inp.focus();
+  inp.select();
+});
+document.getElementById('tb-save-as-cancel').addEventListener('click', () => {
+  document.getElementById('tb-save-as-bar').classList.add('hidden');
+});
+document.getElementById('tb-save-as-confirm').addEventListener('click', async () => {
+  const name = document.getElementById('tb-new-preset-name').value.trim();
+  if (!name) return;
+  const id = `user-${name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || Date.now().toString(36)}`;
+  const copy = { ...structuredClone(editingPresetDraft), id, name, builtin: false };
+  prefs.userPresets = [...(prefs.userPresets || []).filter((p) => p.id !== id), copy];
+  activePresetId = id;
+  editingPresetDraft = structuredClone(copy);
+  document.getElementById('tb-save-as-bar').classList.add('hidden');
+  await persistUserPresets(`Created user preset "${name}".`);
+});
+document.getElementById('tb-save-preset-btn').addEventListener('click', async () => {
+  const existing = resolvePresetById(activePresetId, prefs.userPresets || []);
+  if (existing.builtin) {
+    document.getElementById('tb-clone-preset-btn').click();
+    return;
+  }
+  const updated = { ...structuredClone(editingPresetDraft), builtin: false };
+  prefs.userPresets = (prefs.userPresets || []).map((p) => (p.id === updated.id ? updated : p));
+  await persistUserPresets(`Saved changes to preset "${updated.name}".`);
+});
+document.getElementById('tb-delete-preset-btn').addEventListener('click', async () => {
+  const existing = resolvePresetById(activePresetId, prefs.userPresets || []);
+  if (existing.builtin) return;
+  prefs.userPresets = (prefs.userPresets || []).filter((p) => p.id !== existing.id);
+  if (prefs.defaultPresetId === existing.id) prefs.defaultPresetId = '';
+  loadBuilderFromPreset(BUILTIN_TEMPLATE_PRESETS[0].id);
+  await persistUserPresets(`Deleted user preset "${existing.name}".`);
+});
+
 // Save template & track preferences
 document.getElementById('pref-template').addEventListener('input', updateTemplatePreview);
 document.getElementById('pref-clean').addEventListener('change', updateTemplatePreview);
@@ -570,6 +1037,7 @@ document.getElementById('save-prefs').addEventListener('click', async () => {
     return Number.isFinite(n) ? Math.max(1, Math.min(128, n)) : 'auto';
   };
   prefs = {
+    ...prefs,
     defaultContainer: document.getElementById('pref-container').value || 'mkv',
     filenameTemplate: document.getElementById('pref-template').value.trim() || '{title}',
     cleanTitle: document.getElementById('pref-clean').checked,
@@ -579,6 +1047,7 @@ document.getElementById('save-prefs').addEventListener('click', async () => {
     defaultMetadataComment: document.getElementById('pref-meta-comment').value.trim(),
     defaultThumbnailMode: document.getElementById('pref-thumb-mode').value || 'none',
     defaultThumbnailSaveSidecar: document.getElementById('pref-thumb-sidecar').checked,
+    enableMetadataLookup: document.getElementById('pref-meta-lookup').checked,
     connections: parseConn('pref-conn-job'),
     maxConnectionsPerHost: parseConn('pref-conn-host'),
     maxConcurrentJobs: Math.max(1, Math.min(8, parseInt(document.getElementById('pref-max-jobs').value, 10) || 3)),
@@ -601,6 +1070,9 @@ document.getElementById('save-prefs').addEventListener('click', async () => {
         defaultMetadataComment: prefs.defaultMetadataComment,
         defaultThumbnailMode: prefs.defaultThumbnailMode,
         defaultThumbnailSaveSidecar: prefs.defaultThumbnailSaveSidecar,
+        defaultPresetId: prefs.defaultPresetId,
+        enableMetadataLookup: prefs.enableMetadataLookup,
+        userPresets: prefs.userPresets,
         connections: prefs.connections,
         maxConnectionsPerHost: prefs.maxConnectionsPerHost,
         maxConcurrentJobs: prefs.maxConcurrentJobs,
@@ -631,7 +1103,8 @@ if (api) {
   Promise.all([
     api.runtime.sendMessage({ type: 'getFilterConfig' }),
     api.runtime.sendMessage({ type: 'getTabState' }),
-  ]).then(([fRes, tRes]) => {
+    api.runtime.sendMessage({ type: 'getJobs' }).catch(() => null),
+  ]).then(([fRes, tRes, jRes]) => {
     if (fRes?.ok && fRes.filterConfig) config = fRes.filterConfig;
     if (tRes?.settings) {
       prefs = {
@@ -644,6 +1117,9 @@ if (api) {
         defaultMetadataComment: tRes.settings.defaultMetadataComment || '',
         defaultThumbnailMode: tRes.settings.defaultThumbnailMode || 'none',
         defaultThumbnailSaveSidecar: Boolean(tRes.settings.defaultThumbnailSaveSidecar),
+        defaultPresetId: tRes.settings.defaultPresetId || '',
+        enableMetadataLookup: tRes.settings.enableMetadataLookup !== false,
+        userPresets: Array.isArray(tRes.settings.userPresets) ? tRes.settings.userPresets : [],
         connections: tRes.settings.connections ?? 'auto',
         maxConnectionsPerHost: tRes.settings.maxConnectionsPerHost ?? 'auto',
         maxConcurrentJobs: tRes.settings.maxConcurrentJobs ?? 3,
@@ -653,6 +1129,31 @@ if (api) {
         preferredAudioLanguages: tRes.settings.preferences?.preferredAudioLanguages || ['deu', 'eng'],
         preferredSubtitleLanguages: tRes.settings.preferences?.preferredSubtitleLanguages || ['deu', 'eng'],
       };
+      activePresetId = prefs.defaultPresetId || 'bilingual-de-en';
+    }
+    if (jRes?.ok && Array.isArray(jRes.jobs) && jRes.jobs.length > 0) {
+      const fromJobs = jRes.jobs.slice(0, 8).map((j) => {
+        const ep = parseEpisodeInfo(j.filename || '', j.sourceUrl || '');
+        const isShow = ep.season !== null && ep.episode !== null;
+        return {
+          id: `job-${j.id}`,
+          label: `Recent: ${j.filename}.${j.container || 'mkv'}`,
+          kind: isShow ? 'show' : 'movie',
+          name: ep.show || j.filename,
+          showname: ep.show || j.filename,
+          title: j.filename,
+          season: ep.season,
+          episode: ep.episode,
+          episodename: '',
+          year: '',
+          titles: { eng: ep.show || j.filename, ger: ep.show || j.filename },
+          episodeTitles: {},
+          mediaInfo: j.mediaInfo || null,
+          container: j.container || 'mkv',
+          domain: j.host || '',
+        };
+      });
+      exampleSamples = [...fromJobs, ...DEMO_TEMPLATE_SAMPLES];
     }
     renderAll();
     applyQueryPrefill();

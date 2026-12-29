@@ -192,7 +192,7 @@ class CompanionTests(unittest.TestCase):
             )
             self.assertEqual(code, 200)
             self.assertTrue(status["ok"])
-            self.assertGreaterEqual(status.get("protocolVersion", 0), 4)
+            self.assertGreaterEqual(status.get("protocolVersion", 0), 5)
             self.assertIsInstance(status.get("pid"), int)
             self.assertTrue(str(status.get("scriptPath") or "").endswith("streamcatch.py"))
 
@@ -1474,6 +1474,159 @@ class CompanionTests(unittest.TestCase):
             srv.server_close()
             h_srv.shutdown()
             h_srv.server_close()
+
+    def test_first_block_ffprobe_populates_live_media_info_and_metadata_lookup_classifies_movie_vs_show(self):
+        import streamcatch
+
+        # Build a real H.264 + stereo AAC MP4 and split into 2 HLS TS segments
+        seg_path = self.work / "probe_seg.ts"
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "testsrc=duration=1:size=320x240:rate=25",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-ac", "2", "-b:a", "128k",
+                "-f", "mpegts", str(seg_path),
+            ],
+            check=True,
+        )
+        seg_bytes = seg_path.read_bytes()
+        playlist = (
+            "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n"
+            "#EXTINF:1.0,\n/seg0.ts\n#EXTINF:1.0,\n/seg1.ts\n#EXT-X-ENDLIST\n"
+        ).encode("utf-8")
+
+        class ProbeSegHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_GET(self):
+                if self.path == "/sample.m3u8":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+                    self.send_header("Content-Length", str(len(playlist)))
+                    self.end_headers()
+                    self.wfile.write(playlist)
+                    return
+                if self.path in ("/seg0.ts", "/seg1.ts"):
+                    self.send_response(200)
+                    self.send_header("Content-Type", "video/mp2t")
+                    self.send_header("Content-Length", str(len(seg_bytes)))
+                    self.end_headers()
+                    self.wfile.write(seg_bytes)
+                    return
+                self.send_error(404)
+
+        p_srv = ThreadedHTTPServer(("127.0.0.1", 0), ProbeSegHandler)
+        threading.Thread(target=p_srv.serve_forever, daemon=True).start()
+        p_url = f"http://127.0.0.1:{p_srv.server_address[1]}"
+
+        app = streamcatch.CompanionApp(output_dir=self.out_dir)
+        srv = streamcatch.create_http_server("127.0.0.1", 0, app)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        try:
+            # 1) POST /probe with probeSample=True returns real ffprobe codecs, resolution & channels from first segment
+            st_p, probed = api_request(base, "POST", "/probe", body={
+                "url": f"{p_url}/sample.m3u8",
+                "probeSample": True,
+            })
+            self.assertEqual(st_p, 200)
+            mi = probed.get("mediaInfo")
+            self.assertIsInstance(mi, dict, "probeSample=True must populate mediaInfo via ffprobe")
+            self.assertEqual(mi.get("vcodec"), "h264")
+            self.assertEqual(mi.get("acodec"), "aac")
+            self.assertEqual(mi.get("width"), 320)
+            self.assertEqual(mi.get("height"), 240)
+            self.assertEqual(mi.get("channels"), "2.0")
+
+            # 2) Downloading populates live job.mediaInfo from the first arrived block AND sets MKV stream names
+            st_j, r_j = api_request(base, "POST", "/jobs", body={
+                "container": "mkv",
+                "filename": "Probed Stream",
+                "connections": 2,
+                "video": {"url": f"{p_url}/sample.m3u8", "type": "hls"},
+                "videoLanguage": "deu",
+                "videoAudioLanguage": "deu",
+                "videoAudioTitle": "Ein Traum wird wahr",
+                "metadata": {"stripExisting": True, "title": "Dexter - S04E01", "videoTitle": "Dexter - S04E01"},
+            })
+            self.assertEqual(st_j, 201)
+            job_id = r_j["job"]["id"]
+            deadline = time.time() + 15
+            done_job = None
+            while time.time() < deadline:
+                _, listing = api_request(base, "GET", "/jobs")
+                j = next(x for x in listing["jobs"] if x["id"] == job_id)
+                if j["state"] in ("done", "failed", "cancelled"):
+                    done_job = j
+                    break
+                time.sleep(0.1)
+            self.assertEqual(done_job["state"], "done", f"job failed: {done_job.get('error')}")
+            self.assertIsInstance(done_job.get("mediaInfo"), dict)
+            self.assertEqual(done_job["mediaInfo"].get("vcodec"), "h264")
+            self.assertEqual(done_job["mediaInfo"].get("acodec"), "aac")
+            self.assertEqual(done_job["mediaInfo"].get("channels"), "2.0")
+
+            # Verify MKV muxed audio stream title was written!
+            out_probe = json.loads(subprocess.check_output([
+                "ffprobe", "-v", "error", "-show_streams", "-of", "json", done_job["outputPath"],
+            ], text=True))
+            a_stream = next(s for s in out_probe["streams"] if s["codec_type"] == "audio")
+            a_tags = {k.lower(): v for k, v in (a_stream.get("tags") or {}).items()}
+            self.assertEqual(a_tags.get("language"), "deu")
+            self.assertEqual(a_tags.get("title"), "Ein Traum wird wahr")
+
+            # 3) POST /metadata/lookup offline/local parsing classifies show vs movie cleanly even with online=False
+            st_m1, m_show = api_request(base, "POST", "/metadata/lookup", body={
+                "title": "Dexter S04E01 - Living the Dream (1080p)",
+                "online": False,
+            })
+            self.assertEqual(st_m1, 200)
+            self.assertTrue(m_show["ok"])
+            self.assertEqual(m_show["kind"], "show")
+            self.assertEqual(m_show["showname"], "Dexter")
+            self.assertEqual(m_show["season"], 4)
+            self.assertEqual(m_show["episode"], 1)
+
+            st_m2, m_movie = api_request(base, "POST", "/metadata/lookup", body={
+                "title": "Die Hard (1988) 1080p BluRay x265",
+                "online": False,
+            })
+            self.assertEqual(st_m2, 200)
+            self.assertTrue(m_movie["ok"])
+            self.assertEqual(m_movie["kind"], "movie")
+            self.assertEqual(m_movie["name"], "Die Hard")
+            self.assertEqual(m_movie["year"], 1988)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            p_srv.shutdown()
+            p_srv.server_close()
+
+    def test_detect_browsers_and_selective_native_host_install(self):
+        import streamcatch
+
+        fake_home = self.work / "fake_home_browsers"
+        (fake_home / ".config" / "vivaldi").mkdir(parents=True)
+        (fake_home / ".mozilla" / "firefox").mkdir(parents=True)
+
+        detected = streamcatch.detect_installed_browsers(home_dir=fake_home, force_platform="linux")
+        by_id = {b["id"]: b for b in detected}
+        self.assertTrue(by_id["vivaldi"]["detected"])
+        self.assertTrue(by_id["firefox"]["detected"])
+        self.assertFalse(by_id["brave"]["detected"])
+
+        res = streamcatch.install_native_host(
+            home_dir=fake_home,
+            force_platform="linux",
+            browsers=["vivaldi", "firefox"],
+        )
+        self.assertEqual(sorted(res["browsers"]), ["firefox", "vivaldi"])
+        self.assertTrue((fake_home / ".config" / "vivaldi" / "NativeMessagingHosts" / "io.github.hawkynt.streamcatch.json").exists())
+        self.assertTrue((fake_home / ".mozilla" / "native-messaging-hosts" / "io.github.hawkynt.streamcatch.json").exists())
+        self.assertFalse((fake_home / ".config" / "google-chrome" / "NativeMessagingHosts" / "io.github.hawkynt.streamcatch.json").exists())
 
 
 if __name__ == "__main__":

@@ -9,13 +9,14 @@ import {
   buildComponentInstallCommands,
   formatConcurrencyBadge,
 } from '../domain/protocol.js';
+import { BUILTIN_TEMPLATE_PRESETS, resolvePresetById, applyMediaPreset } from '../domain/templates.js';
 
 const api = (globalThis.browser?.runtime?.id ? globalThis.browser : null)
   || (globalThis.chrome?.runtime?.id ? globalThis.chrome : null);
 
 const DEMO_DATA = {
   suggestedFilename: 'Alpine Winter Documentary',
-  companion: { ok: true, version: '0.1.0', protocolVersion: 4, ffmpeg: true, ytdlp: true },
+  companion: { ok: true, version: '0.1.0', protocolVersion: 5, ffmpeg: true, ytdlp: true },
   stream: {
     url: 'https://cdn1.example.org/alpine/master.m3u8',
     streamType: 'hls',
@@ -59,6 +60,7 @@ const DEMO_DATA = {
       speedBps: 18_400_000,
       etaSeconds: 9,
       host: 'cdn1.example.org',
+      mediaInfo: { width: 1920, height: 1080, vcodec: 'hevc', acodec: 'eac3', channels: '5.1', bitrateKbps: 4800 },
       requestedConnections: 100,
       effectiveConnections: 4,
       autoAdjusted: true,
@@ -89,6 +91,85 @@ let lastCompanionPort = 8770;
 let managerHelpOpen = null;
 let managerShellChoice = null;
 let managerActionChoice = null;
+let loadedSettings = {};
+let lastTabState = null;
+let lastLookupMeta = null;
+
+function formatMediaPillText(mi) {
+  if (!mi || typeof mi !== 'object') return '';
+  return [
+    mi.height ? `${mi.height}p` : '',
+    mi.vcodec ? mi.vcodec.toUpperCase() : '',
+    mi.acodec ? `${mi.acodec.toUpperCase()}${mi.channels ? ` ${mi.channels}` : ''}` : '',
+    mi.bitrateKbps ? `${(mi.bitrateKbps / 1000).toFixed(1)} Mbps` : '',
+  ].filter(Boolean).join(' · ');
+}
+
+function populatePresetDropdown(userPresets = [], selectedId = '') {
+  const sel = document.getElementById('preset-select');
+  if (!sel) return;
+  sel.innerHTML = '';
+  const noneOpt = document.createElement('option');
+  noneOpt.value = '';
+  noneOpt.textContent = 'Manual / Custom filename';
+  sel.appendChild(noneOpt);
+  for (const p of [...BUILTIN_TEMPLATE_PRESETS, ...(userPresets || [])]) {
+    const o = document.createElement('option');
+    o.value = p.id;
+    o.textContent = p.builtin ? `${p.name} (built-in)` : `${p.name} (user)`;
+    if (p.id === selectedId) o.selected = true;
+    sel.appendChild(o);
+  }
+}
+
+function applyPresetToTrackPicker(presetId, metaOverride = null) {
+  if (!presetId) return;
+  const preset = resolvePresetById(presetId, loadedSettings.userPresets || []);
+  const container = document.getElementById('container').value || 'mkv';
+  const curName = document.getElementById('filename').value.trim() || lastTabState?.suggestedFilename || 'stream';
+  const meta = metaOverride || lastLookupMeta || { name: curName, showname: curName, title: curName };
+  const audioInputs = [...document.querySelectorAll('input[data-audio-title-idx]')];
+  const subInputs = [...document.querySelectorAll('input[data-sub-title-idx]')];
+  const applied = applyMediaPreset(preset, {
+    ...meta,
+    domain: lastTabState?.host || '',
+    container,
+    mediaInfo: activeStream?.mediaInfo || null,
+  }, { audioCount: audioInputs.length || 1, subtitleCount: subInputs.length });
+
+  if (applied.filename) document.getElementById('filename').value = applied.filename;
+  document.getElementById('meta-title').value = applied.containerTitle || '';
+  document.getElementById('meta-video-title').value = applied.videoTitle || '';
+  if (applied.videoLanguage) {
+    const vIdx = document.querySelector('input[name="video"]:checked')?.value || '0';
+    const vSel = document.querySelector(`select[data-video-lang-idx="${vIdx}"]`);
+    if (vSel) { vSel.value = applied.videoLanguage; vSel.classList.remove('missing'); }
+  }
+  if (audioInputs.length > 0) {
+    audioInputs.forEach((inp, i) => {
+      const rule = applied.audioTracks[i];
+      if (!rule) return;
+      if (rule.title) inp.value = rule.title;
+      const sel = document.querySelector(`select[data-audio-lang-idx="${i}"]`);
+      if (sel && rule.language) { sel.value = rule.language; sel.classList.remove('missing'); }
+    });
+  } else if (applied.audioTracks[0]) {
+    const muxTitle = document.querySelector('input[data-muxed-audio-title]');
+    const muxLang = document.querySelector('select[data-muxed-audio-lang]');
+    if (muxTitle && applied.audioTracks[0].title) muxTitle.value = applied.audioTracks[0].title;
+    if (muxLang && applied.audioTracks[0].language) { muxLang.value = applied.audioTracks[0].language; muxLang.classList.remove('missing'); }
+  }
+  subInputs.forEach((inp, i) => {
+    const rule = applied.subtitleTracks[i];
+    if (!rule) return;
+    if (rule.title) inp.value = rule.title;
+    const sel = document.querySelector(`select[data-sub-lang-idx="${i}"]`);
+    if (sel && rule.language) { sel.value = rule.language; sel.classList.remove('missing'); }
+  });
+  if (meta?.posterUrl && !document.getElementById('thumb-url').value.trim()) {
+    document.getElementById('thumb-url').value = meta.posterUrl;
+  }
+}
 
 function renderManagerCompanion(companion, port = 8770) {
   lastCompanionState = companion;
@@ -351,8 +432,15 @@ function renderTracks(stream) {
     const info = document.createElement('span');
     info.className = 'muted';
     info.textContent = [a.channels ? `${a.channels}ch` : '', a.codec].filter(Boolean).join(' · ');
+    const titleInp = document.createElement('input');
+    titleInp.type = 'text';
+    titleInp.className = 'track-title-input';
+    titleInp.dataset.audioTitleIdx = String(i);
+    titleInp.value = a.title || a.name || '';
+    titleInp.placeholder = 'MKV stream name…';
+    titleInp.title = 'Audio stream title embedded in MKV/MP4 metadata';
     const langSel = buildLanguageSelect(a.language, 'audioLangIdx', i);
-    row.append(inp, text, info, langSel);
+    row.append(inp, text, info, titleInp, langSel);
     aBox.appendChild(row);
   });
   if (!stream?.audioTracks?.length) {
@@ -360,8 +448,14 @@ function renderTracks(stream) {
     row.className = 'track-opt';
     const text = document.createElement('span');
     text.textContent = 'Muxed video audio';
+    const titleInp = document.createElement('input');
+    titleInp.type = 'text';
+    titleInp.className = 'track-title-input';
+    titleInp.dataset.muxedAudioTitle = '0';
+    titleInp.placeholder = 'MKV stream name…';
+    titleInp.title = 'Muxed audio stream title embedded in MKV/MP4 metadata';
     const langSel = buildLanguageSelect('', 'muxedAudioLang', 0);
-    row.append(text, langSel);
+    row.append(text, titleInp, langSel);
     aBox.appendChild(row);
   }
 
@@ -377,8 +471,15 @@ function renderTracks(stream) {
     const info = document.createElement('span');
     info.className = 'muted';
     info.textContent = (s.format || 'vtt').toUpperCase();
+    const titleInp = document.createElement('input');
+    titleInp.type = 'text';
+    titleInp.className = 'track-title-input';
+    titleInp.dataset.subTitleIdx = String(i);
+    titleInp.value = s.title || s.name || '';
+    titleInp.placeholder = 'MKV stream name…';
+    titleInp.title = 'Subtitle stream title embedded in MKV/MP4 metadata';
     const langSel = buildLanguageSelect(s.language, 'subLangIdx', i);
-    row.append(inp, text, info, langSel);
+    row.append(inp, text, info, titleInp, langSel);
     sBox.appendChild(row);
   });
   if (!stream?.subtitleTracks?.length) {
@@ -502,6 +603,15 @@ function renderJobsInto(box, jobs, withCheckboxes = false) {
     badge.className = `badge ${j.state === 'done' ? 'mp4' : j.state === 'failed' ? 'drm' : j.state === 'recording' ? 'live' : ''}`;
     badge.textContent = j.state === 'recording' ? 'LIVE REC' : j.state;
     top.append(name, badge);
+
+    const miText = formatMediaPillText(j.mediaInfo);
+    if (miText) {
+      const mp = document.createElement('span');
+      mp.className = 'media-pill';
+      mp.textContent = miText;
+      mp.title = 'Live media telemetry probed from first downloaded block via ffprobe';
+      top.appendChild(mp);
+    }
     if (j.state === 'recording') {
       const stopBtn = document.createElement('button');
       stopBtn.className = 'btn sm';
@@ -683,7 +793,10 @@ async function initLive() {
   else if (view === 'tabs') switchPane('pane-all-tabs');
 
   const state = await api.runtime.sendMessage({ type: 'getTabState', tabId });
+  lastTabState = state;
+  loadedSettings = state?.settings || {};
   const domRule = state?.effective || {};
+  populatePresetDropdown(loadedSettings.userPresets || [], domRule.templatePresetId || loadedSettings.defaultPresetId || '');
   userPreferences = {
     ...DEFAULT_PREFERENCES,
     ...(state?.settings?.preferences || {}),
@@ -741,6 +854,43 @@ async function initLive() {
 
 document.getElementById('connections-auto-btn')?.addEventListener('click', () => {
   document.getElementById('connections').value = 'auto';
+});
+
+document.getElementById('apply-preset-btn')?.addEventListener('click', () => {
+  const pid = document.getElementById('preset-select').value;
+  if (!pid) return;
+  applyPresetToTrackPicker(pid);
+  document.getElementById('lookup-meta-info').textContent = `Applied preset "${pid}" to filename and stream names.`;
+});
+
+document.getElementById('lookup-meta-btn')?.addEventListener('click', async () => {
+  const infoEl = document.getElementById('lookup-meta-info');
+  if (!api) {
+    infoEl.textContent = 'Demo: Show · Dexter S04E01 — DE: "Ein Traum wird wahr" / EN: "Living the Dream"';
+    return;
+  }
+  infoEl.textContent = 'Looking up Movie / Show metadata…';
+  const rawTitle = lastTabState?.pageMeta?.videoTitle || lastTabState?.pageMeta?.ogTitle || lastTabState?.tab?.title || document.getElementById('filename').value;
+  const res = await api.runtime.sendMessage({
+    type: 'lookupMetadata',
+    payload: {
+      title: rawTitle,
+      pageUrl: lastTabState?.tab?.url || '',
+      online: loadedSettings.enableMetadataLookup !== false,
+    },
+  });
+  if (!res?.ok) {
+    infoEl.textContent = `Metadata lookup failed: ${res?.error || 'companion offline'}`;
+    return;
+  }
+  lastLookupMeta = res;
+  const kindLabel = res.kind === 'show'
+    ? `📺 Show: ${res.showname} S${String(res.season ?? 0).padStart(2, '0')}E${String(res.episode ?? 0).padStart(2, '0')}${res.episodename ? ` — ${res.episodename}` : ''}`
+    : `🎬 Movie: ${res.name}${res.year ? ` (${res.year})` : ''}`;
+  infoEl.textContent = `${kindLabel}${res.imdbId ? ` · ${res.imdbId}` : ''} (${res.source})`;
+  const pid = document.getElementById('preset-select').value || lastTabState?.effective?.templatePresetId || loadedSettings.defaultPresetId || 'bilingual-de-en';
+  document.getElementById('preset-select').value = pid;
+  applyPresetToTrackPicker(pid, res);
 });
 
 document.getElementById('live-ua-mode')?.addEventListener('change', (e) => {
@@ -902,6 +1052,8 @@ document.getElementById('start-btn').addEventListener('click', async () => {
     const sel = document.querySelector(`select[data-audio-lang-idx="${idx}"]`);
     if (sel?.value) track.language = sel.value;
     else if (track.language) track.language = normalizeIso639(track.language) || track.language;
+    const tInp = document.querySelector(`input[data-audio-title-idx="${idx}"]`);
+    if (tInp) track.title = tInp.value.trim();
     return track;
   });
   const subtitles = [...document.querySelectorAll('input[data-sub-idx]:checked')].map((el) => {
@@ -910,9 +1062,12 @@ document.getElementById('start-btn').addEventListener('click', async () => {
     const sel = document.querySelector(`select[data-sub-lang-idx="${idx}"]`);
     if (sel?.value) track.language = sel.value;
     else if (track.language) track.language = normalizeIso639(track.language) || track.language;
+    const tInp = document.querySelector(`input[data-sub-title-idx="${idx}"]`);
+    if (tInp) track.title = tInp.value.trim();
     return track;
   });
   const muxedAudioLang = document.querySelector('select[data-muxed-audio-lang]')?.value || '';
+  const muxedAudioTitle = document.querySelector('input[data-muxed-audio-title]')?.value?.trim();
   const videoLang = document.querySelector(`select[data-video-lang-idx="${vIdx}"]`)?.value || '';
   const filename = document.getElementById('filename').value.trim() || 'stream';
   const metaTitleInput = document.getElementById('meta-title').value.trim();
@@ -929,6 +1084,7 @@ document.getElementById('start-btn').addEventListener('click', async () => {
     subtitles,
     ...(videoLang ? { videoLanguage: videoLang } : {}),
     ...(muxedAudioLang ? { videoAudioLanguage: muxedAudioLang } : {}),
+    ...(muxedAudioTitle ? { videoAudioTitle: muxedAudioTitle } : {}),
     metadata: {
       stripExisting: document.getElementById('meta-strip').checked,
       title: metaTitleInput || filename,
@@ -967,6 +1123,7 @@ if (api) {
     if (r?.ok) renderJobs(r.jobs, r.hosts);
   }, 1500);
 } else {
+  populatePresetDropdown([], 'bilingual-de-en');
   renderManagerCompanion(DEMO_DATA.companion, 8770);
   document.getElementById('filename').value = DEMO_DATA.suggestedFilename;
   renderTracks(DEMO_DATA.stream);
